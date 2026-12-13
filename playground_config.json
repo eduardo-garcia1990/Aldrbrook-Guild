@@ -1,0 +1,66 @@
+{
+  "schema": [
+    {
+      "name": "playerSpeed",
+      "type": "number",
+      "label": "Exploration Speed",
+      "default": 7.5,
+      "min": 4,
+      "max": 12,
+      "step": 0.5
+    },
+    {
+      "name": "encounterRate",
+      "type": "number",
+      "label": "Wild Encounter Rate",
+      "default": 1.0,
+      "min": 0.4,
+      "max": 2.0,
+      "step": 0.2
+    },
+    {
+      "name": "startingGold",
+      "type": "number",
+      "label": "Starting Gold",
+      "default": 140,
+      "min": 60,
+      "max": 400,
+      "step": 20
+    },
+    {
+      "name": "innCost",
+      "type": "number",
+      "label": "Inn Rest Cost",
+      "default": 20,
+      "min": 5,
+      "max": 60,
+      "step": 5
+    },
+    {
+      "name": "partyHpMultiplier",
+      "type": "number",
+      "label": "Hero HP Multiplier",
+      "default": 1.0,
+      "min": 0.7,
+      "max": 1.8,
+      "step": 0.1
+    },
+    {
+      "name": "enemyDamageMultiplier",
+      "type": "number",
+      "label": "Enemy Damage Scale",
+      "default": 1.0,
+      "min": 0.5,
+      "max": 1.6,
+      "step": 0.1
+    }
+  ],
+  "values": {
+    "playerSpeed": 7.5,
+    "encounterRate": 1.0,
+    "startingGold": 140,
+    "innCost": 20,
+    "partyHpMultiplier": 1.0,
+    "enemyDamageMultiplier": 1.0
+  }
+}
