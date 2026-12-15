@@ -16,6 +16,7 @@ import {
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
   ElementPixelIcon,
+  getHeroPixelSprites,
   PixelAirshipIcon,
   PixelGuildCrest,
   PixelHandCursor,
@@ -30,6 +31,8 @@ import {
   APOTHECARY_ITEMS,
   ARMORY_GEAR,
   CLASS_ORDER,
+  COMBAT_AI_CONFIG,
+  COMBAT_BALANCE_CONFIG,
   DEFAULT_HERO_NAMES,
   ENEMY_TEMPLATES,
   getConfig,
@@ -45,10 +48,22 @@ import {
   TOWN_AND_WORLD_INTERACTABLES,
   TUNIC_PALETTE,
 } from './constants';
-import {DUNGEONS, getBossSealProgress} from './dungeons';
-import {Game} from './Game';
-import {createInitialInputSnapshot, type InputSnapshot} from './input';
 import {
+  DUNGEONS,
+  getBossSealProgress,
+  getDungeonRoomAt,
+  getSafeDungeonSpawn,
+  gridToWorld,
+  type DungeonRoomDef,
+} from './dungeons';
+import {Game} from './Game';
+import {
+  clearAllInputs,
+  createInitialInputSnapshot,
+  type InputSnapshot,
+} from './input';
+import {
+  clearTouchState,
   createTouchState,
   ExploreTouchControls,
   useTouchMode,
@@ -59,6 +74,7 @@ import type {
   BattleState,
   BountyDef,
   BountyProgress,
+  DungeonGateFocusEvent,
   DungeonId,
   ElementType,
   EnemyArchetype,
@@ -69,11 +85,13 @@ import type {
   LocalSaveData,
   PlayerMapPos,
   RpgMode,
+  SceneSpawn,
   SecretBossId,
   ShopId,
   SideQuestId,
   SkillDef,
   TeleportRequest,
+  TutorialTipsState,
   VehicleId,
   WorldRegionId,
 } from './types';
@@ -85,7 +103,15 @@ import {
   DEFAULT_SHIP_POS,
   findDockBeachPoint,
 } from './worldTerrain';
-import {randomInt} from './utils';
+import {
+  checkFinalBossGate,
+  ENCOUNTER_GRACE_SEC,
+  getInteractContextPrompt,
+  getXpToNextLevel,
+  randomInt,
+  REGIONAL_SHRINE_BOSSES,
+  type DangerResetRequest,
+} from './utils';
 import {
   gameAudio,
   GameState,
@@ -99,52 +125,20 @@ import {
   usePlaygroundResume,
   useRpc,
 } from './utils/usePlayground';
+import {
+  clearSaveMultiTier,
+  decodeSaveCode,
+  encodeSaveCode,
+  hydrateSaveAndProbeStorage,
+  readSaveSync,
+  SAVE_STORAGE_KEY,
+  writeSaveMultiTier,
+  type StorageHealth,
+} from './saveStorage';
 
 // ============================================================================
-// LOCAL STORAGE SAVE / LOAD HELPERS & PIXEL DISK ICON
+// PIXEL DISK ICON FOR SAVE UI
 // ============================================================================
-
-const LOCAL_SAVE_KEY = 'alderbrook_guild_save_v1';
-
-function readLocalSave(): LocalSaveData | null {
-  if (typeof window === 'undefined') return null;
-  try {
-    const raw = window.localStorage.getItem(LOCAL_SAVE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<LocalSaveData>;
-    if (
-      !parsed ||
-      parsed.version !== 1 ||
-      !Array.isArray(parsed.party) ||
-      parsed.party.length !== 4 ||
-      typeof parsed.gold !== 'number'
-    ) {
-      return null;
-    }
-    return parsed as LocalSaveData;
-  } catch {
-    return null;
-  }
-}
-
-function writeLocalSave(data: LocalSaveData): boolean {
-  if (typeof window === 'undefined') return false;
-  try {
-    window.localStorage.setItem(LOCAL_SAVE_KEY, JSON.stringify(data));
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function clearLocalSave(): void {
-  if (typeof window === 'undefined') return;
-  try {
-    window.localStorage.removeItem(LOCAL_SAVE_KEY);
-  } catch {
-    // Ignore storage access errors.
-  }
-}
 
 function PixelDiskIcon({size = 12}: {size?: number}) {
   return (
@@ -222,7 +216,7 @@ function buildHero(
     pantsColor,
     level,
     xp: 0,
-    xpToNext: 45 + lvlBonus * 35,
+    xpToNext: getXpToNextLevel(level),
     hp: maxHp,
     maxHp,
     mp: maxMp,
@@ -290,10 +284,12 @@ function getHeroStatBreakdown(hero: HeroMember) {
     (accessory?.mpBonus ?? 0);
   const baseMaxHp = Math.max(10, hero.maxHp - gearHp);
   const atk = Math.round(
-    (hero.atk + gearAtk) * (hero.atkBuffTurns > 0 ? 1.35 : 1),
+    (hero.atk + gearAtk) *
+      (hero.atkBuffTurns > 0 ? COMBAT_BALANCE_CONFIG.atkBuffMultiplier : 1),
   );
   const def = Math.round(
-    (hero.def + gearDef) * (hero.defBuffTurns > 0 ? 1.4 : 1),
+    (hero.def + gearDef) *
+      (hero.defBuffTurns > 0 ? COMBAT_BALANCE_CONFIG.defBuffMultiplier : 1),
   );
   const mag = hero.mag + gearMag;
   const spd = hero.spd + gearSpd;
@@ -329,25 +325,155 @@ function getHeroTotalStats(hero: HeroMember) {
   };
 }
 
+const ALL_ELEMENTS: readonly ElementType[] = [
+  'fire',
+  'ice',
+  'holy',
+  'poison',
+  'steel',
+];
+
+const ELEMENT_LABELS: Record<ElementType, string> = {
+  fire: 'Fire',
+  ice: 'Ice',
+  holy: 'Holy',
+  poison: 'Poison',
+  steel: 'Steel',
+};
+
+function getEnemyMaxShields(tpl: (typeof ENEMY_TEMPLATES)[EnemyArchetype]): number {
+  if (tpl.isBoss) {
+    return tpl.region === 1
+      ? 4
+      : tpl.region === 2
+        ? 6
+        : tpl.region === 3
+          ? 7
+          : 8;
+  }
+  if (tpl.id === 'golem') return 4;
+  return tpl.region === 1 ? 2 : tpl.region === 2 ? 3 : 4;
+}
+
+function getEnemyElementMultipliers(
+  tpl: (typeof ENEMY_TEMPLATES)[EnemyArchetype],
+): Array<{
+  element: ElementType;
+  label: string;
+  mult: number;
+  tag: 'WEAK' | 'RESIST' | 'NORMAL';
+}> {
+  const weaknesses = tpl.weaknesses ?? [];
+  const resistances = tpl.resistances ?? [];
+  return ALL_ELEMENTS.map((element) => {
+    if (weaknesses.includes(element)) {
+      return {
+        element,
+        label: ELEMENT_LABELS[element],
+        mult: COMBAT_BALANCE_CONFIG.weaknessDamageMultiplier,
+        tag: 'WEAK',
+      };
+    }
+    if (resistances.includes(element)) {
+      return {
+        element,
+        label: ELEMENT_LABELS[element],
+        mult: COMBAT_BALANCE_CONFIG.resistDamageMultiplier,
+        tag: 'RESIST',
+      };
+    }
+    return {element, label: ELEMENT_LABELS[element], mult: 1.0, tag: 'NORMAL'};
+  });
+}
+
+function getEnemyDropInfo(tpl: (typeof ENEMY_TEMPLATES)[EnemyArchetype]): {
+  overallChancePct: number;
+  guaranteedDrops: string[];
+  poolDrops: Array<{id: string; name: string; chancePct: number}>;
+} {
+  const overallChance = tpl.isBoss ? 1.0 : 0.65;
+  const isSea = tpl.id === 'sea_serpent' || tpl.id === 'kraken_spawn';
+  const poolIds =
+    tpl.region >= 3
+      ? ['hi_potion', 'grand_elixir', 'feather', 'fire_bomb']
+      : tpl.region === 2 || isSea
+        ? ['hi_potion', 'elixir', 'fire_bomb', 'feather']
+        : ['potion', 'elixir', 'fire_bomb'];
+
+  const perItemPct = Number(
+    ((overallChance / Math.max(1, poolIds.length)) * 100).toFixed(1),
+  );
+  const poolDrops = poolIds.map((id) => {
+    const def = APOTHECARY_ITEMS.find((it) => it.id === id);
+    return {id, name: def?.name ?? id, chancePct: perItemPct};
+  });
+
+  const guaranteedDrops: string[] = [];
+  if (tpl.id === 'frost_sovereign_boss') {
+    for (const wId of SECRET_BOSSES.secret_boss_frost.dropWeaponIds) {
+      const g = ARMORY_GEAR.find((item) => item.id === wId);
+      if (g) guaranteedDrops.push(g.name);
+    }
+  } else if (tpl.id === 'abyssal_leviathan_boss') {
+    for (const wId of SECRET_BOSSES.secret_boss_atoll.dropWeaponIds) {
+      const g = ARMORY_GEAR.find((item) => item.id === wId);
+      if (g) guaranteedDrops.push(g.name);
+    }
+  } else if (tpl.id === 'frost_stalker') {
+    guaranteedDrops.push('Rimefang Trophy (Quest)');
+  }
+
+  return {
+    overallChancePct: Math.round(overallChance * 100),
+    guaranteedDrops,
+    poolDrops,
+  };
+}
+
+function getBountyShortLabel(bounty: BountyDef): string {
+  if (bounty.kind === 'kills_r1') return 'Wilds Foes';
+  if (bounty.kind === 'kills_r2') return 'Ruins Foes';
+  if (bounty.kind === 'chests') return 'Chests Opened';
+  return 'Dungeons Cleared';
+}
+
+const SHORT_ENEMY_NOUN: Record<EnemyArchetype, string> = {
+  slime: 'Slime',
+  wolf: 'Wolf',
+  goblin: 'Goblin',
+  skeleton: 'Skeleton',
+  golem: 'Golem',
+  drake: 'Drake',
+  sea_serpent: 'Serpent',
+  kraken_spawn: 'Kraken',
+  frost_stalker: 'Stalker',
+  moss_boss: 'Mossback',
+  warlord_boss: 'Warlord',
+  wyvern_boss: 'Wyvern',
+  overlord_boss: 'Overlord',
+  frost_sovereign_boss: 'Sovereign',
+  abyssal_leviathan_boss: 'Leviathan',
+};
+
+/**
+ * Formats a concise ORDER turn-strip label for an enemy while preserving its
+ * distinguishing letter suffix (e.g., "Wolf A", "Goblin B", "Wolf C").
+ */
+function formatEnemyOrderLabel(enemy: BattleEnemy): string {
+  const suffixMatch = enemy.name.match(/\s([A-Z])$/);
+  const suffix = suffixMatch ? ` ${suffixMatch[1]}` : '';
+  const base =
+    SHORT_ENEMY_NOUN[enemy.templateId] ?? enemy.name.split(' ')[0];
+  return `${base}${suffix}`;
+}
+
 function spawnEnemyInstance(
   archetype: EnemyArchetype,
   uid: string,
   suffix = '',
 ): BattleEnemy {
   const tpl = ENEMY_TEMPLATES[archetype];
-  const maxShields = tpl.isBoss
-    ? tpl.region === 1
-      ? 4
-      : tpl.region === 2
-        ? 5
-        : tpl.region === 3
-          ? 6
-          : 7
-    : tpl.region === 1
-      ? 2
-      : tpl.region === 2
-        ? 3
-        : 4;
+  const maxShields = getEnemyMaxShields(tpl);
   return {
     uid,
     templateId: archetype,
@@ -381,9 +507,86 @@ function getElementMultiplier(
   element?: ElementType,
 ): {mult: number; tag: 'WEAK' | 'RESIST' | null} {
   if (!element) return {mult: 1, tag: null};
-  if (enemy.weaknesses.includes(element)) return {mult: 1.5, tag: 'WEAK'};
-  if (enemy.resistances.includes(element)) return {mult: 0.65, tag: 'RESIST'};
+  if (enemy.weaknesses.includes(element)) {
+    return {mult: COMBAT_BALANCE_CONFIG.weaknessDamageMultiplier, tag: 'WEAK'};
+  }
+  if (enemy.resistances.includes(element)) {
+    return {mult: COMBAT_BALANCE_CONFIG.resistDamageMultiplier, tag: 'RESIST'};
+  }
   return {mult: 1, tag: null};
+}
+
+/**
+ * Applies elemental shield chip/break math to a living enemy.
+ * If a Shrine Boss is telegraphing a charged party-wide attack and its Shield drops
+ * to 0 (BROKEN), explicitly cancels the charged attack and flags `bossChargeDisrupted`.
+ */
+function applyEnemyShieldHit(
+  enemy: BattleEnemy,
+  element: ElementType | undefined,
+  breakAmt: number,
+): {
+  mult: number;
+  tag: 'WEAK' | 'RESIST' | null;
+  shieldCracked: boolean;
+  shieldBroken: boolean;
+  bossChargeDisrupted: boolean;
+} {
+  const {mult, tag} = getElementMultiplier(enemy, element);
+  let shieldCracked = false;
+  let shieldBroken = false;
+  let bossChargeDisrupted = false;
+
+  if (tag === 'WEAK' && enemy.brokenTurns <= 0 && enemy.shields > 0) {
+    enemy.shields = Math.max(0, enemy.shields - breakAmt);
+    if (enemy.shields === 0) {
+      const wasBossCharging = Boolean(enemy.isBoss && enemy.chargingSpecial);
+      enemy.brokenTurns = 1;
+      enemy.chargingSpecial = false;
+      shieldBroken = true;
+      bossChargeDisrupted = wasBossCharging;
+    } else {
+      shieldCracked = true;
+    }
+  }
+
+  return {mult, tag, shieldCracked, shieldBroken, bossChargeDisrupted};
+}
+
+/**
+ * Immediately prunes newly defeated enemies from upcoming turn-order slots while
+ * keeping `turnCursor` anchored on the currently acting combatant so the Turn-Order
+ * Bar stays cleanly synchronized on the exact frame of impact.
+ */
+function pruneDefeatedFromTurnOrder(
+  turnOrder: Array<{side: 'hero' | 'enemy'; id: string}>,
+  turnCursor: number,
+  enemies: BattleEnemy[],
+): {turnOrder: Array<{side: 'hero' | 'enemy'; id: string}>; turnCursor: number} {
+  const livingEnemyIds = new Set(
+    enemies.filter((e) => e.hp > 0).map((e) => e.uid),
+  );
+  const nextOrder: Array<{side: 'hero' | 'enemy'; id: string}> = [];
+  let nextCursor = 0;
+
+  for (let i = 0; i < turnOrder.length; i++) {
+    const entry = turnOrder[i];
+    const keep =
+      i === turnCursor ||
+      entry.side === 'hero' ||
+      livingEnemyIds.has(entry.id);
+    if (keep) {
+      if (i === turnCursor) {
+        nextCursor = nextOrder.length;
+      }
+      nextOrder.push(entry);
+    }
+  }
+
+  return {
+    turnOrder: nextOrder.length > 0 ? nextOrder : turnOrder,
+    turnCursor: Math.min(nextCursor, Math.max(0, nextOrder.length - 1)),
+  };
 }
 
 function getCardinalDirection(dx: number, dz: number): string {
@@ -408,6 +611,98 @@ function formatStatDelta(label: string, delta: number) {
   };
 }
 
+function PixelUpgradeBadgeIcon({size = 10}: {size?: number}) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 8 8"
+      shapeRendering="crispEdges"
+      aria-hidden="true"
+      className="shrink-0">
+      <rect x="3" y="0" width="2" height="1" fill="#060a1f" />
+      <rect x="2" y="1" width="4" height="1" fill="#060a1f" />
+      <rect x="1" y="2" width="6" height="2" fill="#060a1f" />
+      <rect x="2" y="4" width="4" height="4" fill="#060a1f" />
+      <rect x="3" y="1" width="2" height="1" fill="#fef08a" />
+      <rect x="2" y="2" width="4" height="1" fill="#4ade80" />
+      <rect x="3" y="3" width="2" height="4" fill="#4ade80" />
+      <rect x="3" y="2" width="1" height="4" fill="#bbf7d0" />
+    </svg>
+  );
+}
+
+/**
+ * Evaluates which active party member gains the highest net stat upgrade from a
+ * piece of Armory equipment, weighting primary class stats (ATK/SPD for physical,
+ * MAG/MP for casters, DEF/ATK/HP for paladins) while scaling HP/MP deltas cleanly.
+ */
+function findBestUpgradeHero(
+  party: HeroMember[],
+  gear: GearDef,
+): {hero: HeroMember; heroIdx: number; netGain: number} | null {
+  let best: {hero: HeroMember; heroIdx: number; score: number; netGain: number} | null =
+    null;
+
+  for (let heroIdx = 0; heroIdx < party.length; heroIdx++) {
+    const hero = party[heroIdx];
+    if (gear.promotedOnly && !hero.promoted) continue;
+    const currentId =
+      gear.slot === 'weapon'
+        ? hero.weaponId
+        : gear.slot === 'armor'
+          ? hero.armorId
+          : hero.accessoryId;
+    if (currentId === gear.id) continue;
+
+    const cur = ARMORY_GEAR.find((g) => g.id === currentId);
+    const dAtk = gear.atkBonus - (cur?.atkBonus ?? 0);
+    const dDef = gear.defBonus - (cur?.defBonus ?? 0);
+    const dMag = gear.magBonus - (cur?.magBonus ?? 0);
+    const dSpd = (gear.spdBonus ?? 0) - (cur?.spdBonus ?? 0);
+    const dHp = gear.hpBonus - (cur?.hpBonus ?? 0);
+    const dMp = (gear.mpBonus ?? 0) - (cur?.mpBonus ?? 0);
+
+    const isCaster = hero.classId === 'mage' || hero.classId === 'cleric';
+    const isPaladin = hero.classId === 'paladin';
+
+    const wAtk = isCaster ? 0.55 : isPaladin ? 1.15 : 1.35;
+    const wMag = isCaster ? 1.35 : isPaladin ? 1.0 : 0.55;
+    const wDef = isPaladin ? 1.25 : 1.0;
+    const wSpd = isCaster ? 0.95 : isPaladin ? 0.9 : 1.15;
+    const wHp = isPaladin ? 0.22 : 0.18;
+    const wMp = isCaster ? 0.28 : isPaladin ? 0.2 : 0.14;
+
+    const weightedScore =
+      dAtk * wAtk +
+      dDef * wDef +
+      dMag * wMag +
+      dSpd * wSpd +
+      dHp * wHp +
+      dMp * wMp;
+
+    // Integer net stat upgrade summary (normalized HP/MP so +16 HP doesn't drown out +6 ATK)
+    const normalizedNet = Math.round(
+      dAtk + dDef + dMag + dSpd + dHp / 5 + dMp / 4,
+    );
+
+    if (weightedScore > 0.25 && normalizedNet > 0) {
+      if (!best || weightedScore > best.score + 0.05) {
+        best = {
+          hero,
+          heroIdx,
+          score: weightedScore,
+          netGain: normalizedNet,
+        };
+      }
+    }
+  }
+
+  return best
+    ? {hero: best.hero, heroIdx: best.heroIdx, netGain: best.netGain}
+    : null;
+}
+
 const DEFAULT_SIDE_QUESTS: Record<SideQuestId, number> = {
   quest_ancient_crest: 0,
   quest_ember_draught: 0,
@@ -426,7 +721,7 @@ function applyXpToParty(
     while (hero.xp >= hero.xpToNext) {
       hero.xp -= hero.xpToNext;
       hero.level += 1;
-      hero.xpToNext = 45 + (hero.level - 1) * 35;
+      hero.xpToNext = getXpToNextLevel(hero.level);
       const addHp = Math.round(def.growthHp * hpMult);
       hero.maxHp += addHp;
       hero.hp = hero.maxHp;
@@ -474,12 +769,12 @@ function generateEncounter(
     const lead = spawnEnemyInstance(d.miniBossArchetype, 'e-0');
     lead.name = d.miniBossName;
     lead.isBoss = true;
-    lead.maxHp = Math.round(lead.maxHp * 1.95);
+    lead.maxHp = Math.round(lead.maxHp * 2.1);
     lead.hp = lead.maxHp;
     lead.atk = Math.round(lead.atk * 1.22);
-    lead.def = Math.round(lead.def * 1.15);
-    lead.goldReward = Math.round(lead.goldReward * 2.4);
-    lead.xpReward = Math.round(lead.xpReward * 2.2);
+    lead.def = Math.round(lead.def * 1.18);
+    lead.goldReward = Math.round(lead.goldReward * 1.9);
+    lead.xpReward = Math.round(lead.xpReward * 1.65);
     lead.scoreReward = Math.round(lead.scoreReward * 2.5);
     lead.maxShields = d.region + 3;
     lead.shields = lead.maxShields;
@@ -521,10 +816,10 @@ function generateEncounter(
         d.encounterPool[randomInt(0, d.encounterPool.length - 1)];
       const en = spawnEnemyInstance(pick, `e-${i}`, count > 1 ? letters[i] : '');
       en.name = `${d.encounterPrefix} ${en.name}`;
-      en.maxHp = Math.round(en.maxHp * 1.12);
+      en.maxHp = Math.round(en.maxHp * 1.14);
       en.hp = en.maxHp;
-      en.goldReward = Math.round(en.goldReward * 1.2);
-      en.xpReward = Math.round(en.xpReward * 1.2);
+      en.goldReward = Math.round(en.goldReward * 1.1);
+      en.xpReward = Math.round(en.xpReward * 1.08);
       return en;
     });
   }
@@ -633,11 +928,44 @@ export default function App() {
   const [inspectedSkillId, setInspectedSkillId] = useState<string | null>(null);
   const [inspectedItemId, setInspectedItemId] = useState<string | null>(null);
   const [focusedTargetIdx, setFocusedTargetIdx] = useState<number>(0);
+  const [hoveredBattleEnemyIdx, setHoveredBattleEnemyIdx] = useState<
+    number | null
+  >(null);
   const [focusedStartKey, setFocusedStartKey] = useState<
-    'continue' | 'quick' | 'custom' | 'controls'
-  >('quick');
+    'continue' | 'quick' | 'custom' | 'savecode' | 'controls'
+  >(() => (readSaveSync().data ? 'continue' : 'quick'));
+  const [mainMenuView, setMainMenuView] = useState<
+    'main' | 'save_load' | 'system'
+  >('main');
   const [focusedMainMenuKey, setFocusedMainMenuKey] = useState<string>('resume');
   const [armoryTab, setArmoryTab] = useState<'buy' | 'sell'>('buy');
+  const [apothecaryQty, setApothecaryQty] = useState<1 | 5>(1);
+  const [pinnedBountyId, setPinnedBountyId] = useState<string | null>(
+    GUILD_BOUNTIES[0]?.id ?? null,
+  );
+  const [showBountyTracker, setShowBountyTracker] = useState(true);
+  const [starterChecklist, setStarterChecklist] = useState<{
+    armory: boolean;
+    bounty: boolean;
+    westGate: boolean;
+  }>({armory: false, bounty: false, westGate: false});
+  const [starterChecklistTransitioned, setStarterChecklistTransitioned] =
+    useState(false);
+  const [tutorialTips, setTutorialTips] = useState<TutorialTipsState>({
+    enabled: true,
+    seenBattleBreak: false,
+    seenDungeonEntry: false,
+    seenLowHpHeal: false,
+  });
+  const [activeTipCallout, setActiveTipCallout] = useState<{
+    id: 'battle_break' | 'dungeon_entry' | 'low_hp_heal';
+    title: string;
+    message: string;
+    weaknessPreview?: ElementType;
+  } | null>(null);
+  const tipCalloutTimerRef = useRef<number | null>(null);
+  const [selectedBestiaryId, setSelectedBestiaryId] =
+    useState<EnemyArchetype | null>(null);
   const [sfxMuted, setSfxMuted] = useState(false);
   const [musicMuted, setMusicMuted] = useState(false);
   const [masterVolume, setMasterVolume] = useState<number>(0.75);
@@ -647,13 +975,6 @@ export default function App() {
   const [sprintToggle, setSprintToggle] = useState(false);
   const sprintToggleRef = useRef(sprintToggle);
   sprintToggleRef.current = sprintToggle;
-
-  useTouchReset(
-    touchRef,
-    gameState.status,
-    showTouchControls,
-    isGameMenuOpen || isPartyMenuOpen || isMapOpen,
-  );
 
   // --- RPG STATE ---
   const [mode, setMode] = useState<RpgMode>('PARTY_CREATE');
@@ -675,6 +996,9 @@ export default function App() {
     'alderbrook',
   ]);
   const [activeDungeon, setActiveDungeon] = useState<DungeonId | null>(null);
+  const [currentDungeonRoom, setCurrentDungeonRoom] =
+    useState<DungeonRoomDef | null>(null);
+  const bossRoomAutoSavedRef = useRef<boolean>(false);
   const [overworldReturnPos, setOverworldReturnPos] = useState<
     [number, number] | null
   >(null);
@@ -694,6 +1018,7 @@ export default function App() {
   const [defeatedSecretBosses, setDefeatedSecretBosses] = useState<
     SecretBossId[]
   >([]);
+  const [revealedMapSecrets, setRevealedMapSecrets] = useState<string[]>([]);
   const [activeVehicle, setActiveVehicle] = useState<VehicleId>('none');
   const [shipPos, setShipPos] = useState<[number, number]>(DEFAULT_SHIP_POS);
   const [airshipPos, setAirshipPos] = useState<[number, number]>(
@@ -789,8 +1114,21 @@ export default function App() {
   const [battle, setBattle] = useState<BattleState | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [savedGame, setSavedGame] = useState<LocalSaveData | null>(() =>
-    readLocalSave(),
+    readSaveSync().data,
   );
+  const savedGameRef = useRef<LocalSaveData | null>(savedGame);
+  savedGameRef.current = savedGame;
+  const [storageHealth, setStorageHealth] = useState<StorageHealth | null>(
+    null,
+  );
+  const [saveCodeModal, setSaveCodeModal] = useState<{
+    tab: 'export' | 'import';
+    exportText: string;
+    importText: string;
+    statusMsg: string | null;
+    statusError: boolean;
+  } | null>(null);
+  const exportCodeRef = useRef<HTMLTextAreaElement>(null);
   const [confirmDialog, setConfirmDialog] = useState<{
     title: string;
     message: string;
@@ -809,17 +1147,50 @@ export default function App() {
     subtitle: string;
     accent: string;
   } | null>(null);
+  const [dungeonGateFocus, setDungeonGateFocus] =
+    useState<DungeonGateFocusEvent | null>(null);
+  const [gateUnlockBanner, setGateUnlockBanner] = useState<{
+    id: number;
+    title: string;
+    subtitle: string;
+    style: 'vine' | 'iron' | 'boss';
+  } | null>(null);
+  const gateFocusIdRef = useRef(1);
+  const gateFocusTimerRef = useRef<number | null>(null);
+  const gateBannerTimerRef = useRef<number | null>(null);
   const [heavyFlash, setHeavyFlash] = useState<{
     color: string;
     ultimate?: boolean;
     id: number;
   } | null>(null);
+  const [ultimateCutIn, setUltimateCutIn] = useState<{
+    id: number;
+    hero: HeroMember;
+    skillName: string;
+    skillId: string;
+    element?: ElementType;
+    accentColor: string;
+    durationMs: number;
+  } | null>(null);
   const flashIdRef = useRef(1);
+  const [sceneSpawn, setSceneSpawn] = useState<SceneSpawn>({
+    sceneKey: 'overworld',
+    x: 0,
+    z: 9.5,
+    rotY: 0,
+  });
   const [teleportRequest, setTeleportRequest] = useState<TeleportRequest>({
     token: 0,
     x: 0,
     z: 9.5,
   });
+  const [dangerResetRequest, setDangerResetRequest] =
+    useState<DangerResetRequest>({
+      token: 0,
+      graceSec: 0,
+    });
+  const [nearDarkCitadel, setNearDarkCitadel] = useState(false);
+  const preBattleInventoryRef = useRef<Record<string, number> | null>(null);
   const [showControlHint, setShowControlHint] = useState(true);
 
   const partyCreatorRef = useRef<HTMLDivElement>(null);
@@ -835,13 +1206,140 @@ export default function App() {
   partyRef.current = party;
   const battleRef = useRef(battle);
   battleRef.current = battle;
+  const interactBlockedUntilRef = useRef<number>(0);
+  const battleInputLockUntilRef = useRef<number>(0);
   const vfxIdRef = useRef(1);
+
+  const isAnyOverlayModalOpen =
+    isGameMenuOpen ||
+    isHowToPlayOpen ||
+    isPartyMenuOpen ||
+    isMapOpen ||
+    Boolean(confirmDialog) ||
+    Boolean(saveCodeModal);
+  const isExploreInputBlocked =
+    gameState.status !== 'PLAYING' ||
+    mode !== 'EXPLORE' ||
+    isAnyOverlayModalOpen;
+
+  const clearAllGameplayInputs = useCallback((blockInteractMs = 0) => {
+    clearAllInputs(sharedInputRef.current);
+    clearTouchState(touchRef);
+    sprintToggleRef.current = false;
+    setSprintToggle(false);
+    if (blockInteractMs > 0) {
+      interactBlockedUntilRef.current = Math.max(
+        interactBlockedUntilRef.current,
+        performance.now() + blockInteractMs,
+      );
+    }
+  }, []);
+
+  const setBattleWithTransitionLock = useCallback(
+    (nextBattle: BattleState, lockMs = 160) => {
+      battleInputLockUntilRef.current = Math.max(
+        battleInputLockUntilRef.current,
+        performance.now() + lockMs,
+      );
+      setBattle(nextBattle);
+    },
+    [],
+  );
+
+  useTouchReset(
+    touchRef,
+    `${gameState.status}:${mode}:${activeDungeon ?? 'ow'}`,
+    showTouchControls,
+    isExploreInputBlocked,
+  );
+
+  // Immediately clear held movement keys, sprint state & thumbstick vectors on modal open,
+  // mode/battle transitions, and returning to EXPLORE (with brief background-interact guard)
+  useEffect(() => {
+    clearAllGameplayInputs(isExploreInputBlocked ? 0 : 220);
+  }, [isExploreInputBlocked, mode, activeDungeon, clearAllGameplayInputs]);
+
+  // Immediately clear held movement keys, sprint state & thumbstick vectors on blur/visibilitychange
+  useEffect(() => {
+    const onWindowBlur = () => {
+      clearAllGameplayInputs(120);
+    };
+    const onVisibilityChange = () => {
+      if (document.hidden || document.visibilityState === 'hidden') {
+        clearAllGameplayInputs(120);
+      }
+    };
+    window.addEventListener('blur', onWindowBlur);
+    window.addEventListener('pagehide', onWindowBlur);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.removeEventListener('blur', onWindowBlur);
+      window.removeEventListener('pagehide', onWindowBlur);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [clearAllGameplayInputs]);
   const regionBannerIdRef = useRef(1);
   const battleTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const saveIndicatorTimerRef = useRef<number | null>(null);
   const regionBannerTimerRef = useRef<number | null>(null);
   const heavyFlashTimerRef = useRef<number | null>(null);
+  const delayedFlashTimerRef = useRef<number | null>(null);
+  const cutInTimerRef = useRef<number | null>(null);
+
+  const dismissTipCallout = useCallback(() => {
+    if (tipCalloutTimerRef.current) {
+      window.clearTimeout(tipCalloutTimerRef.current);
+      tipCalloutTimerRef.current = null;
+    }
+    setActiveTipCallout(null);
+  }, []);
+
+  const showTipCallout = useCallback(
+    (
+      callout: {
+        id: 'battle_break' | 'dungeon_entry' | 'low_hp_heal';
+        title: string;
+        message: string;
+        weaknessPreview?: ElementType;
+      },
+      autoHideMs?: number,
+    ) => {
+      if (tipCalloutTimerRef.current) {
+        window.clearTimeout(tipCalloutTimerRef.current);
+        tipCalloutTimerRef.current = null;
+      }
+      setActiveTipCallout(callout);
+      if (autoHideMs && autoHideMs > 0) {
+        tipCalloutTimerRef.current = window.setTimeout(() => {
+          setActiveTipCallout((cur) => (cur?.id === callout.id ? null : cur));
+          tipCalloutTimerRef.current = null;
+        }, autoHideMs);
+      }
+    },
+    [],
+  );
+
+  const clearDungeonGateFeedback = useCallback(() => {
+    if (gateFocusTimerRef.current) {
+      window.clearTimeout(gateFocusTimerRef.current);
+      gateFocusTimerRef.current = null;
+    }
+    if (gateBannerTimerRef.current) {
+      window.clearTimeout(gateBannerTimerRef.current);
+      gateBannerTimerRef.current = null;
+    }
+    setDungeonGateFocus(null);
+    setGateUnlockBanner(null);
+  }, []);
+
+  const triggerDangerGrace = useCallback((graceSec: number) => {
+    setDangerPct(0);
+    setDangerResetRequest((prev) => ({
+      token: prev.token + 1,
+      graceSec,
+    }));
+  }, []);
 
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg);
@@ -866,8 +1364,40 @@ export default function App() {
     [],
   );
 
-  const handleRegionChange = useCallback((nextRegion: WorldRegionId) => {
-    setRegion((prev) => {
+  const revealMapSecrets = useCallback((ids: readonly string[]) => {
+    if (ids.length === 0) return;
+    setRevealedMapSecrets((prev) => {
+      let changed = false;
+      const next = [...prev];
+      for (const id of ids) {
+        if (!next.includes(id)) {
+          next.push(id);
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, []);
+
+  const handleRegionChange = useCallback(
+    (nextRegion: WorldRegionId) => {
+      if (
+        nextRegion === 'wilds' ||
+        nextRegion === 'briargate' ||
+        nextRegion === 'mossback_hollow'
+      ) {
+        setStarterChecklist((prev) =>
+          prev.westGate ? prev : {...prev, westGate: true},
+        );
+      }
+      if (nextRegion === 'frostpeak_isle') {
+        revealMapSecrets(['frostpeak_isle', 'secret_boss_frost']);
+      } else if (nextRegion === 'sunken_atoll') {
+        revealMapSecrets(['sunken_atoll', 'secret_boss_atoll']);
+      } else if (nextRegion === 'skypass_shrine') {
+        revealMapSecrets(['skycrest_shrine']);
+      }
+      setRegion((prev) => {
       if (prev === nextRegion) return prev;
       if (nextRegion !== 'town') {
         const meta = REGION_LABELS[nextRegion];
@@ -907,21 +1437,64 @@ export default function App() {
       }
       return nextRegion;
     });
-  }, []);
+    },
+    [revealMapSecrets],
+  );
 
   const triggerHeavyImpactFlash = useCallback(
-    (color: string, ultimate = false) => {
-      setHeavyFlash({color, ultimate, id: ++flashIdRef.current});
-      if (heavyFlashTimerRef.current) {
-        window.clearTimeout(heavyFlashTimerRef.current);
+    (color: string, ultimate = false, delayMs = 0) => {
+      const fire = () => {
+        setHeavyFlash({color, ultimate, id: ++flashIdRef.current});
+        if (heavyFlashTimerRef.current) {
+          window.clearTimeout(heavyFlashTimerRef.current);
+        }
+        heavyFlashTimerRef.current = window.setTimeout(
+          () => {
+            setHeavyFlash(null);
+            heavyFlashTimerRef.current = null;
+          },
+          ultimate ? 420 : 160,
+        );
+      };
+      if (delayedFlashTimerRef.current) {
+        window.clearTimeout(delayedFlashTimerRef.current);
+        delayedFlashTimerRef.current = null;
       }
-      heavyFlashTimerRef.current = window.setTimeout(
-        () => {
-          setHeavyFlash(null);
-          heavyFlashTimerRef.current = null;
-        },
-        ultimate ? 420 : 160,
-      );
+      if (delayMs > 0) {
+        delayedFlashTimerRef.current = window.setTimeout(() => {
+          delayedFlashTimerRef.current = null;
+          fire();
+        }, delayMs);
+      } else {
+        fire();
+      }
+    },
+    [],
+  );
+
+  const triggerUltimateCutIn = useCallback(
+    (
+      hero: HeroMember,
+      skill: SkillDef,
+      durationMs: number,
+      vfxId: number,
+    ) => {
+      setUltimateCutIn({
+        id: vfxId,
+        hero,
+        skillName: skill.name,
+        skillId: skill.id,
+        element: skill.element,
+        accentColor: skill.vfxColor,
+        durationMs,
+      });
+      if (cutInTimerRef.current) {
+        window.clearTimeout(cutInTimerRef.current);
+      }
+      cutInTimerRef.current = window.setTimeout(() => {
+        setUltimateCutIn(null);
+        cutInTimerRef.current = null;
+      }, durationMs + 60);
     },
     [],
   );
@@ -938,6 +1511,21 @@ export default function App() {
       }
       if (heavyFlashTimerRef.current) {
         window.clearTimeout(heavyFlashTimerRef.current);
+      }
+      if (delayedFlashTimerRef.current) {
+        window.clearTimeout(delayedFlashTimerRef.current);
+      }
+      if (cutInTimerRef.current) {
+        window.clearTimeout(cutInTimerRef.current);
+      }
+      if (gateFocusTimerRef.current) {
+        window.clearTimeout(gateFocusTimerRef.current);
+      }
+      if (gateBannerTimerRef.current) {
+        window.clearTimeout(gateBannerTimerRef.current);
+      }
+      if (tipCalloutTimerRef.current) {
+        window.clearTimeout(tipCalloutTimerRef.current);
       }
     };
   }, []);
@@ -992,10 +1580,20 @@ export default function App() {
   useEffect(() => {
     if (gameState.status === 'VICTORY') {
       runWonRef.current = true;
-      gameAudio.playVictoryFanfare();
-    } else if (gameState.status === 'GAME_OVER') {
-      gameAudio.playDefeatMotif();
+      // Wait 160ms so the Battle/Boss loop finishes its immediate fade-out before the Victory fanfare
+      const id = window.setTimeout(() => {
+        gameAudio.playVictoryFanfare();
+      }, 160);
+      return () => window.clearTimeout(id);
     }
+    if (gameState.status === 'GAME_OVER') {
+      // Wait 150ms so the Battle/Boss loop finishes fading out cleanly before the Game Over motif
+      const id = window.setTimeout(() => {
+        gameAudio.playDefeatMotif();
+      }, 150);
+      return () => window.clearTimeout(id);
+    }
+    return undefined;
   }, [gameState.status]);
 
   // Android TV / Host Back-Key Handshake
@@ -1020,49 +1618,78 @@ export default function App() {
         target?.isContentEditable ||
         Boolean(target?.closest?.('input, textarea, select'));
 
-      // ESC = Universal Back / Cancel across every screen, submenu, and modal
+      // ESC = Strictly closes the single topmost UI layer in exact visual z-order
+      // (Editable Input -> Confirm -> Save Code -> Controls -> Pause Menu -> Map -> Stats/Ledger ->
+      //  Battle Target Selector -> Battle Sub-Menu -> Battle-End Overlay -> Shop/Dialogue -> Open Pause Menu)
+      // without ever triggering background interactions or cascading on key-repeat.
       if (e.key === 'Escape' || e.code === 'Escape') {
         e.preventDefault();
+        e.stopPropagation();
+        if (e.repeat) return;
+
         if (inInput && target instanceof HTMLElement) {
           target.blur();
           return;
         }
         if (confirmDialog) {
           gameAudio.playMenuNav();
+          clearAllGameplayInputs(200);
           setConfirmDialog(null);
+          return;
+        }
+        if (saveCodeModal) {
+          gameAudio.playMenuNav();
+          clearAllGameplayInputs(200);
+          setSaveCodeModal(null);
           return;
         }
         if (isHowToPlayOpen) {
           gameAudio.playMenuNav();
+          clearAllGameplayInputs(200);
           setIsHowToPlayOpen(false);
+          return;
+        }
+        if (isGameMenuOpen) {
+          gameAudio.playMenuNav();
+          if (mainMenuView !== 'main') {
+            setMainMenuView('main');
+            setFocusedMainMenuKey(
+              mainMenuView === 'save_load' ? 'save_load' : 'system',
+            );
+            return;
+          }
+          clearAllGameplayInputs(240);
+          setIsGameMenuOpen(false);
           return;
         }
         if (isMapOpen) {
           gameAudio.playMenuNav();
+          clearAllGameplayInputs(240);
           setIsMapOpen(false);
           return;
         }
         if (isPartyMenuOpen) {
           gameAudio.playMenuNav();
+          clearAllGameplayInputs(240);
           setIsPartyMenuOpen(false);
           return;
         }
         if (
           gameStateRef.current.status === 'PLAYING' &&
-          !isGameMenuOpen &&
           mode === 'BATTLE' &&
           battleRef.current
         ) {
           const curB = battleRef.current;
           if (curB.phase === 'SELECT_TARGET') {
             gameAudio.playMenuNav();
+            clearAllGameplayInputs(160);
             const backPhase =
               curB.pendingAction?.type === 'skill'
                 ? 'SELECT_SKILL'
                 : curB.pendingAction?.type === 'item'
                   ? 'SELECT_ITEM'
                   : 'PLAYER_MENU';
-            setBattle({
+            setBattleWithTransitionLock({
               ...curB,
               phase: backPhase,
               pendingAction: null,
@@ -1074,7 +1701,8 @@ export default function App() {
             curB.phase === 'SELECT_ITEM'
           ) {
             gameAudio.playMenuNav();
-            setBattle({
+            clearAllGameplayInputs(160);
+            setBattleWithTransitionLock({
               ...curB,
               phase: 'PLAYER_MENU',
               pendingAction: null,
@@ -1083,7 +1711,8 @@ export default function App() {
           }
           if (curB.phase === 'VICTORY_BANNER') {
             gameAudio.playConfirmSelect();
-            sharedInputRef.current.actions.confirm = false;
+            clearAllGameplayInputs(260);
+            triggerDangerGrace(ENCOUNTER_GRACE_SEC.battleWin);
             setBattle(null);
             setMode('EXPLORE');
             return;
@@ -1091,7 +1720,6 @@ export default function App() {
         }
         if (
           gameStateRef.current.status === 'PLAYING' &&
-          !isGameMenuOpen &&
           (mode === 'DIALOGUE' ||
             mode === 'SHOP_ARMORY' ||
             mode === 'SHOP_APOTHECARY' ||
@@ -1100,7 +1728,7 @@ export default function App() {
             mode === 'BOUNTY_BOARD')
         ) {
           gameAudio.playMenuNav();
-          sharedInputRef.current.actions.confirm = false;
+          clearAllGameplayInputs(260);
           setDialogueState(null);
           setMode('EXPLORE');
           return;
@@ -1111,15 +1739,18 @@ export default function App() {
         }
         if (gameStateRef.current.status === 'PLAYING') {
           gameAudio.playMenuNav();
-          Object.assign(sharedInputRef.current, createInitialInputSnapshot());
-          setIsGameMenuOpen((prev) => !prev);
+          clearAllGameplayInputs(200);
+          setMainMenuView('main');
+          setFocusedMainMenuKey('resume');
+          setMapPosSnapshot({...playerPosRef.current});
+          setIsGameMenuOpen(true);
         }
         return;
       }
 
-      if (inInput || confirmDialog) return;
+      if (inInput || confirmDialog || saveCodeModal) return;
 
-      // Space / Enter in Dialogue advances page or closes dialogue cleanly
+      // Space / Enter in Dialogue advances page or closes dialogue cleanly (no key-repeat bleed)
       if (
         gameStateRef.current.status === 'PLAYING' &&
         mode === 'DIALOGUE' &&
@@ -1132,6 +1763,8 @@ export default function App() {
           e.code === 'Space')
       ) {
         e.preventDefault();
+        e.stopPropagation();
+        if (e.repeat) return;
         gameAudio.playMenuNav();
         if (dialogueState.page + 1 < dialogueState.lines.length) {
           setDialogueState({
@@ -1139,18 +1772,19 @@ export default function App() {
             page: dialogueState.page + 1,
           });
         } else {
-          sharedInputRef.current.actions.confirm = false;
+          clearAllGameplayInputs(260);
           setDialogueState(null);
           setMode('EXPLORE');
         }
         return;
       }
 
-      // 1-4 hotkeys to switch heroes inside Guild Ledger or Party Creator
+      // 1-4 hotkeys to switch heroes inside Guild Ledger or Party Creator (never during battle UI)
       if (
         gameStateRef.current.status === 'PLAYING' &&
         !isGameMenuOpen &&
         !isHowToPlayOpen &&
+        !e.repeat &&
         ['1', '2', '3', '4'].includes(e.key)
       ) {
         const slot = Number.parseInt(e.key, 10) - 1;
@@ -1171,7 +1805,8 @@ export default function App() {
       // Shortcuts to Menus (active during PLAYING when outside Party Creation)
       if (
         gameStateRef.current.status !== 'PLAYING' ||
-        mode === 'PARTY_CREATE'
+        mode === 'PARTY_CREATE' ||
+        e.repeat
       ) {
         return;
       }
@@ -1182,6 +1817,7 @@ export default function App() {
       if (k === 'h') {
         e.preventDefault();
         gameAudio.playMenuNav();
+        clearAllGameplayInputs(200);
         setIsHowToPlayOpen((prev) => !prev);
         return;
       }
@@ -1192,6 +1828,7 @@ export default function App() {
       if (k === 'c' || k === 'i') {
         e.preventDefault();
         gameAudio.playMenuNav();
+        clearAllGameplayInputs(200);
         setIsGameMenuOpen(false);
         setIsMapOpen(false);
         if (isPartyMenuOpen && partyModalTab === 'character') {
@@ -1207,6 +1844,7 @@ export default function App() {
       if (k === 'q' || k === 'j') {
         e.preventDefault();
         gameAudio.playMenuNav();
+        clearAllGameplayInputs(200);
         setIsGameMenuOpen(false);
         setIsMapOpen(false);
         if (isPartyMenuOpen && partyModalTab === 'quests') {
@@ -1222,6 +1860,7 @@ export default function App() {
       if (k === 'l') {
         e.preventDefault();
         gameAudio.playMenuNav();
+        clearAllGameplayInputs(200);
         setIsGameMenuOpen(false);
         setIsMapOpen(false);
         if (isPartyMenuOpen && partyModalTab === 'lore') {
@@ -1237,6 +1876,7 @@ export default function App() {
       if (k === 'b') {
         e.preventDefault();
         gameAudio.playMenuNav();
+        clearAllGameplayInputs(200);
         setIsGameMenuOpen(false);
         setIsMapOpen(false);
         if (isPartyMenuOpen && partyModalTab === 'bestiary') {
@@ -1252,6 +1892,7 @@ export default function App() {
       if (k === 'm') {
         e.preventDefault();
         gameAudio.playMenuNav();
+        clearAllGameplayInputs(200);
         setIsGameMenuOpen(false);
         setIsPartyMenuOpen(false);
         setMapPosSnapshot({...playerPosRef.current});
@@ -1276,14 +1917,18 @@ export default function App() {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [
     confirmDialog,
+    saveCodeModal,
     isHowToPlayOpen,
     isPartyMenuOpen,
     partyModalTab,
     isMapOpen,
     isGameMenuOpen,
+    mainMenuView,
     mode,
     dialogueState,
     exitChat,
+    clearAllGameplayInputs,
+    setBattleWithTransitionLock,
   ]);
 
   // Track Total Playtime cleanly while actively playing (pauses during menus/title/victory)
@@ -1292,7 +1937,8 @@ export default function App() {
       gameState.status !== 'PLAYING' ||
       isGameMenuOpen ||
       isHowToPlayOpen ||
-      Boolean(confirmDialog)
+      Boolean(confirmDialog) ||
+      Boolean(saveCodeModal)
     ) {
       return;
     }
@@ -1301,7 +1947,13 @@ export default function App() {
       setPlaytimeSec((s) => s + 1);
     }, 1000);
     return () => window.clearInterval(id);
-  }, [gameState.status, isGameMenuOpen, isHowToPlayOpen, confirmDialog]);
+  }, [
+    gameState.status,
+    isGameMenuOpen,
+    isHowToPlayOpen,
+    confirmDialog,
+    saveCodeModal,
+  ]);
 
   // Periodically sync compass / map snapshot without touching useFrame setState
   useEffect(() => {
@@ -1324,7 +1976,8 @@ export default function App() {
       role: 'Alderbrook Guild Hall',
       isIntro: true,
       lines: [
-        'Welcome to Alderbrook! Gear up at the Armory and Apothecary, then conquer the three regional shrines: Mossback Hollow, Sunken Crypt, and Volcanic Caldera.\nReturn to me after clearing all three shrines to unlock Class Promotion and soar into the northern Dark Citadel!',
+        'Welcome to Alderbrook, Guild of Four!\nFirst, gear up at Torin’s Armory (NW), stock potions at the Apothecary (NE), and check the Guild Bounty Board.',
+        'When your party is ready, march out the West Gate into the Verdant Wilds toward your first shrine: Mossback Hollow.\nProve your valor across the frontiers—Class Promotion and the shadowed Dark Citadel await beyond...',
       ],
       page: 0,
       npcPortrait: {
@@ -1361,6 +2014,7 @@ export default function App() {
       setPartyModalTab('character');
       setAutoBattle(false);
       setArmoryTab('buy');
+      setApothecaryQty(1);
       setParty(createDefaultParty(clampedLevel));
       setGold(getConfig('startingGold') + (clampedLevel - 1) * 90);
       setInventory({potion: 3, elixir: 2, feather: 1, fire_bomb: 1});
@@ -1370,6 +2024,8 @@ export default function App() {
       setDiscoveredCampfires([]);
       setDiscoveredTowns(['alderbrook']);
       setActiveDungeon(null);
+      setCurrentDungeonRoom(null);
+      bossRoomAutoSavedRef.current = false;
       setOverworldReturnPos(null);
       setUnlockedDungeonDoors([]);
       setActivatedDungeonSwitches([]);
@@ -1380,17 +2036,34 @@ export default function App() {
       setSideQuests({...DEFAULT_SIDE_QUESTS});
       setInspectedMonoliths([]);
       setDefeatedSecretBosses([]);
+      setRevealedMapSecrets([]);
       setActiveVehicle('none');
       setShipPos(DEFAULT_SHIP_POS);
       setAirshipPos(DEFAULT_AIRSHIP_POS);
       setVehicleStatus({canDockBeach: false, canLandGrass: false});
       setBestiary({});
+      setSelectedBestiaryId(null);
       setBountyProgress({
         killsR1: 0,
         killsR2: 0,
         chestsOpened: 0,
         claimedIds: [],
       });
+      setPinnedBountyId(GUILD_BOUNTIES[0]?.id ?? null);
+      setShowBountyTracker(true);
+      setStarterChecklist({
+        armory: false,
+        bounty: false,
+        westGate: false,
+      });
+      setStarterChecklistTransitioned(clampedLevel > 1);
+      setTutorialTips((prev) => ({
+        enabled: prev.enabled,
+        seenBattleBreak: false,
+        seenDungeonEntry: false,
+        seenLowHpHeal: false,
+      }));
+      dismissTipCallout();
       setDefeatedBosses(
         clampedLevel === 2
           ? [1]
@@ -1405,12 +2078,17 @@ export default function App() {
       setVictoryCrowned(false);
       setRegion('town');
       setRegionBanner(null);
+      clearDungeonGateFeedback();
       setSprintToggle(false);
       playerPosRef.current = {x: 0, z: 9.5, rotY: 0};
+      setSceneSpawn({sceneKey: 'overworld', x: 0, z: 9.5, rotY: 0});
       setMapPosSnapshot({x: 0, z: 9.5, rotY: 0});
-      setDangerPct(0);
+      setNearDarkCitadel(false);
+      preBattleInventoryRef.current = null;
+      triggerDangerGrace(ENCOUNTER_GRACE_SEC.innReturn);
       setNearbyInteractable(null);
       setBattle(null);
+      setUltimateCutIn(null);
       setSelectedCreatorSlot(0);
       if (opts?.showIntro) {
         openGuildMasterIntro();
@@ -1445,14 +2123,13 @@ export default function App() {
     startRun(1, 0);
   }, [startRun]);
 
-  // Clean Game Over recovery: Revive at Alderbrook Inn (100% HP/MP, keeps all XP/gear/progress, -20% Gold)
+  // Soft-lock-proof Game Over recovery: Return to Alderbrook Inn
+  // Restores 100% HP/MP, keeps 100% of Gold, XP, levels, quests & gear, and restores pre-battle consumables
   const handleReviveAtInn = useCallback(() => {
     if (battleTimerRef.current) {
       window.clearTimeout(battleTimerRef.current);
       battleTimerRef.current = null;
     }
-    const penalty = Math.floor(gold * 0.2);
-    const nextGold = Math.max(0, gold - penalty);
     const revivedParty = partyRef.current.map((h) => ({
       ...h,
       hp: h.maxHp,
@@ -1461,6 +2138,19 @@ export default function App() {
       atkBuffTurns: 0,
       defBuffTurns: 0,
     }));
+
+    // Restore any consumables expended during the lost battle without losing any items
+    if (preBattleInventoryRef.current) {
+      const preInv = preBattleInventoryRef.current;
+      setInventory((cur) => {
+        const merged: Record<string, number> = {...cur};
+        for (const [itemId, preCount] of Object.entries(preInv)) {
+          merged[itemId] = Math.max(merged[itemId] ?? 0, preCount);
+        }
+        return merged;
+      });
+      preBattleInventoryRef.current = null;
+    }
 
     // Cleanly park any active vehicle back at its safe home dock/meadow if needed
     if (activeVehicle === 'ship') {
@@ -1472,23 +2162,33 @@ export default function App() {
     }
 
     const innCourtyard: PlayerMapPos = {x: 6.8, z: 13.0, rotY: 0};
-    Object.assign(sharedInputRef.current, createInitialInputSnapshot());
+    clearAllGameplayInputs(220);
     setParty(revivedParty);
-    setGold(nextGold);
     setUsedCampfires([]);
     setActiveDungeon(null);
+    setCurrentDungeonRoom(null);
+    setNearDarkCitadel(false);
+    bossRoomAutoSavedRef.current = false;
     setOverworldReturnPos(null);
     setVehicleStatus({canDockBeach: false, canLandGrass: false});
     setRegion('town');
     setRegionBanner(null);
+    clearDungeonGateFeedback();
+    dismissTipCallout();
     setBattle(null);
     setDialogueState(null);
     setNearbyInteractable(null);
-    setDangerPct(0);
+    triggerDangerGrace(ENCOUNTER_GRACE_SEC.innReturn);
     setIsGameMenuOpen(false);
     setIsPartyMenuOpen(false);
     setIsMapOpen(false);
     playerPosRef.current = innCourtyard;
+    setSceneSpawn({
+      sceneKey: 'overworld',
+      x: innCourtyard.x,
+      z: innCourtyard.z,
+      rotY: innCourtyard.rotY,
+    });
     setMapPosSnapshot(innCourtyard);
     setTeleportRequest((prev) => ({
       token: prev.token + 1,
@@ -1498,18 +2198,18 @@ export default function App() {
     setMode('EXPLORE');
     setGameState((prev) => ({...prev, status: 'PLAYING'}));
     setGameKey((prev) => prev + 1);
-    gameAudio.playPowerupChime();
+    gameAudio.playInnSleepMelody();
     showToast(
-      penalty > 0
-        ? `Revived at Alderbrook Inn! Full HP & MP restored (-${penalty}G, XP & gear kept).`
-        : 'Revived at Alderbrook Inn! Full HP & MP restored (XP & gear kept).',
+      'Returned to Alderbrook Inn! Full HP & MP restored — Gold, XP, gear & pre-battle items kept.',
     );
-  }, [gold, activeVehicle, showToast]);
+  }, [activeVehicle, clearAllGameplayInputs, triggerDangerGrace, showToast]);
 
   const handleResetSaveData = useCallback(() => {
-    clearLocalSave();
+    clearSaveMultiTier();
     setSavedGame(null);
+    savedGameRef.current = null;
     setConfirmDialog(null);
+    setSaveCodeModal(null);
     setIsGameMenuOpen(false);
     setIsHowToPlayOpen(false);
     setIsPartyMenuOpen(false);
@@ -1526,7 +2226,7 @@ export default function App() {
 
   const requestStartNewAdventure = useCallback(
     (entryMode: 'EXPLORE' | 'PARTY_CREATE') => {
-      const existing = readLocalSave();
+      const existing = readSaveSync().data ?? savedGameRef.current;
       const launch = () => {
         setConfirmDialog(null);
         gameAudio.playConfirmSelect();
@@ -1554,9 +2254,8 @@ export default function App() {
     [startRun],
   );
 
-  const saveGameToLocal = useCallback(
+  const buildSavePayload = useCallback(
     (opts?: {
-      kind?: 'auto' | 'manual';
       locationLabel?: string;
       partyOverride?: HeroMember[];
       goldOverride?: number;
@@ -1567,19 +2266,43 @@ export default function App() {
       playerPosOverride?: PlayerMapPos;
       defeatedBossesOverride?: number[];
       battlesWonOverride?: number;
-    }) => {
-      const targetParty = (opts?.partyOverride ?? partyRef.current).map((h) => ({
-        ...h,
-        defending: false,
-        atkBuffTurns: 0,
-        defBuffTurns: 0,
-      }));
+    }): LocalSaveData => {
+      const targetParty = (opts?.partyOverride ?? partyRef.current).map(
+        (h, idx) => ({
+          id: h.id,
+          slotIndex: idx,
+          name: h.name,
+          classId: h.classId,
+          promoted: Boolean(h.promoted),
+          skinColor: h.skinColor,
+          tunicColor: h.tunicColor,
+          pantsColor: h.pantsColor,
+          level: h.level,
+          xp: h.xp,
+          xpToNext: h.xpToNext,
+          hp: h.hp,
+          maxHp: h.maxHp,
+          mp: h.mp,
+          maxMp: h.maxMp,
+          atk: h.atk,
+          def: h.def,
+          mag: h.mag,
+          spd: h.spd,
+          weaponId: h.weaponId ?? null,
+          armorId: h.armorId ?? null,
+          accessoryId: h.accessoryId ?? null,
+          defending: false,
+          atkBuffTurns: 0,
+          defBuffTurns: 0,
+        }),
+      );
       const saveRegion = opts?.regionOverride ?? region;
       const locLabel =
         opts?.locationLabel ??
         REGION_LABELS[saveRegion]?.name ??
         'Alderbrook';
-      const payload: LocalSaveData = {
+      const srcPos = opts?.playerPosOverride ?? playerPosRef.current;
+      return {
         version: 1,
         savedAt: Date.now(),
         locationLabel: locLabel,
@@ -1604,35 +2327,46 @@ export default function App() {
         sideQuests: {...sideQuests},
         inspectedMonoliths: [...inspectedMonoliths],
         defeatedSecretBosses: [...defeatedSecretBosses],
+        revealedMapSecrets: [...revealedMapSecrets],
         activeDungeon,
-        overworldReturnPos,
+        overworldReturnPos: overworldReturnPos
+          ? [overworldReturnPos[0], overworldReturnPos[1]]
+          : null,
         activeVehicle,
         shipPos: [shipPos[0], shipPos[1]],
         airshipPos: [airshipPos[0], airshipPos[1]],
-        bestiary: {...bestiary},
+        bestiary: Object.fromEntries(
+          Object.entries(bestiary).map(([k, v]) => [
+            k,
+            {seen: v.seen, defeated: v.defeated},
+          ]),
+        ),
         bountyProgress: {
-          ...bountyProgress,
+          killsR1: bountyProgress.killsR1,
+          killsR2: bountyProgress.killsR2,
+          chestsOpened: bountyProgress.chestsOpened,
           claimedIds: [...bountyProgress.claimedIds],
         },
+        pinnedBountyId,
+        starterChecklist: {...starterChecklist},
+        tutorialTips: {...tutorialTips},
         defeatedBosses: [...(opts?.defeatedBossesOverride ?? defeatedBosses)],
+        partyPromoted: targetParty.every((h) => Boolean(h.promoted)),
+        finalBossGateUnlocked: checkFinalBossGate({
+          defeatedBosses: opts?.defeatedBossesOverride ?? defeatedBosses,
+          party: targetParty,
+        }).unlocked,
         playtimeSec,
         battlesWon: opts?.battlesWonOverride ?? battlesWon,
         victoryCrowned: opts?.victoryCrownedOverride ?? victoryCrowned,
+        audioSettings: {
+          sfxMuted,
+          musicMuted,
+          masterVolume,
+        },
         region: saveRegion,
-        playerPos: {...(opts?.playerPosOverride ?? playerPosRef.current)},
+        playerPos: {x: srcPos.x, z: srcPos.z, rotY: srcPos.rotY},
       };
-      const ok = writeLocalSave(payload);
-      if (ok) {
-        setSavedGame(payload);
-        triggerSaveBadge(
-          opts?.kind === 'auto' ? `AUTO-SAVED · ${locLabel}` : 'GAME SAVED',
-          opts?.kind ?? 'manual',
-        );
-      } else {
-        gameAudio.playErrorBuzz();
-        showToast('Could not write save to browser storage.');
-      }
-      return ok;
     },
     [
       region,
@@ -1652,6 +2386,7 @@ export default function App() {
       sideQuests,
       inspectedMonoliths,
       defeatedSecretBosses,
+      revealedMapSecrets,
       activeDungeon,
       overworldReturnPos,
       activeVehicle,
@@ -1659,13 +2394,65 @@ export default function App() {
       airshipPos,
       bestiary,
       bountyProgress,
+      pinnedBountyId,
+      starterChecklist,
+      tutorialTips,
       defeatedBosses,
       playtimeSec,
       battlesWon,
       victoryCrowned,
-      triggerSaveBadge,
-      showToast,
+      sfxMuted,
+      musicMuted,
+      masterVolume,
     ],
+  );
+
+  const saveGameToLocal = useCallback(
+    (opts?: {
+      kind?: 'auto' | 'manual';
+      locationLabel?: string;
+      partyOverride?: HeroMember[];
+      goldOverride?: number;
+      usedCampfiresOverride?: string[];
+      discoveredCampfiresOverride?: string[];
+      regionOverride?: WorldRegionId;
+      victoryCrownedOverride?: boolean;
+      playerPosOverride?: PlayerMapPos;
+      defeatedBossesOverride?: number[];
+      battlesWonOverride?: number;
+    }) => {
+      const payload = buildSavePayload(opts);
+      const res = writeSaveMultiTier(payload);
+      if (res) {
+        setSavedGame(res.data);
+        savedGameRef.current = res.data;
+        const locLabel = res.data.locationLabel;
+        if (res.ok) {
+          triggerSaveBadge(
+            opts?.kind === 'auto' ? `AUTO-SAVED · ${locLabel}` : 'GAME SAVED',
+            opts?.kind ?? 'manual',
+          );
+          if (opts?.kind === 'manual' && res.isEphemeral) {
+            showToast(
+              'Saved to fallback storage — copy your Save Code in the Menu for a permanent backup!',
+            );
+          }
+          return true;
+        }
+        // Even if sync storage was blocked, IndexedDB mirror & in-memory state succeeded; advise Save Code
+        triggerSaveBadge('SAVED (USE SAVE CODE)', opts?.kind ?? 'manual');
+        if (opts?.kind === 'manual') {
+          showToast(
+            'Browser blocked localStorage — open Save Code in the Menu to back up your progress!',
+          );
+        }
+        return true;
+      }
+      gameAudio.playErrorBuzz();
+      showToast('Could not serialize save data.');
+      return false;
+    },
+    [buildSavePayload, triggerSaveBadge, showToast],
   );
 
   // Post-game return: Save the Victory Crown icon onto the file and let players keep exploring!
@@ -1701,6 +2488,12 @@ export default function App() {
     setIsPartyMenuOpen(false);
     setIsMapOpen(false);
     playerPosRef.current = townPos;
+    setSceneSpawn({
+      sceneKey: 'overworld',
+      x: townPos.x,
+      z: townPos.z,
+      rotY: townPos.rotY,
+    });
     setMapPosSnapshot(townPos);
     setTeleportRequest((prev) => ({
       token: prev.token + 1,
@@ -1726,18 +2519,22 @@ export default function App() {
     );
   }, [defeatedBosses, saveGameToLocal, showToast]);
 
-  const loadSavedGame = useCallback(() => {
-    const data = readLocalSave();
-    if (!data) {
-      gameAudio.playErrorBuzz();
-      setSavedGame(null);
-      showToast('No valid save file found.');
-      return;
-    }
-    if (battleTimerRef.current) {
-      window.clearTimeout(battleTimerRef.current);
-      battleTimerRef.current = null;
-    }
+  const loadSavedGame = useCallback(
+    (explicitData?: LocalSaveData) => {
+      const data = explicitData ?? readSaveSync().data ?? savedGameRef.current;
+      if (!data) {
+        gameAudio.playErrorBuzz();
+        setSavedGame(null);
+        savedGameRef.current = null;
+        showToast('No valid save file found.');
+        return;
+      }
+      setSavedGame(data);
+      savedGameRef.current = data;
+      if (battleTimerRef.current) {
+        window.clearTimeout(battleTimerRef.current);
+        battleTimerRef.current = null;
+      }
     const clampedLevel = Math.min(
       Math.max(1, data.level ?? 1),
       TOTAL_LEVELS,
@@ -1755,6 +2552,7 @@ export default function App() {
     setPartyModalTab('character');
     setAutoBattle(false);
     setArmoryTab('buy');
+    setApothecaryQty(1);
 
     const safeParty = data.party.map((h, idx) => ({
       ...h,
@@ -1765,9 +2563,20 @@ export default function App() {
       atkBuffTurns: 0,
       defBuffTurns: 0,
     }));
+    const loadedDungeon: DungeonId | null =
+      data.activeDungeon && DUNGEONS[data.activeDungeon]
+        ? data.activeDungeon
+        : null;
+    const rawLoadedX = Number.isFinite(data.playerPos?.x) ? data.playerPos.x : 0;
+    const rawLoadedZ = Number.isFinite(data.playerPos?.z)
+      ? data.playerPos.z
+      : 9.5;
+    const [validatedX, validatedZ] = loadedDungeon
+      ? getSafeDungeonSpawn(DUNGEONS[loadedDungeon], rawLoadedX, rawLoadedZ)
+      : [rawLoadedX, rawLoadedZ];
     const safePos: PlayerMapPos = {
-      x: Number.isFinite(data.playerPos?.x) ? data.playerPos.x : 0,
-      z: Number.isFinite(data.playerPos?.z) ? data.playerPos.z : 9.5,
+      x: validatedX,
+      z: validatedZ,
       rotY: Number.isFinite(data.playerPos?.rotY) ? data.playerPos.rotY : 0,
     };
 
@@ -1819,6 +2628,9 @@ export default function App() {
     setDefeatedSecretBosses(
       Array.isArray(data.defeatedSecretBosses) ? data.defeatedSecretBosses : [],
     );
+    setRevealedMapSecrets(
+      Array.isArray(data.revealedMapSecrets) ? data.revealedMapSecrets : [],
+    );
     setActiveVehicle(data.activeVehicle ?? 'none');
     setShipPos(
       Array.isArray(data.shipPos) && data.shipPos.length === 2
@@ -1831,25 +2643,97 @@ export default function App() {
         : DEFAULT_AIRSHIP_POS,
     );
     setVehicleStatus({canDockBeach: false, canLandGrass: false});
-    setActiveDungeon(data.activeDungeon ?? null);
+    setActiveDungeon(loadedDungeon);
+    const loadedRoom = loadedDungeon
+      ? getDungeonRoomAt(DUNGEONS[loadedDungeon], safePos.x, safePos.z)
+      : null;
+    setCurrentDungeonRoom(loadedRoom);
+    // Avoid re-triggering auto-save immediately if save was already inside the boss chamber
+    bossRoomAutoSavedRef.current = Boolean(loadedRoom?.isBossRoom);
     setOverworldReturnPos(data.overworldReturnPos ?? null);
+    setSceneSpawn({
+      sceneKey: loadedDungeon ?? 'overworld',
+      x: safePos.x,
+      z: safePos.z,
+      rotY: safePos.rotY,
+    });
     setBestiary(data.bestiary ?? {});
-    setBountyProgress(
-      data.bountyProgress ?? {
-        killsR1: 0,
-        killsR2: 0,
-        chestsOpened: 0,
-        claimedIds: [],
-      },
-    );
-    setDefeatedBosses(
-      Array.isArray(data.defeatedBosses) ? data.defeatedBosses : [],
-    );
-    setPlaytimeSec(
+    setSelectedBestiaryId(null);
+    const loadedBounties = data.bountyProgress ?? {
+      killsR1: 0,
+      killsR2: 0,
+      chestsOpened: 0,
+      claimedIds: [],
+    };
+    setBountyProgress(loadedBounties);
+    if (data.pinnedBountyId !== undefined) {
+      setPinnedBountyId(data.pinnedBountyId);
+    } else {
+      const nextOpen = GUILD_BOUNTIES.find(
+        (b) => !loadedBounties.claimedIds.includes(b.id),
+      );
+      setPinnedBountyId(nextOpen?.id ?? null);
+    }
+    const loadedBosses = Array.isArray(data.defeatedBosses)
+      ? data.defeatedBosses
+      : [];
+    const loadedPlaytime =
       typeof data.playtimeSec === 'number' && Number.isFinite(data.playtimeSec)
         ? Math.max(0, Math.floor(data.playtimeSec))
-        : 0,
+        : 0;
+    const loadedHasGear = safeParty.some((h) =>
+      Boolean(h.weaponId || h.armorId || h.accessoryId),
     );
+    const loadedChecklist = data.starterChecklist
+      ? {
+          armory: Boolean(data.starterChecklist.armory || loadedHasGear),
+          bounty: Boolean(
+            data.starterChecklist.bounty ||
+              loadedBounties.claimedIds.length > 0,
+          ),
+          westGate: Boolean(
+            data.starterChecklist.westGate ||
+              loadedBosses.length > 0 ||
+              data.region === 'wilds' ||
+              data.region === 'briargate',
+          ),
+        }
+      : {
+          armory: loadedHasGear,
+          bounty: loadedBounties.claimedIds.length > 0,
+          westGate:
+            loadedBosses.length > 0 ||
+            data.region === 'wilds' ||
+            data.region === 'briargate',
+        };
+    setStarterChecklist(loadedChecklist);
+    setStarterChecklistTransitioned(
+      loadedPlaytime >= 300 ||
+        loadedBosses.length > 0 ||
+        (loadedChecklist.armory &&
+          loadedChecklist.bounty &&
+          loadedChecklist.westGate),
+    );
+    setTutorialTips(
+      data.tutorialTips
+        ? {
+            enabled: Boolean(data.tutorialTips.enabled),
+            seenBattleBreak: Boolean(data.tutorialTips.seenBattleBreak),
+            seenDungeonEntry: Boolean(data.tutorialTips.seenDungeonEntry),
+            seenLowHpHeal: Boolean(data.tutorialTips.seenLowHpHeal),
+          }
+        : {
+            enabled: true,
+            seenBattleBreak:
+              (typeof data.battlesWon === 'number' && data.battlesWon > 0) ||
+              loadedBosses.length > 0,
+            seenDungeonEntry: Boolean(loadedDungeon) || loadedBosses.length > 0,
+            seenLowHpHeal: false,
+          },
+    );
+    dismissTipCallout();
+    setDefeatedBosses(loadedBosses);
+    setPlaytimeSec(loadedPlaytime);
     setBattlesWon(
       typeof data.battlesWon === 'number' && Number.isFinite(data.battlesWon)
         ? Math.max(0, Math.floor(data.battlesWon))
@@ -1858,13 +2742,24 @@ export default function App() {
     setVictoryCrowned(
       Boolean(data.victoryCrowned || data.defeatedBosses?.includes(4)),
     );
+    if (data.audioSettings) {
+      setSfxMuted(Boolean(data.audioSettings.sfxMuted));
+      setMusicMuted(Boolean(data.audioSettings.musicMuted));
+      setMasterVolume(data.audioSettings.masterVolume);
+      gameAudio.setMuted(Boolean(data.audioSettings.sfxMuted));
+      gameAudio.setVolume(data.audioSettings.masterVolume * 0.85);
+    }
     setRegion(data.region ?? 'town');
     setRegionBanner(null);
+    clearDungeonGateFeedback();
     playerPosRef.current = safePos;
     setMapPosSnapshot(safePos);
-    setDangerPct(0);
+    setNearDarkCitadel(false);
+    preBattleInventoryRef.current = null;
+    triggerDangerGrace(ENCOUNTER_GRACE_SEC.innReturn);
     setNearbyInteractable(null);
     setDialogueState(null);
+    setSaveCodeModal(null);
     setBattle(null);
     setMode('EXPLORE');
     setGameState((prev) => ({
@@ -1882,13 +2777,140 @@ export default function App() {
     }
   }, [sdk, showToast]);
 
-  // Keep Start Screen save preview & cursor focus synced when returning to Start
-  useEffect(() => {
-    if (gameState.status === 'START') {
-      const found = readLocalSave();
-      setSavedGame(found);
-      setFocusedStartKey(found ? 'continue' : 'quick');
+  // Open compact Export / Import Save Code modal from Start Screen or Pause Menu
+  const openSaveCodeModal = useCallback(
+    (initialTab: 'export' | 'import') => {
+      gameAudio.playMenuNav();
+      const sourceData =
+        gameStateRef.current.status === 'PLAYING' && mode !== 'PARTY_CREATE'
+          ? buildSavePayload()
+          : (readSaveSync().data ?? savedGameRef.current);
+      const encoded = sourceData ? (encodeSaveCode(sourceData) ?? '') : '';
+      const resolvedTab =
+        initialTab === 'export' && !encoded ? 'import' : initialTab;
+      setSaveCodeModal({
+        tab: resolvedTab,
+        exportText: encoded,
+        importText: '',
+        statusMsg: null,
+        statusError: false,
+      });
+    },
+    [mode, buildSavePayload],
+  );
+
+  const handleCopySaveCode = useCallback(() => {
+    if (!saveCodeModal?.exportText) return;
+    const text = saveCodeModal.exportText;
+    const finishOk = () => {
+      gameAudio.playConfirmSelect();
+      setSaveCodeModal((prev) =>
+        prev
+          ? {
+              ...prev,
+              statusMsg: 'Save Code copied! Store it anywhere to resume later.',
+              statusError: false,
+            }
+          : null,
+      );
+    };
+    const fallbackCopy = () => {
+      try {
+        const el = exportCodeRef.current;
+        if (el) {
+          el.focus();
+          el.select();
+          el.setSelectionRange(0, text.length);
+          const ok = document.execCommand('copy');
+          if (ok) {
+            finishOk();
+            return;
+          }
+        }
+      } catch (err) {
+        console.warn('[SaveStorage] Fallback clipboard copy failed:', err);
+      }
+      setSaveCodeModal((prev) =>
+        prev
+          ? {
+              ...prev,
+              statusMsg: 'Select the code above and press Ctrl+C / Cmd+C to copy.',
+              statusError: false,
+            }
+          : null,
+      );
+    };
+
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      navigator.clipboard
+        .writeText(text)
+        .then(finishOk)
+        .catch(() => fallbackCopy());
+    } else {
+      fallbackCopy();
     }
+  }, [saveCodeModal]);
+
+  const handleImportSaveCode = useCallback(() => {
+    if (!saveCodeModal) return;
+    const {data, error} = decodeSaveCode(saveCodeModal.importText);
+    if (!data) {
+      gameAudio.playErrorBuzz();
+      setSaveCodeModal((prev) =>
+        prev
+          ? {
+              ...prev,
+              statusMsg: error ?? 'Invalid Save Code.',
+              statusError: true,
+            }
+          : null,
+      );
+      return;
+    }
+    const writeRes = writeSaveMultiTier(data);
+    const hydrated = writeRes?.data ?? data;
+    setSaveCodeModal(null);
+    loadSavedGame(hydrated);
+  }, [saveCodeModal, loadSavedGame]);
+
+  // Multi-tier async hydration (localStorage + IndexedDB + sessionStorage + window.name)
+  // Runs on mount and whenever returning to Start; NEVER writes default state or wipes valid saves.
+  useEffect(() => {
+    let cancelled = false;
+    const syncStorage = async () => {
+      const {read, health} = await hydrateSaveAndProbeStorage();
+      if (cancelled) return;
+      setStorageHealth(health);
+      const best =
+        read.data &&
+        (!savedGameRef.current ||
+          read.data.savedAt >= savedGameRef.current.savedAt)
+          ? read.data
+          : savedGameRef.current;
+      if (best) {
+        setSavedGame(best);
+        savedGameRef.current = best;
+      }
+      if (gameStateRef.current.status === 'START') {
+        setFocusedStartKey(best ? 'continue' : 'quick');
+      }
+    };
+    void syncStorage();
+
+    const onStorageEvent = (e: StorageEvent) => {
+      if (e.key !== SAVE_STORAGE_KEY && e.key !== null) return;
+      const synced = readSaveSync().data;
+      setSavedGame(synced);
+      savedGameRef.current = synced;
+      if (gameStateRef.current.status === 'START') {
+        setFocusedStartKey(synced ? 'continue' : 'quick');
+      }
+    };
+    window.addEventListener('storage', onStorageEvent);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('storage', onStorageEvent);
+    };
   }, [gameState.status]);
 
   usePlaygroundGameLifecycle(gameState, sdk);
@@ -1999,6 +3021,8 @@ export default function App() {
         opts?.secretBossId,
         opts?.questHuntId,
       );
+      // Snapshot pre-battle consumables so Game Over -> Return to Alderbrook Inn restores spent supplies
+      preBattleInventoryRef.current = {...inventory};
       const resetParty = partyRef.current.map((h) => ({
         ...h,
         defending: false,
@@ -2035,6 +3059,9 @@ export default function App() {
                   : opts?.dungeonId
                     ? `${DUNGEONS[opts.dungeonId].name} ambush! ${enemyNames} attacks!`
                     : `Wild ambush! ${enemyNames} blocks your path!`;
+      clearAllGameplayInputs(220);
+      clearDungeonGateFeedback();
+      dismissTipCallout();
       const newBattle: BattleState = {
         region: regionNum,
         isBoss: isSpecialBoss,
@@ -2055,11 +3082,11 @@ export default function App() {
         logHistory: [openingLog],
         vfx: null,
       };
-      setBattle(newBattle);
+      setBattleWithTransitionLock(newBattle, 260);
       setMode('BATTLE');
       gameAudio.playSwordSlash();
     },
-    [],
+    [inventory, clearAllGameplayInputs, setBattleWithTransitionLock],
   );
 
   // Advance turn cursor or start next round
@@ -2094,7 +3121,7 @@ export default function App() {
           while (hero.xp >= hero.xpToNext) {
             hero.xp -= hero.xpToNext;
             hero.level += 1;
-            hero.xpToNext = 45 + (hero.level - 1) * 35;
+            hero.xpToNext = getXpToNextLevel(hero.level);
             const addHp = Math.round(def.growthHp * hpMult);
             hero.maxHp += addHp;
             hero.hp = hero.maxHp;
@@ -2262,16 +3289,20 @@ export default function App() {
               : prev.level,
         }));
 
-        if (
+        // Let the Battle/Boss loop finish its immediate 180ms fade-out before sounding the victory stinger
+        const playLevelFanfare = Boolean(
           leveledUpNames.length > 0 ||
-          bossCleared ||
-          clearedSecretBossName ||
-          completedQuestHunt
-        ) {
-          gameAudio.playLevelUpFanfare();
-        } else {
-          gameAudio.playVictoryFanfare();
-        }
+            bossCleared ||
+            clearedSecretBossName ||
+            completedQuestHunt,
+        );
+        window.setTimeout(() => {
+          if (playLevelFanfare) {
+            gameAudio.playLevelUpFanfare();
+          } else {
+            gameAudio.playVictoryFanfare();
+          }
+        }, 180);
 
         const winLog = clearedSecretBossName
           ? `SECRET BOSS VANQUISHED! ${clearedSecretBossName} dropped ${droppedItems.join(' & ')} into your Stash!`
@@ -2290,11 +3321,15 @@ export default function App() {
                       : shatteredSealViaMiniBoss
                         ? `Mini-Boss Defeated! One Sanctum Seal shattered — check the Dungeon Map for remaining seals!`
                         : `Victory! Earned ${totalGold}g, ${totalXp} XP, and +${totalScore} Valor!`;
+        preBattleInventoryRef.current = null;
+        triggerDangerGrace(ENCOUNTER_GRACE_SEC.battleWin);
+        battleInputLockUntilRef.current = performance.now() + 260;
         setBattle({
           ...curBattle,
           enemies: nextEnemies,
           phase: 'VICTORY_BANNER',
           pendingAction: null,
+          vfx: null,
           log: winLog,
           logHistory: appendBattleLog(curBattle.logHistory, winLog),
           rewards: {
@@ -2312,6 +3347,7 @@ export default function App() {
 
       // Check Defeat
       if (nextParty.every((h) => h.hp <= 0)) {
+        clearAllGameplayInputs(220);
         setParty(nextParty);
         setBattle(null);
         setMode('EXPLORE');
@@ -2348,16 +3384,27 @@ export default function App() {
 
       const nextActor = order[cursor];
       setParty(updatedParty);
-      setBattle({
-        ...curBattle,
-        enemies: updatedEnemies,
-        turnOrder: order,
-        turnCursor: cursor,
-        phase: nextActor?.side === 'hero' ? 'PLAYER_MENU' : 'ENEMY_TURN',
-        pendingAction: null,
-      });
+      setBattleWithTransitionLock(
+        {
+          ...curBattle,
+          enemies: updatedEnemies,
+          turnOrder: order,
+          turnCursor: cursor,
+          phase: nextActor?.side === 'hero' ? 'PLAYER_MENU' : 'ENEMY_TURN',
+          pendingAction: null,
+          vfx: null,
+        },
+        nextActor?.side === 'hero' ? 170 : 0,
+      );
     },
-    [activatedDungeonSwitches, defeatedMiniBosses, unlockedDungeonDoors],
+    [
+      activatedDungeonSwitches,
+      defeatedMiniBosses,
+      unlockedDungeonDoors,
+      clearAllGameplayInputs,
+      setBattleWithTransitionLock,
+      triggerDangerGrace,
+    ],
   );
 
   // Automated enemy turn execution (transitions ENEMY_TURN -> RESOLVING once)
@@ -2471,7 +3518,7 @@ export default function App() {
         activeEnemy.chargingSpecial = true;
         const telegraphLog = `WARNING! ${activeEnemy.name} is charging ${activeEnemy.specialName}! Brace with Defend or Aegis!`;
         const vfxId = ++vfxIdRef.current;
-        gameAudio.playErrorBuzz();
+        gameAudio.playBossChargeTelegraph();
         setBattle({
           ...curBattle,
           enemies: workingEnemies,
@@ -2512,10 +3559,16 @@ export default function App() {
         if (h.hp <= 0) return h;
         if (!isBossAoe && i !== targetIdx) return h;
         const stats = getHeroTotalStats(h);
-        const powerMult = isBossAoe ? 1.48 : useSpecial ? 1.28 : 1.0;
+        const powerMult = isBossAoe
+          ? COMBAT_BALANCE_CONFIG.bossAoePowerMultiplier
+          : useSpecial
+            ? 1.28
+            : 1.0;
         const raw =
           activeEnemy.atk * powerMult * dmgScale - stats.def * 0.55;
-        const defendFactor = h.defending ? 0.42 : 1.0;
+        const defendFactor = h.defending
+          ? COMBAT_BALANCE_CONFIG.defendDamageMultiplier
+          : 1.0;
         const dmg = Math.max(
           3,
           Math.round((raw + randomInt(-2, 3)) * defendFactor),
@@ -2600,18 +3653,23 @@ export default function App() {
     advanceTurn,
   ]);
 
-  // Unified post-action resolution timer (advances turn cleanly for both heroes & enemies)
+  // Unified post-action resolution timer (advances turn cleanly for both heroes & enemies,
+  // preserving full 0.8s 1x / 0.45s 2x Level-4 signature cut-in & particle bursts!)
   const battleHitStopMs = battle?.vfx?.hitStopMs ?? 0;
+  const battleCutInMs = battle?.vfx?.isUltimate
+    ? (battle.vfx.cutInDurationMs ?? 0)
+    : 0;
 
   useEffect(() => {
     if (mode !== 'BATTLE' || battlePhase !== 'RESOLVING') return;
     if (isGameMenuOpen || isHowToPlayOpen || isPartyMenuOpen || isMapOpen) return;
 
+    const cutInLead = battleCutInMs > 0 ? Math.round(battleCutInMs * 0.82) : 0;
     const timerId = window.setTimeout(() => {
       const curBattle = battleRef.current;
       if (!curBattle || curBattle.phase !== 'RESOLVING') return;
       advanceTurn(partyRef.current, curBattle.enemies, curBattle);
-    }, (battleSpeed === 2 ? 410 : 760) + battleHitStopMs);
+    }, (battleSpeed === 2 ? 410 : 760) + battleHitStopMs + cutInLead);
 
     battleTimerRef.current = timerId;
     return () => {
@@ -2619,6 +3677,7 @@ export default function App() {
     };
   }, [
     battleHitStopMs,
+    battleCutInMs,
     mode,
     battlePhase,
     battleTurnCursor,
@@ -2638,12 +3697,16 @@ export default function App() {
     return party.find((h) => h.id === entry.id) ?? null;
   }, [battle, party]);
 
-  // Reset command cursor cleanly to Attack on each new hero turn
+  // Reset command cursor cleanly to Attack on each new hero turn & clear stale enemy hovers
   useEffect(() => {
-    if (mode === 'BATTLE' && battlePhase === 'PLAYER_MENU') {
+    if (mode !== 'BATTLE' || !battle) {
+      setHoveredBattleEnemyIdx(null);
+      return;
+    }
+    if (battlePhase === 'PLAYER_MENU') {
       setFocusedBattleCmd('attack');
     }
-  }, [mode, battlePhase, battleTurnCursor]);
+  }, [mode, battlePhase, battleTurnCursor, battle]);
 
   const executeHeroAction = useCallback(
     (
@@ -2657,13 +3720,21 @@ export default function App() {
       const curBattle = battleRef.current;
       const curParty = partyRef.current;
       if (!curBattle || !activeBattleHero) return;
+      const isPlayerTurnPhase =
+        curBattle.phase === 'PLAYER_MENU' ||
+        curBattle.phase === 'SELECT_SKILL' ||
+        curBattle.phase === 'SELECT_ITEM' ||
+        curBattle.phase === 'SELECT_TARGET';
+      if (!isPlayerTurnPhase || curBattle.vfx) return;
       const heroIdx = curParty.findIndex((h) => h.id === activeBattleHero.id);
-      if (heroIdx < 0) return;
+      if (heroIdx < 0 || curParty[heroIdx].hp <= 0) return;
+      battleInputLockUntilRef.current = performance.now() + 260;
 
       const stats = getHeroTotalStats(activeBattleHero);
       let nextParty = curParty.map((h) => ({...h}));
       let nextEnemies = curBattle.enemies.map((e) => ({...e}));
       let log = '';
+      let bossChargeDisrupted = false;
       let vfx: BattleState['vfx'] = null;
       const vfxId = ++vfxIdRef.current;
 
@@ -2675,6 +3746,9 @@ export default function App() {
         }
         if (Math.random() < 0.72 || assistOnRef.current) {
           gameAudio.playConfirmSelect();
+          clearAllGameplayInputs(260);
+          preBattleInventoryRef.current = null;
+          triggerDangerGrace(ENCOUNTER_GRACE_SEC.battleFlee);
           setBattle(null);
           setMode('EXPLORE');
           showToast('Escaped safely from combat!');
@@ -2705,47 +3779,119 @@ export default function App() {
       } else if (action.type === 'attack') {
         const enemy = nextEnemies[action.enemyIdx];
         if (!enemy || enemy.hp <= 0) return;
-        const crit = Math.random() < (activeBattleHero.classId === 'rogue' ? 0.3 : 0.14);
-        const breakMult = enemy.brokenTurns > 0 ? 1.4 : 1.0;
+        const crit =
+          Math.random() < (activeBattleHero.classId === 'rogue' ? 0.3 : 0.14);
+        const {
+          mult,
+          tag,
+          shieldCracked,
+          shieldBroken,
+          bossChargeDisrupted: disrupted,
+        } = applyEnemyShieldHit(enemy, 'steel', 1);
+        if (disrupted) bossChargeDisrupted = true;
+        const breakMult =
+          enemy.brokenTurns > 0
+            ? COMBAT_BALANCE_CONFIG.brokenDamageMultiplier
+            : 1.0;
         const dmg = Math.max(
           5,
           Math.round(
-            (stats.atk * (crit ? 1.55 : 1.05) - enemy.def * 0.45 + randomInt(-2, 3)) *
+            (stats.atk *
+              (crit ? COMBAT_BALANCE_CONFIG.critBasicMultiplier : 1.02) -
+              enemy.def * 0.45 +
+              randomInt(-2, 3)) *
+              mult *
               breakMult,
           ),
         );
         enemy.hp = Math.max(0, enemy.hp - dmg);
         gameAudio.playSwordSlash();
-        if (crit) {
-          gameAudio.playWeaknessHit();
-          triggerHeavyImpactFlash('rgba(253, 224, 71, 0.24)');
+        const isHeavy = crit || tag === 'WEAK' || shieldBroken;
+        if (isHeavy) {
+          if (shieldBroken) {
+            gameAudio.playShieldBreakShatter();
+          } else if (shieldCracked) {
+            gameAudio.playShieldCrack();
+          } else {
+            gameAudio.playWeaknessHit();
+          }
+          triggerHeavyImpactFlash(
+            disrupted
+              ? 'rgba(251, 146, 60, 0.42)'
+              : shieldBroken
+                ? 'rgba(251, 146, 60, 0.32)'
+                : 'rgba(253, 224, 71, 0.24)',
+          );
         }
-        log = `${activeBattleHero.name} strikes ${enemy.name} for ${dmg}${crit ? ' CRIT!' : ' dmg!'}`;
+        const suffix = disrupted
+          ? ' (SHIELD BREAK!)'
+          : shieldBroken
+            ? ' (SHIELD BREAK!)'
+            : crit
+              ? ' CRIT!'
+              : tag === 'WEAK'
+                ? ' (WEAK!)'
+                : ' dmg!';
+        log = `${activeBattleHero.name} strikes ${enemy.name} for ${dmg}${suffix}`;
         vfx = {
           id: vfxId,
           actorSide: 'hero',
           actorIndex: heroIdx,
           targetSide: 'enemy',
           targetIndex: action.enemyIdx,
-          color: crit ? '#fde047' : '#f8fafc',
+          color: isHeavy ? '#fde047' : '#f8fafc',
           kind: 'melee',
           element: 'steel',
-          text: crit ? `CRIT -${dmg}!` : `-${dmg}`,
-          textColor: crit ? '#fde047' : '#ffffff',
+          text: disrupted
+            ? `CHARGE DISRUPTED! -${dmg}`
+            : shieldBroken
+              ? `SHIELD BREAK! -${dmg}`
+              : crit
+                ? `CRIT -${dmg}!`
+                : tag === 'WEAK'
+                  ? `WEAK! -${dmg}`
+                  : `-${dmg}`,
+          textColor: isHeavy ? '#fde047' : '#ffffff',
           timestamp: performance.now(),
-          impactTier: crit ? 'heavy' : 'normal',
-          impactTag: crit ? 'CRIT' : undefined,
-          hitStopMs: crit ? (battleSpeed === 2 ? 70 : 115) : 0,
+          impactTier: isHeavy ? 'heavy' : 'normal',
+          impactTag:
+            shieldBroken || tag === 'WEAK'
+              ? 'BREAK'
+              : crit
+                ? 'CRIT'
+                : undefined,
+          hitStopMs:
+            shieldBroken || crit
+              ? battleSpeed === 2
+                ? 75
+                : 120
+              : tag === 'WEAK'
+                ? battleSpeed === 2
+                  ? 65
+                  : 100
+                : 0,
         };
       } else if (action.type === 'skill') {
         const sk = action.skill;
         const isUltimate = (sk.unlockLevel ?? 1) >= 4;
+        const cutInDurationMs = isUltimate
+          ? battleSpeed === 2
+            ? 450
+            : 800
+          : 0;
+        const ultFlashDelayMs = isUltimate
+          ? Math.round(cutInDurationMs * 0.48)
+          : 0;
         if (nextParty[heroIdx].mp < sk.mpCost) {
           gameAudio.playErrorBuzz();
           setBattle({...curBattle, log: `Not enough MP for ${sk.name}!`});
           return;
         }
         nextParty[heroIdx].mp -= sk.mpCost;
+        if (isUltimate) {
+          gameAudio.playLevelUpStinger();
+          triggerUltimateCutIn(activeBattleHero, sk, cutInDurationMs, vfxId);
+        }
 
         if (sk.kind === 'buff') {
           if (sk.id === 'battle_cry') {
@@ -2775,7 +3921,11 @@ export default function App() {
           }
           gameAudio.playPowerupChime();
           if (isUltimate) {
-            triggerHeavyImpactFlash('rgba(253, 224, 71, 0.58)', true);
+            triggerHeavyImpactFlash(
+              'rgba(253, 224, 71, 0.58)',
+              true,
+              ultFlashDelayMs,
+            );
           }
           vfx = {
             id: vfxId,
@@ -2785,8 +3935,12 @@ export default function App() {
             targetIndex: 'all',
             color: sk.vfxColor,
             kind: sk.id === 'divine_bastion' ? 'spell' : 'buff',
-            element: sk.element ?? (sk.id === 'divine_bastion' ? 'holy' : undefined),
+            element:
+              sk.element ?? (sk.id === 'divine_bastion' ? 'holy' : undefined),
             isUltimate,
+            skillId: sk.id,
+            skillName: sk.name,
+            cutInDurationMs,
             text: sk.name.toUpperCase(),
             textColor: '#fde047',
             timestamp: performance.now(),
@@ -2804,7 +3958,11 @@ export default function App() {
             );
             gameAudio.playPowerupChime();
             if (isUltimate) {
-              triggerHeavyImpactFlash('rgba(74, 222, 128, 0.56)', true);
+              triggerHeavyImpactFlash(
+                'rgba(74, 222, 128, 0.56)',
+                true,
+                ultFlashDelayMs,
+              );
             }
             log = `${activeBattleHero.name} casts ${sk.name} on the whole party (+${healAmt} HP)!`;
             vfx = {
@@ -2815,7 +3973,11 @@ export default function App() {
               targetIndex: 'all',
               color: '#4ade80',
               kind: 'heal',
+              element: sk.element,
               isUltimate,
+              skillId: sk.id,
+              skillName: sk.name,
+              cutInDurationMs,
               text: `+${healAmt} ALL`,
               textColor: '#4ade80',
               timestamp: performance.now(),
@@ -2837,6 +3999,8 @@ export default function App() {
               targetIndex: targetIdx,
               color: '#4ade80',
               kind: 'heal',
+              skillId: sk.id,
+              skillName: sk.name,
               text: `+${healAmt} HP`,
               textColor: '#4ade80',
               timestamp: performance.now(),
@@ -2849,31 +4013,30 @@ export default function App() {
             Math.random() < (activeBattleHero.classId === 'rogue' ? 0.26 : 0.14);
           let totalHits = 0;
           let hitWeak = false;
+          let shieldCracked = false;
           let shieldBroken = false;
           let hitResist = false;
           const shieldBreakAmt = isUltimate ? 2 : 1;
           nextEnemies.forEach((en) => {
             if (en.hp <= 0) return;
-            const {mult, tag} = getElementMultiplier(en, sk.element);
-            if (tag === 'WEAK') {
-              hitWeak = true;
-              if (en.brokenTurns <= 0 && en.shields > 0) {
-                en.shields = Math.max(0, en.shields - shieldBreakAmt);
-                if (en.shields === 0) {
-                  en.brokenTurns = 1;
-                  en.chargingSpecial = false;
-                  shieldBroken = true;
-                }
-              }
-            }
-            if (tag === 'RESIST') hitResist = true;
-            const breakMult = en.brokenTurns > 0 ? 1.4 : 1.0;
-            const critMult = crit ? 1.35 : 1.0;
+            const hit = applyEnemyShieldHit(en, sk.element, shieldBreakAmt);
+            if (hit.tag === 'WEAK') hitWeak = true;
+            if (hit.tag === 'RESIST') hitResist = true;
+            if (hit.shieldCracked) shieldCracked = true;
+            if (hit.shieldBroken) shieldBroken = true;
+            if (hit.bossChargeDisrupted) bossChargeDisrupted = true;
+            const breakMult =
+              en.brokenTurns > 0
+                ? COMBAT_BALANCE_CONFIG.brokenDamageMultiplier
+                : 1.0;
+            const critMult = crit
+              ? COMBAT_BALANCE_CONFIG.critAoeMultiplier
+              : 1.0;
             const baseDmg = Math.max(
               8,
-              baseStat * sk.power * critMult - en.def * 0.3 + randomInt(-2, 4),
+              baseStat * sk.power * critMult - en.def * 0.32 + randomInt(-2, 3),
             );
-            const dmg = Math.max(6, Math.round(baseDmg * mult * breakMult));
+            const dmg = Math.max(6, Math.round(baseDmg * hit.mult * breakMult));
             en.hp = Math.max(0, en.hp - dmg);
             totalHits += dmg;
           });
@@ -2884,20 +4047,30 @@ export default function App() {
           }
           const isHeavy = isUltimate || crit || hitWeak || shieldBroken;
           if (isHeavy) {
-            gameAudio.playWeaknessHit();
+            const impactDelaySec = ultFlashDelayMs / 1000;
+            if (shieldBroken) {
+              gameAudio.playShieldBreakShatter(impactDelaySec);
+            } else if (shieldCracked) {
+              gameAudio.playShieldCrack(impactDelaySec);
+            } else {
+              gameAudio.playWeaknessHit(impactDelaySec);
+            }
             triggerHeavyImpactFlash(
               isUltimate
                 ? sk.element === 'fire'
                   ? 'rgba(251, 146, 60, 0.62)'
                   : sk.element === 'ice'
-                    ? 'rgba(56, 189, 248, 0.58)'
+                    ? 'rgba(52, 211, 153, 0.56)'
                     : sk.element === 'holy'
                       ? 'rgba(253, 224, 71, 0.62)'
                       : 'rgba(248, 250, 252, 0.58)'
-                : shieldBroken
-                  ? 'rgba(251, 146, 60, 0.32)'
-                  : 'rgba(253, 224, 71, 0.24)',
+                : bossChargeDisrupted
+                  ? 'rgba(251, 146, 60, 0.44)'
+                  : shieldBroken
+                    ? 'rgba(251, 146, 60, 0.32)'
+                    : 'rgba(253, 224, 71, 0.24)',
               isUltimate,
+              ultFlashDelayMs,
             );
           }
           log = `${activeBattleHero.name} casts ${sk.name} across all foes (${totalHits} total dmg${shieldBroken ? ' · SHIELD BREAK!' : crit ? ' · CRIT!' : hitWeak ? ' · WEAKNESS!' : ''})!`;
@@ -2911,15 +4084,20 @@ export default function App() {
             kind: sk.kind === 'magic' ? 'spell' : 'melee',
             element: sk.element,
             isUltimate,
-            text: shieldBroken
-              ? `SHIELD BREAK! -${totalHits}`
-              : crit
-                ? `CRIT! -${totalHits}`
-                : hitWeak
-                  ? `WEAK! -${totalHits}`
-                  : hitResist
-                    ? `RESIST -${totalHits}`
-                    : `${sk.name}! -${totalHits}`,
+            skillId: sk.id,
+            skillName: sk.name,
+            cutInDurationMs,
+            text: bossChargeDisrupted
+              ? `CHARGE DISRUPTED! -${totalHits}`
+              : shieldBroken
+                ? `SHIELD BREAK! -${totalHits}`
+                : crit
+                  ? `CRIT! -${totalHits}`
+                  : hitWeak
+                    ? `WEAK! -${totalHits}`
+                    : hitResist
+                      ? `RESIST -${totalHits}`
+                      : `${sk.name}! -${totalHits}`,
             textColor: hitWeak || crit ? '#fde047' : sk.vfxColor,
             timestamp: performance.now(),
             impactTier: isHeavy ? 'heavy' : 'normal',
@@ -2950,21 +4128,26 @@ export default function App() {
             sk.kind === 'physical' &&
             Math.random() < (activeBattleHero.classId === 'rogue' ? 0.3 : 0.16);
           const armorPen = sk.id === 'aimed_shot' ? 0.15 : 0.35;
-          const {mult, tag} = getElementMultiplier(enemy, sk.element);
-          let shieldBroken = false;
-          if (tag === 'WEAK' && enemy.brokenTurns <= 0 && enemy.shields > 0) {
-            enemy.shields = Math.max(0, enemy.shields - (isUltimate ? 2 : 1));
-            if (enemy.shields === 0) {
-              enemy.brokenTurns = 1;
-              enemy.chargingSpecial = false;
-              shieldBroken = true;
-            }
-          }
-          const breakMult = enemy.brokenTurns > 0 ? 1.4 : 1.0;
-          const critMult = crit ? 1.42 : 1.0;
+          const {
+            mult,
+            tag,
+            shieldCracked,
+            shieldBroken,
+            bossChargeDisrupted: disrupted,
+          } = applyEnemyShieldHit(enemy, sk.element, isUltimate ? 2 : 1);
+          if (disrupted) bossChargeDisrupted = true;
+          const breakMult =
+            enemy.brokenTurns > 0
+              ? COMBAT_BALANCE_CONFIG.brokenDamageMultiplier
+              : 1.0;
+          const critMult = crit
+            ? COMBAT_BALANCE_CONFIG.critSkillMultiplier
+            : 1.0;
           const rawDmg = Math.max(
             9,
-            baseStat * sk.power * critMult - enemy.def * armorPen + randomInt(-2, 4),
+            baseStat * sk.power * critMult -
+              enemy.def * armorPen +
+              randomInt(-2, 3),
           );
           const dmg = Math.max(6, Math.round(rawDmg * mult * breakMult));
           enemy.hp = Math.max(0, enemy.hp - dmg);
@@ -2972,7 +4155,7 @@ export default function App() {
             enemy.poisonTurns = 3;
           }
           if (sk.id === 'holy_strike') {
-            const selfHeal = Math.round(nextParty[heroIdx].maxHp * 0.18);
+            const selfHeal = Math.round(nextParty[heroIdx].maxHp * 0.16);
             nextParty[heroIdx].hp = Math.min(
               nextParty[heroIdx].maxHp,
               nextParty[heroIdx].hp + selfHeal,
@@ -2989,7 +4172,14 @@ export default function App() {
           }
           const isHeavy = isUltimate || crit || tag === 'WEAK' || shieldBroken;
           if (isHeavy) {
-            gameAudio.playWeaknessHit();
+            const impactDelaySec = ultFlashDelayMs / 1000;
+            if (shieldBroken) {
+              gameAudio.playShieldBreakShatter(impactDelaySec);
+            } else if (shieldCracked) {
+              gameAudio.playShieldCrack(impactDelaySec);
+            } else {
+              gameAudio.playWeaknessHit(impactDelaySec);
+            }
             triggerHeavyImpactFlash(
               isUltimate
                 ? sk.element === 'poison'
@@ -2997,10 +4187,13 @@ export default function App() {
                   : sk.element === 'holy'
                     ? 'rgba(253, 224, 71, 0.62)'
                     : 'rgba(232, 121, 249, 0.58)'
-                : shieldBroken
-                  ? 'rgba(251, 146, 60, 0.32)'
-                  : 'rgba(253, 224, 71, 0.24)',
+                : bossChargeDisrupted
+                  ? 'rgba(251, 146, 60, 0.44)'
+                  : shieldBroken
+                    ? 'rgba(251, 146, 60, 0.32)'
+                    : 'rgba(253, 224, 71, 0.24)',
               isUltimate,
+              ultFlashDelayMs,
             );
           }
           const elemNote = shieldBroken
@@ -3023,15 +4216,20 @@ export default function App() {
             kind: sk.kind === 'magic' ? 'spell' : 'melee',
             element: sk.element,
             isUltimate,
-            text: shieldBroken
-              ? `SHIELD BREAK! -${dmg}`
-              : crit
-                ? `CRIT! -${dmg}`
-                : tag === 'WEAK'
-                  ? `WEAK! -${dmg}`
-                  : tag === 'RESIST'
-                    ? `RESIST -${dmg}`
-                    : `-${dmg}`,
+            skillId: sk.id,
+            skillName: sk.name,
+            cutInDurationMs,
+            text: bossChargeDisrupted
+              ? `CHARGE DISRUPTED! -${dmg}`
+              : shieldBroken
+                ? `SHIELD BREAK! -${dmg}`
+                : crit
+                  ? `CRIT! -${dmg}`
+                  : tag === 'WEAK'
+                    ? `WEAK! -${dmg}`
+                    : tag === 'RESIST'
+                      ? `RESIST -${dmg}`
+                      : `-${dmg}`,
             textColor:
               tag === 'WEAK' || crit
                 ? '#fde047'
@@ -3072,32 +4270,40 @@ export default function App() {
 
         if (item.kind === 'bomb') {
           let hitWeak = false;
+          let shieldCracked = false;
           let shieldBroken = false;
           nextEnemies.forEach((en) => {
             if (en.hp <= 0) return;
-            const {mult, tag} = getElementMultiplier(en, 'fire');
-            if (tag === 'WEAK') {
-              hitWeak = true;
-              if (en.brokenTurns <= 0 && en.shields > 0) {
-                en.shields = Math.max(0, en.shields - 1);
-                if (en.shields === 0) {
-                  en.brokenTurns = 1;
-                  en.chargingSpecial = false;
-                  shieldBroken = true;
-                }
-              }
-            }
-            const breakMult = en.brokenTurns > 0 ? 1.4 : 1.0;
-            en.hp = Math.max(0, en.hp - Math.round(item.power * mult * breakMult));
+            const hit = applyEnemyShieldHit(en, 'fire', 1);
+            if (hit.tag === 'WEAK') hitWeak = true;
+            if (hit.shieldCracked) shieldCracked = true;
+            if (hit.shieldBroken) shieldBroken = true;
+            if (hit.bossChargeDisrupted) bossChargeDisrupted = true;
+            const breakMult =
+              en.brokenTurns > 0
+                ? COMBAT_BALANCE_CONFIG.brokenDamageMultiplier
+                : 1.0;
+            en.hp = Math.max(
+              0,
+              en.hp - Math.round(item.power * hit.mult * breakMult),
+            );
           });
           gameAudio.playSpellCast();
           const isHeavy = hitWeak || shieldBroken;
           if (isHeavy) {
-            gameAudio.playWeaknessHit();
+            if (shieldBroken) {
+              gameAudio.playShieldBreakShatter();
+            } else if (shieldCracked) {
+              gameAudio.playShieldCrack();
+            } else {
+              gameAudio.playWeaknessHit();
+            }
             triggerHeavyImpactFlash(
-              shieldBroken
-                ? 'rgba(251, 146, 60, 0.32)'
-                : 'rgba(253, 224, 71, 0.24)',
+              bossChargeDisrupted
+                ? 'rgba(251, 146, 60, 0.44)'
+                : shieldBroken
+                  ? 'rgba(251, 146, 60, 0.32)'
+                  : 'rgba(253, 224, 71, 0.24)',
             );
           }
           log = `${activeBattleHero.name} hurls ${item.name} (${shieldBroken ? 'SHIELD BREAK!' : hitWeak ? 'FIRE WEAKNESS!' : `${item.power} fire dmg`}) to all foes!`;
@@ -3110,11 +4316,13 @@ export default function App() {
             color: isHeavy ? '#fde047' : '#f97316',
             kind: 'spell',
             element: 'fire',
-            text: shieldBroken
-              ? 'SHIELD BREAK!'
-              : hitWeak
-                ? 'WEAK! FIRE'
-                : `-${item.power} ALL`,
+            text: bossChargeDisrupted
+              ? 'CHARGE DISRUPTED!'
+              : shieldBroken
+                ? 'SHIELD BREAK!'
+                : hitWeak
+                  ? 'WEAK! FIRE'
+                  : `-${item.power} ALL`,
             textColor: isHeavy ? '#fde047' : '#fb923c',
             timestamp: performance.now(),
             impactTier: isHeavy ? 'heavy' : 'normal',
@@ -3125,7 +4333,10 @@ export default function App() {
           const targetIdx = action.targetIdx ?? heroIdx;
           const ally = nextParty[targetIdx];
           if (item.kind === 'revive') {
-            ally.hp = Math.max(1, Math.round(ally.maxHp * 0.6));
+            ally.hp = Math.max(
+              1,
+              Math.round(ally.maxHp * (item.power / 100)),
+            );
             gameAudio.playPowerupChime();
             log = `${activeBattleHero.name} revives ${ally.name} with ${item.name}!`;
             vfx = {
@@ -3176,22 +4387,48 @@ export default function App() {
         }
       }
 
+      let nextLogHistory = appendBattleLog(curBattle.logHistory, log);
+      if (bossChargeDisrupted) {
+        nextLogHistory = appendBattleLog(
+          nextLogHistory,
+          'Boss charge disrupted!',
+        );
+      }
+      const syncedOrder = pruneDefeatedFromTurnOrder(
+        curBattle.turnOrder,
+        curBattle.turnCursor,
+        nextEnemies,
+      );
       const animatingBattle: BattleState = {
         ...curBattle,
         enemies: nextEnemies,
+        turnOrder: syncedOrder.turnOrder,
+        turnCursor: syncedOrder.turnCursor,
         phase: 'RESOLVING',
         pendingAction: null,
-        log,
-        logHistory: appendBattleLog(curBattle.logHistory, log),
+        log: bossChargeDisrupted ? `${log} Boss charge disrupted!` : log,
+        logHistory: nextLogHistory,
         vfx,
       };
       setParty(nextParty);
       setBattle(animatingBattle);
     },
-    [activeBattleHero, inventory, battleSpeed, triggerHeavyImpactFlash, showToast],
+    [
+      activeBattleHero,
+      inventory,
+      battleSpeed,
+      triggerHeavyImpactFlash,
+      triggerUltimateCutIn,
+      clearAllGameplayInputs,
+      triggerDangerGrace,
+      showToast,
+    ],
   );
 
-  // Smart Auto-Battle helper when toggled ON during combat
+  // Smart Tactical Auto-Battle AI:
+  // 1. Cleric & Paladin heals trigger strictly when an ally drops below 60% HP.
+  // 2. Prioritizes elemental weaknesses against enemies with remaining Shields (disrupting Boss Charge when possible!).
+  // 3. Conserves high-MP / Level-4 skills away from low-HP enemies.
   useEffect(() => {
     if (
       !autoBattle ||
@@ -3211,55 +4448,289 @@ export default function App() {
       const curParty = partyRef.current;
       if (!curBattle || curBattle.phase !== 'PLAYER_MENU') return;
 
-      // If a boss is charging its AoE, auto-defend!
-      if (curBattle.enemies.some((e) => e.hp > 0 && e.chargingSpecial)) {
-        executeHeroAction({type: 'defend'});
-        return;
-      }
+      const livingEnemies = curBattle.enemies
+        .map((en, idx) => ({en, idx}))
+        .filter(({en}) => en.hp > 0);
+      if (livingEnemies.length === 0) return;
 
+      const heroStats = getHeroTotalStats(activeBattleHero);
       const unlockedSkills = HERO_CLASSES[activeBattleHero.classId].skills.filter(
         (sk) =>
           (sk.unlockLevel ?? 1) <= activeBattleHero.level &&
           activeBattleHero.mp >= sk.mpCost,
       );
 
-      // Heal low-HP ally if this hero has a heal skill
-      const injuredIdx = curParty.findIndex(
-        (h) => h.hp > 0 && h.hp / Math.max(1, h.maxHp) < 0.52,
-      );
-      const healSkill = unlockedSkills.find((sk) => sk.kind === 'heal');
-      if (injuredIdx >= 0 && healSkill) {
-        executeHeroAction({
-          type: 'skill',
-          skill: healSkill,
-          targetIdx: injuredIdx,
+      const estBasicDmg = (en: BattleEnemy) => {
+        const {mult} = getElementMultiplier(en, 'steel');
+        const breakMult =
+          en.brokenTurns > 0
+            ? COMBAT_BALANCE_CONFIG.brokenDamageMultiplier
+            : 1.0;
+        return Math.max(
+          5,
+          Math.round((heroStats.atk * 1.02 - en.def * 0.45) * mult * breakMult),
+        );
+      };
+
+      const isLowHpEnemy = (en: BattleEnemy) =>
+        en.hp / Math.max(1, en.maxHp) <= COMBAT_AI_CONFIG.lowHpEnemyRatio ||
+        en.hp <= estBasicDmg(en) * 1.15;
+
+      const isHighCostOrUltimate = (sk: SkillDef) =>
+        sk.mpCost >= COMBAT_AI_CONFIG.highMpSkillThreshold ||
+        (sk.unlockLevel ?? 1) >= 4;
+
+      const isSkillWastedOnLowHp = (
+        sk: SkillDef,
+        targetEnemy: BattleEnemy,
+      ): boolean => {
+        if (!isHighCostOrUltimate(sk)) return false;
+        if (sk.target === 'all_enemies') {
+          const healthyCount = livingEnemies.filter(
+            ({en}) => !isLowHpEnemy(en),
+          ).length;
+          return healthyCount === 0;
+        }
+        return isLowHpEnemy(targetEnemy);
+      };
+
+      // 1. CLERIC / PALADIN HEALS — Strictly gated to allies below 60% HP
+      const injuredAllies = curParty
+        .map((h, idx) => ({
+          h,
+          idx,
+          ratio: h.hp / Math.max(1, h.maxHp),
+        }))
+        .filter(
+          ({h, ratio}) =>
+            h.hp > 0 && ratio < COMBAT_AI_CONFIG.healHpThreshold,
+        )
+        .sort((a, b) => a.ratio - b.ratio);
+
+      if (injuredAllies.length > 0) {
+        if (activeBattleHero.classId === 'cleric') {
+          const massHeal = unlockedSkills.find((sk) => sk.id === 'mass_heal');
+          const singleHeal = unlockedSkills.find(
+            (sk) => sk.kind === 'heal' && sk.target === 'single_ally',
+          );
+          if (injuredAllies.length >= 2 && massHeal) {
+            executeHeroAction({type: 'skill', skill: massHeal});
+            return;
+          }
+          if (singleHeal) {
+            executeHeroAction({
+              type: 'skill',
+              skill: singleHeal,
+              targetIdx: injuredAllies[0].idx,
+            });
+            return;
+          }
+          if (massHeal) {
+            executeHeroAction({type: 'skill', skill: massHeal});
+            return;
+          }
+        } else if (activeBattleHero.classId === 'paladin') {
+          const bastion = unlockedSkills.find(
+            (sk) => sk.id === 'divine_bastion',
+          );
+          if (
+            bastion &&
+            (injuredAllies.length >= 2 || injuredAllies[0].ratio < 0.45)
+          ) {
+            executeHeroAction({type: 'skill', skill: bastion});
+            return;
+          }
+          const selfInjured = injuredAllies.some(
+            ({h}) => h.id === activeBattleHero.id,
+          );
+          const holyStrike = unlockedSkills.find(
+            (sk) => sk.id === 'holy_strike',
+          );
+          if (selfInjured && holyStrike) {
+            const preferredTarget =
+              livingEnemies.find(
+                ({en}) =>
+                  en.shields > 0 &&
+                  en.brokenTurns <= 0 &&
+                  en.weaknesses.includes('holy'),
+              ) ??
+              livingEnemies.find(({en}) => !isLowHpEnemy(en)) ??
+              livingEnemies[0];
+            executeHeroAction({
+              type: 'skill',
+              skill: holyStrike,
+              targetIdx: preferredTarget.idx,
+            });
+            return;
+          }
+        }
+      }
+
+      // 2. ELEMENTAL WEAKNESS PRIORITY AGAINST ENEMIES WITH REMAINING SHIELDS
+      //    (Charging Bosses prioritized first so Auto-Battle actively disrupts Boss Charge!)
+      const shieldedEnemies = livingEnemies
+        .filter(({en}) => en.shields > 0 && en.brokenTurns <= 0)
+        .sort((a, b) => {
+          const chargeDiff =
+            Number(Boolean(b.en.chargingSpecial)) -
+            Number(Boolean(a.en.chargingSpecial));
+          if (chargeDiff !== 0) return chargeDiff;
+          if (a.en.shields !== b.en.shields) return a.en.shields - b.en.shields;
+          return b.en.hp - a.en.hp;
         });
+
+      const offensiveSkills = unlockedSkills.filter(
+        (sk) => sk.kind === 'magic' || sk.kind === 'physical',
+      );
+
+      for (const {en: targetEn, idx: targetIdx} of shieldedEnemies) {
+        const weakSkills = offensiveSkills.filter((sk) => {
+          if (!sk.element || !targetEn.weaknesses.includes(sk.element)) {
+            return false;
+          }
+          // Allow breaking a charging boss's final shields immediately; otherwise never waste high-MP/Lv4 on low-HP foes
+          const canInterruptChargeNow =
+            Boolean(targetEn.isBoss && targetEn.chargingSpecial) &&
+            targetEn.shields <= ((sk.unlockLevel ?? 1) >= 4 ? 2 : 1);
+          if (!canInterruptChargeNow && isSkillWastedOnLowHp(sk, targetEn)) {
+            return false;
+          }
+          return true;
+        });
+
+        if (weakSkills.length > 0) {
+          // Prefer AoE weakness skill if 2+ shielded enemies share that element and aren't low-HP;
+          // otherwise choose the lowest-MP weakness skill to avoid burning Level-4 MP unnecessarily.
+          const scored = weakSkills
+            .map((sk) => {
+              const matchingShieldedCount =
+                sk.target === 'all_enemies'
+                  ? shieldedEnemies.filter(
+                      ({en}) =>
+                        sk.element && en.weaknesses.includes(sk.element),
+                    ).length
+                  : 1;
+              const isUlt = (sk.unlockLevel ?? 1) >= 4;
+              const breaksNow =
+                targetEn.shields <= (isUlt ? 2 : 1) ? 1 : 0;
+              const chargeInterruptBonus =
+                targetEn.isBoss && targetEn.chargingSpecial && breaksNow
+                  ? 40
+                  : 0;
+              const aoeBonus =
+                matchingShieldedCount >= 2 && !isLowHpEnemy(targetEn)
+                  ? matchingShieldedCount * 12
+                  : 0;
+              const score =
+                chargeInterruptBonus +
+                aoeBonus +
+                breaksNow * 8 -
+                sk.mpCost * 1.15 -
+                (isUlt && !targetEn.isBoss && matchingShieldedCount < 2
+                  ? 18
+                  : 0);
+              return {sk, score};
+            })
+            .sort((a, b) => b.score - a.score);
+
+          const chosen = scored[0].sk;
+          executeHeroAction({
+            type: 'skill',
+            skill: chosen,
+            targetIdx,
+          });
+          return;
+        }
+
+        // Basic steel Attack also cracks shields on steel-weak enemies (free, 0 MP!)
+        if (targetEn.weaknesses.includes('steel')) {
+          executeHeroAction({type: 'attack', enemyIdx: targetIdx});
+          return;
+        }
+      }
+
+      // 3. IF A BOSS IS CHARGING AND WE COULD NOT BREAK IT, BRACE WITH AEGIS OR DEFEND
+      const chargingBoss = livingEnemies.find(
+        ({en}) => en.isBoss && en.chargingSpecial && en.brokenTurns <= 0,
+      );
+      if (chargingBoss) {
+        const aegis = unlockedSkills.find((sk) => sk.id === 'party_aegis');
+        const needsDefBuff = curParty.some(
+          (h) => h.hp > 0 && h.defBuffTurns <= 0,
+        );
+        if (aegis && needsDefBuff) {
+          executeHeroAction({type: 'skill', skill: aegis});
+          return;
+        }
+        executeHeroAction({type: 'defend'});
         return;
       }
 
-      const livingEnemyIdx = curBattle.enemies.findIndex((e) => e.hp > 0);
-      if (livingEnemyIdx < 0) return;
+      // 4. NON-SHIELDED / BROKEN TARGET SELECTION & MP-CONSCIOUS OFFENSE
+      //    Prefer BROKEN enemies (1.4x damage) first, then lowest-HP foe to eliminate threats.
+      const sortedTargets = [...livingEnemies].sort((a, b) => {
+        const brokenDiff =
+          Number(b.en.brokenTurns > 0) - Number(a.en.brokenTurns > 0);
+        if (brokenDiff !== 0) return brokenDiff;
+        return a.en.hp - b.en.hp;
+      });
+      const primaryTarget = sortedTargets[0];
 
-      // Use weakness-matching offensive skill if MP > 40%
-      if (activeBattleHero.mp / Math.max(1, activeBattleHero.maxMp) > 0.35) {
-        const targetEnemy = curBattle.enemies[livingEnemyIdx];
-        const weakSkill = unlockedSkills.find(
-          (sk) =>
-            (sk.kind === 'magic' || sk.kind === 'physical') &&
-            sk.element &&
-            targetEnemy.weaknesses.includes(sk.element),
-        );
-        if (weakSkill) {
+      // Never spend high-MP or Level-4 skills on low-HP enemies; finish cleanly with a basic Attack
+      if (isLowHpEnemy(primaryTarget.en)) {
+        executeHeroAction({type: 'attack', enemyIdx: primaryTarget.idx});
+        return;
+      }
+
+      const mpRatio =
+        activeBattleHero.mp / Math.max(1, activeBattleHero.maxMp);
+      if (mpRatio >= COMBAT_AI_CONFIG.offenseMpReserveRatio) {
+        const healthyEnemyCount = livingEnemies.filter(
+          ({en}) => !isLowHpEnemy(en),
+        ).length;
+        const viableOffense = offensiveSkills
+          .filter((sk) => {
+            if (isSkillWastedOnLowHp(sk, primaryTarget.en)) return false;
+            if (
+              sk.element &&
+              primaryTarget.en.resistances.includes(sk.element)
+            ) {
+              return false;
+            }
+            // Reserve Level-4 ultimates for bosses or packs of 2+ healthy enemies
+            if (
+              (sk.unlockLevel ?? 1) >= 4 &&
+              !primaryTarget.en.isBoss &&
+              healthyEnemyCount < 2
+            ) {
+              return false;
+            }
+            return true;
+          })
+          .sort((a, b) => {
+            const aWeak =
+              a.element && primaryTarget.en.weaknesses.includes(a.element)
+                ? 1
+                : 0;
+            const bWeak =
+              b.element && primaryTarget.en.weaknesses.includes(b.element)
+                ? 1
+                : 0;
+            if (bWeak !== aWeak) return bWeak - aWeak;
+            return b.power - a.power;
+          });
+
+        if (viableOffense.length > 0) {
           executeHeroAction({
             type: 'skill',
-            skill: weakSkill,
-            targetIdx: livingEnemyIdx,
+            skill: viableOffense[0],
+            targetIdx: primaryTarget.idx,
           });
           return;
         }
       }
 
-      executeHeroAction({type: 'attack', enemyIdx: livingEnemyIdx});
+      executeHeroAction({type: 'attack', enemyIdx: primaryTarget.idx});
     }, battleSpeed === 2 ? 220 : 420);
 
     return () => window.clearTimeout(timerId);
@@ -3278,7 +4749,8 @@ export default function App() {
   ]);
 
   // Full 16-bit SNES Combat Keyboard Control:
-  // Arrows / WASD navigate Commands, Skills, Items & Targets; Space / Enter confirms; Esc / Backspace cancels; 1-5 shortcuts!
+  // Combat hotkeys (1-5) and Space/Enter are strictly gated to active PLAYER_TURN
+  // with zero active animations, target-confirmation transitions, or battle-end overlays.
   useEffect(() => {
     if (
       gameState.status !== 'PLAYING' ||
@@ -3287,7 +4759,9 @@ export default function App() {
       isGameMenuOpen ||
       isHowToPlayOpen ||
       isPartyMenuOpen ||
-      isMapOpen
+      isMapOpen ||
+      Boolean(confirmDialog) ||
+      Boolean(saveCodeModal)
     ) {
       return;
     }
@@ -3304,33 +4778,78 @@ export default function App() {
 
       const key = e.key;
       const low = key.toLowerCase();
-      const isUp = key === 'ArrowUp' || low === 'w' || key === 'ArrowLeft' || low === 'a';
-      const isDown = key === 'ArrowDown' || low === 's' || key === 'ArrowRight' || low === 'd';
-      const isConfirm = key === 'Enter' || key === ' ' || e.code === 'Space';
+      const isUp =
+        key === 'ArrowUp' || low === 'w' || key === 'ArrowLeft' || low === 'a';
+      const isDown =
+        key === 'ArrowDown' ||
+        low === 's' ||
+        key === 'ArrowRight' ||
+        low === 'd';
+      const isConfirm =
+        key === 'Enter' ||
+        e.code === 'Enter' ||
+        key === ' ' ||
+        e.code === 'Space';
+      const isCombatHotkey =
+        key === '1' || key === '2' || key === '3' || key === '4' || key === '5';
       const isBack = key === 'Backspace';
 
       // Quick battle utility shortcuts: X toggles 1x/2x speed, F toggles Auto-Battle
-      if (low === 'x') {
+      if (low === 'x' && !e.repeat) {
         e.preventDefault();
         gameAudio.playMenuNav();
         setBattleSpeed((s) => (s === 1 ? 2 : 1));
         return;
       }
-      if (low === 'f') {
+      if (low === 'f' && !e.repeat) {
         e.preventDefault();
         gameAudio.playMenuNav();
         setAutoBattle((a) => !a);
         return;
       }
 
-      if (battle.phase === 'VICTORY_BANNER') {
-        if (isConfirm) {
-          e.preventDefault();
-          gameAudio.playConfirmSelect();
-          sharedInputRef.current.actions.confirm = false;
-          setBattle(null);
-          setMode('EXPLORE');
+      const isPlayerTurnPhase =
+        battle.phase === 'PLAYER_MENU' ||
+        battle.phase === 'SELECT_SKILL' ||
+        battle.phase === 'SELECT_ITEM' ||
+        battle.phase === 'SELECT_TARGET';
+      const isBattleAnimationActive =
+        Boolean(battle.vfx) ||
+        Boolean(ultimateCutIn) ||
+        Boolean(heavyFlash) ||
+        battle.phase === 'RESOLVING' ||
+        battle.phase === 'ENEMY_TURN';
+      const isBattleEndOverlayActive =
+        battle.phase === 'VICTORY_BANNER' || gameState.status !== 'PLAYING';
+      const isTargetTransitionLocked =
+        performance.now() < battleInputLockUntilRef.current;
+
+      // Strict gate for combat hotkeys (1-5) and Space/Enter:
+      // NEVER fire outside PLAYER_TURN or during animations, target transitions, or battle-end overlays!
+      if (isCombatHotkey || isConfirm) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (
+          e.repeat ||
+          !isPlayerTurnPhase ||
+          !activeBattleHero ||
+          activeBattleHero.hp <= 0 ||
+          isBattleAnimationActive ||
+          isBattleEndOverlayActive ||
+          isTargetTransitionLocked
+        ) {
+          return;
         }
+      }
+
+      // Block navigation / cancel inputs whenever not in an interactive PLAYER_TURN state
+      if (
+        !isPlayerTurnPhase ||
+        !activeBattleHero ||
+        activeBattleHero.hp <= 0 ||
+        isBattleAnimationActive ||
+        isBattleEndOverlayActive
+      ) {
         return;
       }
 
@@ -3344,7 +4863,7 @@ export default function App() {
           executeHeroAction({type: 'attack', enemyIdx: living[0]});
         } else {
           setFocusedTargetIdx(living[0] ?? 0);
-          setBattle({
+          setBattleWithTransitionLock({
             ...battle,
             phase: 'SELECT_TARGET',
             pendingAction: {type: 'attack'},
@@ -3358,13 +4877,13 @@ export default function App() {
         gameAudio.playMenuNav();
         const firstSkill = HERO_CLASSES[activeBattleHero.classId].skills[0];
         setInspectedSkillId(firstSkill?.id ?? null);
-        setBattle({...battle, phase: 'SELECT_SKILL'});
+        setBattleWithTransitionLock({...battle, phase: 'SELECT_SKILL'});
       };
 
       const runItemMenu = () => {
         gameAudio.playMenuNav();
         setInspectedItemId(APOTHECARY_ITEMS[0]?.id ?? null);
-        setBattle({...battle, phase: 'SELECT_ITEM'});
+        setBattleWithTransitionLock({...battle, phase: 'SELECT_ITEM'});
       };
 
       const confirmSkill = (sk: SkillDef | undefined) => {
@@ -3383,7 +4902,7 @@ export default function App() {
               ? Math.max(0, battle.enemies.findIndex((en) => en.hp > 0))
               : Math.max(0, party.findIndex((p) => p.hp > 0));
           setFocusedTargetIdx(firstIdx);
-          setBattle({
+          setBattleWithTransitionLock({
             ...battle,
             phase: 'SELECT_TARGET',
             pendingAction: {type: 'skill', skill: sk},
@@ -3392,7 +4911,9 @@ export default function App() {
         }
       };
 
-      const confirmItem = (item: (typeof APOTHECARY_ITEMS)[number] | undefined) => {
+      const confirmItem = (
+        item: (typeof APOTHECARY_ITEMS)[number] | undefined,
+      ) => {
         if (!item || (inventory[item.id] ?? 0) <= 0) {
           gameAudio.playErrorBuzz();
           return;
@@ -3406,7 +4927,7 @@ export default function App() {
               ? Math.max(0, party.findIndex((p) => p.hp <= 0))
               : Math.max(0, party.findIndex((p) => p.hp > 0));
           setFocusedTargetIdx(firstAlly);
-          setBattle({
+          setBattleWithTransitionLock({
             ...battle,
             phase: 'SELECT_TARGET',
             pendingAction: {type: 'item', itemId: item.id},
@@ -3416,7 +4937,7 @@ export default function App() {
       };
 
       // 1. PLAYER COMMAND MENU
-      if (battle.phase === 'PLAYER_MENU' && activeBattleHero) {
+      if (battle.phase === 'PLAYER_MENU') {
         const cmds: Array<'attack' | 'skill' | 'item' | 'defend' | 'flee'> =
           battle.isBoss
             ? ['attack', 'skill', 'item', 'defend']
@@ -3432,37 +4953,32 @@ export default function App() {
           return;
         }
         if (isConfirm) {
-          e.preventDefault();
           if (focusedBattleCmd === 'attack') runAttackCommand();
           else if (focusedBattleCmd === 'skill') runSkillMenu();
           else if (focusedBattleCmd === 'item') runItemMenu();
-          else if (focusedBattleCmd === 'defend') executeHeroAction({type: 'defend'});
-          else if (focusedBattleCmd === 'flee' && !battle.isBoss) {
+          else if (focusedBattleCmd === 'defend') {
+            executeHeroAction({type: 'defend'});
+          } else if (focusedBattleCmd === 'flee' && !battle.isBoss) {
             executeHeroAction({type: 'flee'});
           }
           return;
         }
         if (key === '1') {
-          e.preventDefault();
           runAttackCommand();
         } else if (key === '2') {
-          e.preventDefault();
           runSkillMenu();
         } else if (key === '3') {
-          e.preventDefault();
           runItemMenu();
         } else if (key === '4') {
-          e.preventDefault();
           executeHeroAction({type: 'defend'});
         } else if (key === '5' && !battle.isBoss) {
-          e.preventDefault();
           executeHeroAction({type: 'flee'});
         }
         return;
       }
 
       // Backspace cancels out of submenus cleanly (Esc is also handled in global handler)
-      if (isBack) {
+      if (isBack && !e.repeat) {
         if (battle.phase === 'SELECT_TARGET') {
           e.preventDefault();
           gameAudio.playMenuNav();
@@ -3472,7 +4988,11 @@ export default function App() {
               : battle.pendingAction?.type === 'item'
                 ? 'SELECT_ITEM'
                 : 'PLAYER_MENU';
-          setBattle({...battle, phase: backPhase, pendingAction: null});
+          setBattleWithTransitionLock({
+            ...battle,
+            phase: backPhase,
+            pendingAction: null,
+          });
           return;
         }
         if (
@@ -3481,13 +5001,17 @@ export default function App() {
         ) {
           e.preventDefault();
           gameAudio.playMenuNav();
-          setBattle({...battle, phase: 'PLAYER_MENU', pendingAction: null});
+          setBattleWithTransitionLock({
+            ...battle,
+            phase: 'PLAYER_MENU',
+            pendingAction: null,
+          });
         }
         return;
       }
 
       // 2. SKILL LIST NAVIGATION
-      if (battle.phase === 'SELECT_SKILL' && activeBattleHero) {
+      if (battle.phase === 'SELECT_SKILL') {
         const skills = HERO_CLASSES[activeBattleHero.classId].skills;
         if (isUp || isDown) {
           e.preventDefault();
@@ -3502,18 +5026,18 @@ export default function App() {
           return;
         }
         if (isConfirm) {
-          e.preventDefault();
           const chosen =
             skills.find((s) => s.id === inspectedSkillId) ?? skills[0];
           confirmSkill(chosen);
           return;
         }
-        const num = Number.parseInt(key, 10);
-        if (Number.isFinite(num) && num >= 1 && num <= skills.length) {
-          e.preventDefault();
-          const sk = skills[num - 1];
-          setInspectedSkillId(sk.id);
-          confirmSkill(sk);
+        if (isCombatHotkey) {
+          const num = Number.parseInt(key, 10);
+          if (num >= 1 && num <= skills.length) {
+            const sk = skills[num - 1];
+            setInspectedSkillId(sk.id);
+            confirmSkill(sk);
+          }
         }
         return;
       }
@@ -3534,19 +5058,19 @@ export default function App() {
           return;
         }
         if (isConfirm) {
-          e.preventDefault();
           const chosen =
             APOTHECARY_ITEMS.find((it) => it.id === inspectedItemId) ??
             APOTHECARY_ITEMS[0];
           confirmItem(chosen);
           return;
         }
-        const num = Number.parseInt(key, 10);
-        if (Number.isFinite(num) && num >= 1 && num <= APOTHECARY_ITEMS.length) {
-          e.preventDefault();
-          const item = APOTHECARY_ITEMS[num - 1];
-          setInspectedItemId(item.id);
-          confirmItem(item);
+        if (isCombatHotkey) {
+          const num = Number.parseInt(key, 10);
+          if (num >= 1 && num <= APOTHECARY_ITEMS.length) {
+            const item = APOTHECARY_ITEMS[num - 1];
+            setInspectedItemId(item.id);
+            confirmItem(item);
+          }
         }
         return;
       }
@@ -3601,7 +5125,6 @@ export default function App() {
           return;
         }
         if (isConfirm) {
-          e.preventDefault();
           if (validIndices.length === 0) {
             gameAudio.playErrorBuzz();
             return;
@@ -3612,9 +5135,8 @@ export default function App() {
           executeOnTarget(chosenIdx);
           return;
         }
-        const num = Number.parseInt(key, 10);
-        if (Number.isFinite(num) && num >= 1 && num <= 6) {
-          e.preventDefault();
+        if (isCombatHotkey) {
+          const num = Number.parseInt(key, 10);
           const picked = targetingEnemy ? validIndices[num - 1] : num - 1;
           if (picked === undefined || !validIndices.includes(picked)) return;
           executeOnTarget(picked);
@@ -3628,6 +5150,8 @@ export default function App() {
     gameState.status,
     mode,
     battle,
+    ultimateCutIn,
+    heavyFlash,
     activeBattleHero,
     focusedBattleCmd,
     inspectedSkillId,
@@ -3639,7 +5163,10 @@ export default function App() {
     isHowToPlayOpen,
     isPartyMenuOpen,
     isMapOpen,
+    confirmDialog,
+    saveCodeModal,
     executeHeroAction,
+    setBattleWithTransitionLock,
   ]);
 
   // ============================================================================
@@ -3650,17 +5177,75 @@ export default function App() {
     (dungeonId: DungeonId) => {
       const d = DUNGEONS[dungeonId];
       gameAudio.playPowerupChime();
+      sharedInputRef.current.actions.confirm = false;
+      setActiveVehicle('none');
       setOverworldReturnPos(d.overworldReturn);
       const spawnPos: PlayerMapPos = {x: d.spawn[0], z: d.spawn[1], rotY: 0};
       playerPosRef.current = spawnPos;
+      setSceneSpawn({
+        sceneKey: dungeonId,
+        x: d.spawn[0],
+        z: d.spawn[1],
+        rotY: 0,
+      });
       setMapPosSnapshot(spawnPos);
       setNearbyInteractable(null);
       setDangerPct(0);
+      bossRoomAutoSavedRef.current = false;
+      setCurrentDungeonRoom(getDungeonRoomAt(d, d.spawn[0], d.spawn[1]));
+      clearDungeonGateFeedback();
       setActiveDungeon(dungeonId);
       handleRegionChange(dungeonId);
-      showToast(`Entered ${d.name}! Explore the chambers to unlock the Boss Sanctum.`);
+      if (tutorialTips.enabled && !tutorialTips.seenDungeonEntry) {
+        setTutorialTips((prev) => ({...prev, seenDungeonEntry: true}));
+        showTipCallout(
+          {
+            id: 'dungeon_entry',
+            title:
+              dungeonId === 'mossback_hollow'
+                ? 'OVERGROWN ENTRY TIP'
+                : 'DUNGEON TIP',
+            message:
+              'Step on glowing floor switches to unlock sealed gates, and check side alcoves for chests.',
+          },
+          11000,
+        );
+      } else {
+        showToast(
+          dungeonId === 'mossback_hollow'
+            ? 'Entered Mossback Hollow! Room 1: Overgrown Entry — find the Vine-Gate Switch!'
+            : `Entered ${d.name}! Explore the chambers to unlock the Boss Sanctum.`,
+        );
+      }
     },
-    [handleRegionChange, showToast],
+    [
+      handleRegionChange,
+      showToast,
+      tutorialTips.enabled,
+      tutorialTips.seenDungeonEntry,
+      showTipCallout,
+      clearDungeonGateFeedback,
+    ],
+  );
+
+  const handleDungeonRoomChange = useCallback(
+    (room: DungeonRoomDef | null) => {
+      setCurrentDungeonRoom(room);
+      if (!room || !activeDungeon) return;
+      const d = DUNGEONS[activeDungeon];
+      if (room.isBossRoom && !bossRoomAutoSavedRef.current) {
+        bossRoomAutoSavedRef.current = true;
+        saveGameToLocal({
+          kind: 'auto',
+          locationLabel: `${d.name} · ${room.shortName}`,
+          regionOverride: activeDungeon,
+          playerPosOverride: {...playerPosRef.current},
+        });
+        gameAudio.playConfirmSelect();
+        showToast(`Entered ${room.name} — Progress Auto-Saved!`);
+      }
+    },
+    [activeDungeon, saveGameToLocal, showToast],
   );
 
   const exitDungeon = useCallback(
@@ -3686,13 +5271,30 @@ export default function App() {
               ? 'ridge'
               : 'town');
       gameAudio.playPowerupChime();
+      sharedInputRef.current.actions.confirm = false;
       const outPos: PlayerMapPos = {x: destX, z: destZ, rotY: 0};
       playerPosRef.current = outPos;
+      setSceneSpawn({
+        sceneKey: 'overworld',
+        x: destX,
+        z: destZ,
+        rotY: 0,
+      });
       setMapPosSnapshot(outPos);
       setNearbyInteractable(null);
-      setDangerPct(0);
+      triggerDangerGrace(
+        customDest
+          ? ENCOUNTER_GRACE_SEC.fastTravel
+          : ENCOUNTER_GRACE_SEC.dungeonExit,
+      );
       setIsMapOpen(false);
+      clearDungeonGateFeedback();
+      if (activeTipCallout?.id === 'dungeon_entry') {
+        dismissTipCallout();
+      }
       setActiveDungeon(null);
+      setCurrentDungeonRoom(null);
+      bossRoomAutoSavedRef.current = false;
       setOverworldReturnPos(null);
       setRegion(outRegion);
       showToast(
@@ -3711,13 +5313,65 @@ export default function App() {
       const sw = d.switches.find((s) => s.id === switchId);
       const nextSwitches = [...activatedDungeonSwitches, switchId];
       setActivatedDungeonSwitches(nextSwitches);
-      gameAudio.playEquipGear();
-      gameAudio.playPowerupChime();
+      gameAudio.playStoneGrind();
+
+      const eventId = ++gateFocusIdRef.current;
+      const panDurationMs = 2150;
+      const emitGateFeedback = (
+        targetPos: [number, number],
+        style: 'vine' | 'iron' | 'boss',
+        title: string,
+        subtitle: string,
+      ) => {
+        if (gateFocusTimerRef.current) {
+          window.clearTimeout(gateFocusTimerRef.current);
+        }
+        if (gateBannerTimerRef.current) {
+          window.clearTimeout(gateBannerTimerRef.current);
+        }
+        setDungeonGateFocus({
+          id: eventId,
+          dungeonId,
+          targetPos,
+          style,
+          title,
+          subtitle,
+          timestamp: performance.now(),
+          durationMs: panDurationMs,
+        });
+        setGateUnlockBanner({
+          id: eventId,
+          title,
+          subtitle,
+          style,
+        });
+        gateFocusTimerRef.current = window.setTimeout(() => {
+          setDungeonGateFocus(null);
+          gateFocusTimerRef.current = null;
+        }, panDurationMs + 120);
+        gateBannerTimerRef.current = window.setTimeout(() => {
+          setGateUnlockBanner(null);
+          gateBannerTimerRef.current = null;
+        }, 2850);
+      };
 
       if (sw?.opensWingGate) {
-        triggerHeavyImpactFlash('rgba(253, 224, 71, 0.22)');
-        showToast(
-          `${sw.name} pulled! ${d.wingDoorName ?? 'The locked wing gate'} is now OPEN!`,
+        const isVine = d.wingDoorStyle === 'vine';
+        const gatePos: [number, number] = d.wingDoorCell
+          ? gridToWorld(d.wingDoorCell[0], d.wingDoorCell[1])
+          : [0, 0];
+        triggerHeavyImpactFlash(
+          isVine ? 'rgba(74, 222, 128, 0.22)' : 'rgba(253, 224, 71, 0.22)',
+        );
+        emitGateFeedback(
+          gatePos,
+          isVine ? 'vine' : 'iron',
+          isVine
+            ? 'Vine Gate Unlocked!'
+            : `${d.wingDoorName ?? 'Wing Gate'} Unlocked!`,
+          isVine
+            ? 'Passage to Forked Cavern is now open!'
+            : `${sw.name} opened the sealed passage!`,
         );
         return;
       }
@@ -3728,18 +5382,25 @@ export default function App() {
         defeatedMiniBosses,
         unlockedDungeonDoors,
       );
+      const bossGatePos = gridToWorld(d.bossDoorCell[0], d.bossDoorCell[1]);
       if (seals.isOpen) {
         setUnlockedDungeonDoors((prev) =>
           prev.includes(dungeonId) ? prev : [...prev, dungeonId],
         );
         triggerHeavyImpactFlash('rgba(52, 211, 153, 0.28)');
-        showToast(
-          `${sw?.name ?? 'Floor Switch'} activated! All ${seals.total} seals broken — Boss Sanctum Gate OPEN!`,
+        emitGateFeedback(
+          bossGatePos,
+          'boss',
+          'Boss Sanctum Unlocked!',
+          `All ${seals.total} seals broken — path to ${d.bossName} is open!`,
         );
       } else {
         triggerHeavyImpactFlash('rgba(253, 224, 71, 0.18)');
-        showToast(
-          `${sw?.name ?? 'Floor Switch'} activated! Sanctum Seals: ${seals.broken}/${seals.total}.`,
+        emitGateFeedback(
+          bossGatePos,
+          'boss',
+          `Sanctum Seal Broken (${seals.broken}/${seals.total})!`,
+          `${sw?.name ?? 'Floor Switch'} activated — ${seals.total - seals.broken} seal remaining.`,
         );
       }
     },
@@ -3748,7 +5409,6 @@ export default function App() {
       defeatedMiniBosses,
       unlockedDungeonDoors,
       triggerHeavyImpactFlash,
-      showToast,
     ],
   );
 
@@ -3784,7 +5444,14 @@ export default function App() {
   );
 
   const handleVehicleAction = useCallback(() => {
-    if (activeDungeon || activeVehicle === 'none') return;
+    if (
+      activeDungeon ||
+      activeVehicle === 'none' ||
+      isExploreInputBlocked ||
+      performance.now() < interactBlockedUntilRef.current
+    ) {
+      return;
+    }
     const cur = playerPosRef.current;
     if (activeVehicle === 'ship') {
       const dockPt = findDockBeachPoint(cur.x, cur.z);
@@ -3822,10 +5489,16 @@ export default function App() {
       }));
       showToast('Landed the Guild Airship!');
     }
-  }, [activeDungeon, activeVehicle, showToast]);
+  }, [activeDungeon, activeVehicle, isExploreInputBlocked, showToast]);
 
   const handleInteract = useCallback(
     (def: InteractableDef) => {
+      if (
+        isExploreInputBlocked ||
+        performance.now() < interactBlockedUntilRef.current
+      ) {
+        return;
+      }
       if (def.kind === 'board_ship') {
         handleBoardVehicle('ship');
         return;
@@ -3837,6 +5510,11 @@ export default function App() {
       // 1. GLOWING LORE MONOLITHS (5 scattered history monoliths + party XP bonus)
       if (def.kind === 'lore_monolith' && def.loreDef) {
         const lore = def.loreDef;
+        if (def.id === 'monolith_4') {
+          revealMapSecrets(['frostpeak_isle', 'secret_boss_frost']);
+        } else if (def.id === 'monolith_5') {
+          revealMapSecrets(['sunken_atoll', 'secret_boss_atoll']);
+        }
         const alreadyRead = inspectedMonoliths.includes(def.id);
         if (!alreadyRead) {
           setInspectedMonoliths((prev) => [...prev, def.id]);
@@ -4012,6 +5690,7 @@ export default function App() {
         }));
         setUsedDungeonSprings((prev) => [...prev, def.id]);
         setParty(healedParty);
+        triggerDangerGrace(ENCOUNTER_GRACE_SEC.campfireRest);
         gameAudio.playPowerupChime();
         triggerHeavyImpactFlash('rgba(56, 189, 248, 0.24)');
         saveGameToLocal({
@@ -4029,7 +5708,8 @@ export default function App() {
           speaker: def.name,
           role: d.name,
           lines: [
-            'Heavy iron bars seal off the North-East Ossuary! Search the South-East Crypt for the Ossuary Gate Lever to raise this portcullis.',
+            d.wingDoorHint ??
+              'Heavy iron bars seal off this passage! Search the chamber for a nearby switch or lever to open it.',
           ],
           page: 0,
         });
@@ -4116,6 +5796,7 @@ export default function App() {
           clothesColor: def.clothesColor,
           pantsColor: def.pantsColor,
         });
+        setApothecaryQty(1);
         setMode('SHOP_APOTHECARY');
         return;
       }
@@ -4126,6 +5807,9 @@ export default function App() {
       }
       if (def.kind === 'bounty_board') {
         gameAudio.playConfirmSelect();
+        setStarterChecklist((prev) =>
+          prev.bounty ? prev : {...prev, bounty: true},
+        );
         setMode('BOUNTY_BOARD');
         return;
       }
@@ -4179,7 +5863,8 @@ export default function App() {
         }));
         setUsedCampfires(nextUsed);
         setParty(healedParty);
-        gameAudio.playPowerupChime();
+        triggerDangerGrace(ENCOUNTER_GRACE_SEC.campfireRest);
+        gameAudio.playCampfireRest();
         saveGameToLocal({
           kind: 'auto',
           locationLabel: def.name,
@@ -4190,15 +5875,66 @@ export default function App() {
         showToast(`Rested at ${def.name}! Restored, Fast Travel unlocked & Auto-Saved!`);
         return;
       }
-      if (def.kind === 'boss_shrine' && def.bossRegion) {
-        gameAudio.playConfirmSelect();
-        if (def.bossRegion === 4 && !partyRef.current.every((h) => h.promoted)) {
+      if (def.kind === 'final_boss_gate') {
+        const gate = checkFinalBossGate({
+          defeatedBosses,
+          party: partyRef.current,
+        });
+        if (!gate.unlocked) {
           gameAudio.playErrorBuzz();
+          setDialogueState({
+            speaker: gate.headline,
+            role: 'Final Boss Gate · Dark Citadel',
+            lines: gate.dialogueLines,
+            page: 0,
+          });
+          setMode('DIALOGUE');
+          return;
+        }
+        if (def.id === 'final_boss_gate_pass') {
+          gameAudio.playStoneGrind();
+          gameAudio.playPowerupChime();
+          triggerHeavyImpactFlash('rgba(253, 224, 71, 0.28)');
+          setNearbyInteractable(null);
+          setTeleportRequest((prev) => ({
+            token: prev.token + 1,
+            x: 0,
+            z: -290,
+          }));
           showToast(
-            'Dark Citadel is sealed! Defeat all 3 Shrine Bosses and promote with Guild Master Vance.',
+            'Passed through the unsealed Obsidian Gate onto the Dark Citadel plateau!',
           );
           return;
         }
+        gameAudio.playConfirmSelect();
+        setDialogueState({
+          speaker: gate.headline,
+          role: 'Dark Citadel Sanctum Gate',
+          lines: gate.dialogueLines,
+          page: 0,
+        });
+        setMode('DIALOGUE');
+        return;
+      }
+      if (def.kind === 'boss_shrine' && def.bossRegion) {
+        if (def.bossRegion === 4) {
+          const gate = checkFinalBossGate({
+            defeatedBosses,
+            party: partyRef.current,
+          });
+          if (!gate.unlocked) {
+            gameAudio.playErrorBuzz();
+            setDialogueState({
+              speaker: gate.headline,
+              role: 'Final Boss Gate · Dark Citadel',
+              lines: gate.dialogueLines,
+              page: 0,
+            });
+            setMode('DIALOGUE');
+            return;
+          }
+        }
+        gameAudio.playConfirmSelect();
         if (defeatedBosses.includes(def.bossRegion)) {
           setDialogueState({
             speaker: def.name,
@@ -4214,8 +5950,18 @@ export default function App() {
         startBattle(def.bossRegion, def.bossRegion);
         return;
       }
-      // 4. MULTI-STEP CROSS-TOWN NPC SIDE QUESTS
+      // 4. MULTI-STEP CROSS-TOWN NPC SIDE QUESTS & ISLAND/SHRINE MAP HINTS
       if (def.kind === 'npc') {
+        if (def.id === 'portmire_npc_2') {
+          // Ferryman Rook hints at Frostpeak Isle (NE) & Sunken Atoll (SW)
+          revealMapSecrets(['frostpeak_isle', 'sunken_atoll']);
+        } else if (def.id === 'portmire_npc_3') {
+          // Watchwoman Nera hints at Frostpeak Isle (NE)
+          revealMapSecrets(['frostpeak_isle']);
+        } else if (def.id === 'ashenwatch_npc_3') {
+          // Scribe Orlo hints at mountain-ringed hidden shrines (Skycrest)
+          revealMapSecrets(['skycrest_shrine']);
+        }
         const npcPortrait = {
           role: (def.id === 'npc_mayor' ? 'mayor' : 'guard') as
             | 'mayor'
@@ -4418,6 +6164,7 @@ export default function App() {
       }
     },
     [
+      isExploreInputBlocked,
       defeatedBosses,
       defeatedMiniBosses,
       unlockedDungeonDoors,
@@ -4431,6 +6178,7 @@ export default function App() {
       inspectedMonoliths,
       defeatedSecretBosses,
       discoveredCampfires,
+      revealMapSecrets,
       handleBoardVehicle,
       triggerHeavyImpactFlash,
       enterDungeon,
@@ -4474,6 +6222,17 @@ export default function App() {
   const handleBuyGear = (gear: GearDef) => {
     const hero = party[shopHeroIdx];
     if (!hero) return;
+    if (
+      activeShop.shopId === 'alderbrook_armory' &&
+      gear.alderbrookUnlockShrines &&
+      regionalBossesCleared < gear.alderbrookUnlockShrines
+    ) {
+      gameAudio.playErrorBuzz();
+      showToast(
+        `${gear.name} unlocks in Alderbrook after Shrine ${gear.alderbrookUnlockShrines}!`,
+      );
+      return;
+    }
     const currentId =
       gear.slot === 'weapon'
         ? hero.weaponId
@@ -4503,6 +6262,9 @@ export default function App() {
       prev.map((h, i) =>
         i === shopHeroIdx ? applyGearChange(h, gear.slot, gear) : h,
       ),
+    );
+    setStarterChecklist((prev) =>
+      prev.armory ? prev : {...prev, armory: true},
     );
     showToast(`Equipped ${gear.name} on ${hero.name}!`);
   };
@@ -4538,6 +6300,9 @@ export default function App() {
       prev.map((h, i) =>
         i === heroIdx ? applyGearChange(h, gear.slot, gear) : h,
       ),
+    );
+    setStarterChecklist((prev) =>
+      prev.armory ? prev : {...prev, armory: true},
     );
   };
 
@@ -4643,24 +6408,43 @@ export default function App() {
         setActiveVehicle('none');
       }
       setVehicleStatus({canDockBeach: false, canLandGrass: false});
+      triggerDangerGrace(ENCOUNTER_GRACE_SEC.fastTravel);
       gameAudio.playPowerupChime();
       setIsMapOpen(false);
       setTeleportRequest((prev) => ({token: prev.token + 1, x, z}));
       showToast(`Fast Traveled to ${label}!`);
     },
-    [activeDungeon, activeVehicle, exitDungeon, showToast],
+    [activeDungeon, activeVehicle, exitDungeon, triggerDangerGrace, showToast],
   );
 
-  const handleBuyConsumable = (itemId: string, cost: number, name: string) => {
-    if (gold < cost) {
+  const handleBuyConsumable = (
+    itemId: string,
+    unitCost: number,
+    name: string,
+    qty = 1,
+  ) => {
+    const safeQty = Math.max(1, Math.floor(qty));
+    const totalCost = unitCost * safeQty;
+    if (gold < totalCost) {
       gameAudio.playErrorBuzz();
-      showToast('Not enough Gold!');
+      showToast(
+        safeQty > 1
+          ? `Not enough Gold for ${safeQty}x ${name} (${totalCost}G)!`
+          : 'Not enough Gold!',
+      );
       return;
     }
     gameAudio.playShopBuy();
-    setGold((g) => g - cost);
-    setInventory((prev) => ({...prev, [itemId]: (prev[itemId] ?? 0) + 1}));
-    showToast(`Purchased ${name}!`);
+    setGold((g) => g - totalCost);
+    setInventory((prev) => ({
+      ...prev,
+      [itemId]: (prev[itemId] ?? 0) + safeQty,
+    }));
+    showToast(
+      safeQty > 1
+        ? `Purchased ${safeQty}x ${name} (-${totalCost}G)!`
+        : `Purchased ${name}!`,
+    );
   };
 
   const handleInnRest = () => {
@@ -4672,7 +6456,8 @@ export default function App() {
     if (charge > 0) setGold(nextGold);
     setParty(healedParty);
     setUsedCampfires([]);
-    gameAudio.playPowerupChime();
+    triggerDangerGrace(ENCOUNTER_GRACE_SEC.innReturn);
+    gameAudio.playInnSleepMelody();
     saveGameToLocal({
       kind: 'auto',
       locationLabel: activeInn.name,
@@ -4731,16 +6516,39 @@ export default function App() {
       score: prev.score + 800,
       level: TOTAL_LEVELS,
     }));
+    const unlockedGateNow = checkFinalBossGate({
+      defeatedBosses,
+      party: promotedParty,
+    }).unlocked;
+    if (unlockedGateNow) {
+      gameAudio.playStoneGrind();
+    }
     gameAudio.playLevelUpFanfare();
-    triggerHeavyImpactFlash('rgba(253, 224, 71, 0.32)');
+    triggerHeavyImpactFlash('rgba(253, 224, 71, 0.36)');
     saveGameToLocal({
       kind: 'auto',
       locationLabel: 'Alderbrook Guild Hall',
       partyOverride: promotedParty,
       regionOverride: 'town',
     });
+    if (unlockedGateNow) {
+      if (gateBannerTimerRef.current) {
+        window.clearTimeout(gateBannerTimerRef.current);
+      }
+      setGateUnlockBanner({
+        id: ++gateFocusIdRef.current,
+        title: 'FINAL BOSS GATE UNSEALED!',
+        subtitle:
+          'All 3 Shrines Cleared & Class Promotion Complete — Dark Citadel & Airship Open!',
+        style: 'boss',
+      });
+      gateBannerTimerRef.current = window.setTimeout(() => {
+        setGateUnlockBanner(null);
+        gateBannerTimerRef.current = null;
+      }, 4200);
+    }
     showToast(
-      'CLASS PROMOTION COMPLETE! Guild Airship unlocked outside Alderbrook North Gate — fly over the mountains to the Dark Citadel!',
+      'CLASS PROMOTION COMPLETE! Final Boss Gate UNSEALED & Guild Airship unlocked outside Alderbrook North Gate!',
     );
     setMode('EXPLORE');
   };
@@ -4770,21 +6578,21 @@ export default function App() {
       if (hp <= 0 && feathers > 0) {
         feathers -= 1;
         usedFeathers += 1;
-        hp = Math.max(1, Math.round(h.maxHp * 0.6));
+        hp = Math.max(1, Math.round(h.maxHp * 0.55));
       }
       while (hp > 0 && hp < h.maxHp && (potions > 0 || hiPotions > 0)) {
-        if (h.maxHp - hp >= 85 && hiPotions > 0) {
+        if (h.maxHp - hp >= 75 && hiPotions > 0) {
           hiPotions -= 1;
           usedHiPotions += 1;
-          hp = Math.min(h.maxHp, hp + 130);
+          hp = Math.min(h.maxHp, hp + 115);
         } else if (potions > 0) {
           potions -= 1;
           usedPotions += 1;
-          hp = Math.min(h.maxHp, hp + 55);
+          hp = Math.min(h.maxHp, hp + 50);
         } else if (hiPotions > 0) {
           hiPotions -= 1;
           usedHiPotions += 1;
-          hp = Math.min(h.maxHp, hp + 130);
+          hp = Math.min(h.maxHp, hp + 115);
         }
       }
       return {...h, hp};
@@ -4833,10 +6641,17 @@ export default function App() {
       return;
     }
 
+    const nextClaimed = [...bountyProgress.claimedIds, bounty.id];
     setBountyProgress((prev) => ({
       ...prev,
       claimedIds: [...prev.claimedIds, bounty.id],
     }));
+    if (pinnedBountyId === bounty.id) {
+      const nextUnclaimed = GUILD_BOUNTIES.find(
+        (other) => !nextClaimed.includes(other.id),
+      );
+      setPinnedBountyId(nextUnclaimed?.id ?? null);
+    }
     setGold((g) => g + bounty.rewardGold);
     if (bounty.rewardItemId && bounty.rewardItemCount) {
       setInventory((prev) => ({
@@ -4861,7 +6676,7 @@ export default function App() {
       while (hero.xp >= hero.xpToNext) {
         hero.xp -= hero.xpToNext;
         hero.level += 1;
-        hero.xpToNext = 45 + (hero.level - 1) * 35;
+        hero.xpToNext = getXpToNextLevel(hero.level);
         const addHp = Math.round(def.growthHp * hpMult);
         hero.maxHp += addHp;
         hero.hp = hero.maxHp;
@@ -4919,7 +6734,10 @@ export default function App() {
       prev.map((h, i) => {
         if (i !== heroIdx) return h;
         if (item.kind === 'revive') {
-          return {...h, hp: Math.max(1, Math.round(h.maxHp * 0.6))};
+          return {
+            ...h,
+            hp: Math.max(1, Math.round(h.maxHp * (item.power / 100))),
+          };
         }
         if (item.kind === 'heal_hp') {
           return {...h, hp: Math.min(h.maxHp, h.hp + item.power)};
@@ -4931,29 +6749,33 @@ export default function App() {
   };
 
   const isMusicPlaying =
-    (gameState.status === 'PLAYING' || gameState.status === 'VICTORY') &&
+    (gameState.status === 'START' ||
+      gameState.status === 'PLAYING' ||
+      gameState.status === 'VICTORY') &&
     !isGameMenuOpen &&
     !isHowToPlayOpen;
   const activeMusicTheme: RetroThemeId =
-    gameState.status === 'VICTORY'
-      ? 'ending'
-      : mode === 'BATTLE' && battle
-        ? battle.phase === 'VICTORY_BANNER'
-          ? 'victory'
-          : battle.isBoss
-            ? 'boss'
-            : 'battle'
-        : activeDungeon
-          ? 'dungeon'
-          : activeVehicle !== 'none'
-            ? 'voyage'
-            : mode === 'PARTY_CREATE' ||
-                region === 'town' ||
-                region === 'briargate' ||
-                region === 'port_mire' ||
-                region === 'ashenwatch'
-              ? 'town'
-              : 'overworld';
+    gameState.status === 'START'
+      ? 'town'
+      : gameState.status === 'VICTORY'
+        ? 'ending'
+        : mode === 'BATTLE' && battle
+          ? battle.phase === 'VICTORY_BANNER'
+            ? 'victory'
+            : battle.isBoss
+              ? 'boss'
+              : 'battle'
+          : activeDungeon
+            ? 'dungeon'
+            : activeVehicle !== 'none'
+              ? 'voyage'
+              : mode === 'PARTY_CREATE' ||
+                  region === 'town' ||
+                  region === 'briargate' ||
+                  region === 'port_mire' ||
+                  region === 'ashenwatch'
+                ? 'town'
+                : 'overworld';
   const activeRegionMeta = REGION_LABELS[region] ?? REGION_LABELS.town;
   const creatorHero = party[selectedCreatorSlot] ?? party[0];
   const inspectedHero = party[partySheetHeroIdx] ?? party[0];
@@ -4966,6 +6788,15 @@ export default function App() {
   ).length;
   const isPartyPromoted = party.length > 0 && party.every((h) => Boolean(h.promoted));
   const canPromote = regionalBossesCleared >= 3 && !isPartyPromoted;
+  const citadelGateStatus = useMemo(
+    () =>
+      checkFinalBossGate({
+        defeatedBosses,
+        party,
+        partyPromoted: isPartyPromoted,
+      }),
+    [defeatedBosses, party, isPartyPromoted],
+  );
   const shipUnlocked = defeatedBosses.includes(2);
   const airshipUnlocked = isPartyPromoted;
 
@@ -4974,6 +6805,155 @@ export default function App() {
       !bountyProgress.claimedIds.includes(b.id) &&
       getBountyCount(b) >= b.goal,
   ).length;
+
+  const pinnedBounty = useMemo(() => {
+    if (!pinnedBountyId) return null;
+    if (bountyProgress.claimedIds.includes(pinnedBountyId)) return null;
+    return GUILD_BOUNTIES.find((b) => b.id === pinnedBountyId) ?? null;
+  }, [pinnedBountyId, bountyProgress.claimedIds]);
+
+  // Auto-detect Starter Checklist Step 3 as soon as the party crosses Alderbrook's West Gate
+  useEffect(() => {
+    if (
+      gameState.status !== 'PLAYING' ||
+      activeDungeon ||
+      starterChecklist.westGate
+    ) {
+      return;
+    }
+    if (
+      region === 'wilds' ||
+      region === 'briargate' ||
+      (mapPosSnapshot.x <= -24.2 && Math.abs(mapPosSnapshot.z - 1) <= 16)
+    ) {
+      setStarterChecklist((prev) =>
+        prev.westGate ? prev : {...prev, westGate: true},
+      );
+    }
+  }, [
+    gameState.status,
+    activeDungeon,
+    region,
+    mapPosSnapshot.x,
+    mapPosSnapshot.z,
+    starterChecklist.westGate,
+  ]);
+
+  // Smoothly transition from Starter Checklist -> Active Main Quest once all 3 steps check off (or after 5 minutes)
+  const starterAllChecked =
+    starterChecklist.armory &&
+    starterChecklist.bounty &&
+    starterChecklist.westGate;
+  useEffect(() => {
+    if (starterChecklistTransitioned) return;
+    if (playtimeSec >= 300 || defeatedBosses.length > 0) {
+      setStarterChecklistTransitioned(true);
+      return;
+    }
+    if (!starterAllChecked) return;
+    const id = window.setTimeout(() => {
+      setStarterChecklistTransitioned(true);
+    }, 2400);
+    return () => window.clearTimeout(id);
+  }, [
+    starterAllChecked,
+    starterChecklistTransitioned,
+    playtimeSec,
+    defeatedBosses.length,
+  ]);
+
+  const isStarterChecklistActive =
+    !starterChecklistTransitioned &&
+    playtimeSec < 300 &&
+    defeatedBosses.length === 0;
+  const starterDoneCount =
+    (starterChecklist.armory ? 1 : 0) +
+    (starterChecklist.bounty ? 1 : 0) +
+    (starterChecklist.westGate ? 1 : 0);
+
+  // ONE-TIME CONTEXTUAL TIP 1: First Battle (Turn 1) — Shield & Elemental Weakness BREAK callout
+  useEffect(() => {
+    if (
+      gameState.status !== 'PLAYING' ||
+      mode !== 'BATTLE' ||
+      !battle ||
+      battle.phase === 'VICTORY_BANNER'
+    ) {
+      if (activeTipCallout?.id === 'battle_break') {
+        dismissTipCallout();
+      }
+      return;
+    }
+    if (!tutorialTips.enabled || tutorialTips.seenBattleBreak) return;
+    const firstWeakness = battle.enemies.find((e) => e.weaknesses.length > 0)
+      ?.weaknesses[0];
+    setTutorialTips((prev) => ({...prev, seenBattleBreak: true}));
+    showTipCallout({
+      id: 'battle_break',
+      title: 'SHIELD BREAK TIP',
+      message: `Match an enemy's elemental weakness icon to crack their Shield. At 0 Shield, they BREAK—stunned for 1 turn and taking ${COMBAT_BALANCE_CONFIG.brokenDamageMultiplier}x damage.`,
+      weaknessPreview: firstWeakness ?? 'fire',
+    });
+  }, [
+    gameState.status,
+    mode,
+    battle,
+    tutorialTips.enabled,
+    tutorialTips.seenBattleBreak,
+    activeTipCallout?.id,
+    showTipCallout,
+    dismissTipCallout,
+  ]);
+
+  // ONE-TIME CONTEXTUAL TIP 3: First time any hero drops below 35% HP outside battle
+  useEffect(() => {
+    if (
+      gameState.status !== 'PLAYING' ||
+      mode !== 'EXPLORE' ||
+      battle ||
+      isGameMenuOpen ||
+      isHowToPlayOpen ||
+      isPartyMenuOpen ||
+      isMapOpen ||
+      !tutorialTips.enabled ||
+      tutorialTips.seenLowHpHeal
+    ) {
+      return;
+    }
+    const lowHero = party.find((h) => h.hp / Math.max(1, h.maxHp) < 0.35);
+    if (!lowHero) return;
+    setTutorialTips((prev) => ({...prev, seenLowHpHeal: true}));
+    showTipCallout(
+      {
+        id: 'low_hp_heal',
+        title: 'LOW HP WARNING',
+        message: `${lowHero.name} is below 35% HP! Tap Heal All inside the Guild Ledger (C) or rest at a Field Campfire.`,
+      },
+      12000,
+    );
+  }, [
+    gameState.status,
+    mode,
+    battle,
+    party,
+    isGameMenuOpen,
+    isHowToPlayOpen,
+    isPartyMenuOpen,
+    isMapOpen,
+    tutorialTips.enabled,
+    tutorialTips.seenLowHpHeal,
+    showTipCallout,
+  ]);
+
+  const activeBestiaryEntry = useMemo(() => {
+    if (selectedBestiaryId && bestiary[selectedBestiaryId]) {
+      return ENEMY_TEMPLATES[selectedBestiaryId];
+    }
+    const firstDiscovered = Object.values(ENEMY_TEMPLATES).find((tpl) =>
+      Boolean(bestiary[tpl.id]),
+    );
+    return firstDiscovered ?? null;
+  }, [selectedBestiaryId, bestiary]);
 
   // Compute current primary objective direction & distance (supports both Indoor Dungeons & Overworld)
   const compassObjective = useMemo(() => {
@@ -4993,6 +6973,17 @@ export default function App() {
         tx = d.portalPosition[0];
         tz = d.portalPosition[2];
         label = 'Overworld Exit Portal';
+      } else if (
+        d.wingSwitchId &&
+        !activatedDungeonSwitches.includes(d.wingSwitchId) &&
+        d.wingDoorStyle === 'vine'
+      ) {
+        const vineSw = d.switches.find((sw) => sw.id === d.wingSwitchId);
+        if (vineSw) {
+          tx = vineSw.position[0];
+          tz = vineSw.position[2];
+          label = vineSw.name;
+        }
       } else if (!seals.isOpen) {
         const nextSw = d.switches.find(
           (sw) => !activatedDungeonSwitches.includes(sw.id),
@@ -5059,14 +7050,55 @@ export default function App() {
     mapPosSnapshot.z,
   ]);
 
-  // Compute upcoming 6 actors for Battle Turn-Order Bar
+  // Resolve which enemy sprite should highlight right now (hovered ORDER badge / arena hover / active target focus)
+  const isSelectingSingleEnemy = Boolean(
+    mode === 'BATTLE' &&
+      battle &&
+      battle.phase === 'SELECT_TARGET' &&
+      (battle.pendingAction?.type === 'attack' ||
+        (battle.pendingAction?.type === 'skill' &&
+          battle.pendingAction.skill.target === 'single_enemy')),
+  );
+  const activeHighlightedEnemyIdx = useMemo(() => {
+    if (mode !== 'BATTLE' || !battle || battle.phase === 'VICTORY_BANNER') {
+      return null;
+    }
+    if (
+      hoveredBattleEnemyIdx !== null &&
+      battle.enemies[hoveredBattleEnemyIdx] &&
+      battle.enemies[hoveredBattleEnemyIdx].hp > 0
+    ) {
+      return hoveredBattleEnemyIdx;
+    }
+    if (
+      isSelectingSingleEnemy &&
+      battle.enemies[focusedTargetIdx] &&
+      battle.enemies[focusedTargetIdx].hp > 0
+    ) {
+      return focusedTargetIdx;
+    }
+    return null;
+  }, [
+    mode,
+    battle,
+    hoveredBattleEnemyIdx,
+    isSelectingSingleEnemy,
+    focusedTargetIdx,
+  ]);
+
+  // Compute upcoming 6 actors for Battle Turn-Order Bar — preserves enemy letter suffixes
+  // (e.g., Wolf A, Goblin B, Wolf C) and links directly to enemy sprite highlighting.
   const upcomingTurnActors = useMemo(() => {
     if (!battle || battle.phase === 'VICTORY_BANNER') return [];
     const list: Array<{
       key: string;
       name: string;
+      fullName: string;
       side: 'hero' | 'enemy';
+      enemyIdx: number | null;
       isCurrent: boolean;
+      isBroken: boolean;
+      isCharging: boolean;
     }> = [];
     const len = battle.turnOrder.length;
     if (len === 0) return list;
@@ -5080,18 +7112,34 @@ export default function App() {
           list.push({
             key: `${idx}-${h.id}`,
             name: h.name,
+            fullName: h.name,
             side: 'hero',
+            enemyIdx: null,
             isCurrent: offset === 0,
+            isBroken: false,
+            isCharging: false,
           });
         }
       } else {
-        const en = battle.enemies.find((e) => e.uid === entry.id);
+        const enIdx = battle.enemies.findIndex((e) => e.uid === entry.id);
+        const en = enIdx >= 0 ? battle.enemies[enIdx] : undefined;
         if (en && en.hp > 0) {
+          const isStunResolving =
+            offset === 0 &&
+            battle.phase === 'RESOLVING' &&
+            battle.vfx?.actorSide === 'enemy' &&
+            battle.vfx.actorIndex === enIdx &&
+            battle.vfx.text === 'STUNNED';
+          const isBroken = en.brokenTurns > 0 || isStunResolving;
           list.push({
             key: `${idx}-${en.uid}`,
-            name: en.name.split(' ')[0],
+            name: formatEnemyOrderLabel(en),
+            fullName: en.name,
             side: 'enemy',
+            enemyIdx: enIdx,
             isCurrent: offset === 0,
+            isBroken,
+            isCharging: Boolean(en.chargingSpecial && !isBroken),
           });
         }
       }
@@ -5201,6 +7249,59 @@ export default function App() {
         .pixel-btn-danger:active:not(:disabled) {
           transform: translateY(1px);
         }
+        .pixel-btn-primary:disabled,
+        .pixel-btn-secondary:disabled,
+        .pixel-btn-danger:disabled {
+          opacity: 1;
+          background: linear-gradient(180deg, #1a2859 0%, #10193d 100%);
+          color: #d6e4ff;
+          border-color: rgba(186, 208, 248, 0.72);
+          box-shadow:
+            inset 0 1px 0 rgba(255, 255, 255, 0.1),
+            1px 1px 0 rgba(5, 9, 30, 0.72);
+          cursor: not-allowed;
+          filter: none;
+        }
+        .pixel-scroll,
+        .pixel-panel,
+        .pixel-panel-danger,
+        .pixel-panel-victory {
+          scrollbar-width: thin;
+          scrollbar-color: #d9a441 #07113d;
+        }
+        .pixel-scroll::-webkit-scrollbar,
+        .pixel-panel::-webkit-scrollbar,
+        .pixel-panel-danger::-webkit-scrollbar,
+        .pixel-panel-victory::-webkit-scrollbar {
+          width: 7px;
+          height: 7px;
+        }
+        .pixel-scroll::-webkit-scrollbar-track,
+        .pixel-panel::-webkit-scrollbar-track,
+        .pixel-panel-danger::-webkit-scrollbar-track,
+        .pixel-panel-victory::-webkit-scrollbar-track {
+          background: #060e33;
+          border: 1px solid rgba(186, 208, 248, 0.35);
+          border-radius: 3px;
+        }
+        .pixel-scroll::-webkit-scrollbar-thumb,
+        .pixel-panel::-webkit-scrollbar-thumb,
+        .pixel-panel-danger::-webkit-scrollbar-thumb,
+        .pixel-panel-victory::-webkit-scrollbar-thumb {
+          background: linear-gradient(180deg, #fde047 0%, #c78b22 100%);
+          border: 1px solid #060a1f;
+          border-radius: 2px;
+        }
+        .pixel-scroll::-webkit-scrollbar-thumb:hover,
+        .pixel-panel::-webkit-scrollbar-thumb:hover,
+        .pixel-panel-danger::-webkit-scrollbar-thumb:hover,
+        .pixel-panel-victory::-webkit-scrollbar-thumb:hover {
+          background: linear-gradient(180deg, #fef08a 0%, #eab308 100%);
+        }
+        .pixel-scroll::-webkit-scrollbar-corner,
+        .pixel-panel::-webkit-scrollbar-corner {
+          background: #060e33;
+        }
         .pixel-bar {
           border-radius: 2px;
           background: #050b29;
@@ -5229,6 +7330,32 @@ export default function App() {
         }
         .ultimate-flash-anim {
           animation: ultimateScreenFlash 0.42s ease-out forwards;
+        }
+        @keyframes ultimateCutInSlide {
+          0% { opacity: 0; transform: translate3d(-115%, 0, 0) scaleY(0.82); }
+          15% { opacity: 1; transform: translate3d(0%, 0, 0) scaleY(1); }
+          80% { opacity: 1; transform: translate3d(0%, 0, 0) scaleY(1); }
+          100% { opacity: 0; transform: translate3d(115%, 0, 0) scaleY(0.86); }
+        }
+        @keyframes ultimateCutInSpeedlines {
+          0% { background-position: 0px 0px; }
+          100% { background-position: 96px 0px; }
+        }
+        .ultimate-cutin-strip {
+          animation-name: ultimateCutInSlide;
+          animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+          animation-fill-mode: forwards;
+        }
+        .ultimate-cutin-lines {
+          background-image: repeating-linear-gradient(
+            0deg,
+            rgba(255, 255, 255, 0.14) 0px,
+            rgba(255, 255, 255, 0.14) 2px,
+            transparent 2px,
+            transparent 8px
+          );
+          background-size: 96px 16px;
+          animation: ultimateCutInSpeedlines 0.35s linear infinite;
         }
         @keyframes parchmentBannerIn {
           0% { opacity: 0; transform: translateY(-10px) scaleX(0.92); }
@@ -5265,7 +7392,14 @@ export default function App() {
           gameStateRef={gameStateRef}
           externalInputRef={sharedInputRef}
           touchRef={touchRef}
-          isGameMenuOpen={isGameMenuOpen || isPartyMenuOpen || isMapOpen}
+          showTouchControls={showTouchControls}
+          isGameMenuOpen={
+            isGameMenuOpen ||
+            isPartyMenuOpen ||
+            isMapOpen ||
+            Boolean(confirmDialog) ||
+            Boolean(saveCodeModal)
+          }
           isHowToPlayOpen={isHowToPlayOpen}
           assistOnRef={assistOnRef}
           sprintToggleRef={sprintToggleRef}
@@ -5280,6 +7414,7 @@ export default function App() {
           party={party}
           battle={battle}
           battleSpeed={battleSpeed}
+          highlightedBattleEnemyIdx={activeHighlightedEnemyIdx}
           defeatedBosses={defeatedBosses}
           isPartyPromoted={isPartyPromoted}
           canPromote={canPromote}
@@ -5300,6 +7435,8 @@ export default function App() {
           nearbyInteractable={nearbyInteractable}
           onNearbyChange={setNearbyInteractable}
           onRegionChange={handleRegionChange}
+          onDungeonRoomChange={handleDungeonRoomChange}
+          onApproachingCitadelChange={setNearDarkCitadel}
           onDangerChange={setDangerPct}
           onInteract={handleInteract}
           onBoardVehicle={handleBoardVehicle}
@@ -5315,7 +7452,15 @@ export default function App() {
             })
           }
           onSelectBattleEnemy={(enemyIdx) => {
-            if (!battle) return;
+            if (
+              !battle ||
+              battle.phase !== 'SELECT_TARGET' ||
+              battle.vfx ||
+              Boolean(ultimateCutIn) ||
+              performance.now() < battleInputLockUntilRef.current
+            ) {
+              return;
+            }
             if (battle.pendingAction?.type === 'attack') {
               executeHeroAction({type: 'attack', enemyIdx});
             } else if (
@@ -5329,7 +7474,11 @@ export default function App() {
               });
             }
           }}
+          onHoverBattleEnemy={setHoveredBattleEnemyIdx}
+          sceneSpawn={sceneSpawn}
           teleportRequest={teleportRequest}
+          dangerResetRequest={dangerResetRequest}
+          dungeonGateFocus={dungeonGateFocus}
         />
 
         {/* BRIEF IMPACT SCREEN FLASH ON CRIT / ELEMENTAL BREAK / LV4 ULTIMATE */}
@@ -5351,6 +7500,92 @@ export default function App() {
           />
         )}
 
+        {/* DRAMATIC 16-BIT LEVEL-4 SIGNATURE SKILL CUT-IN BANNER (Classic Royal-Blue Gradient Frame, 1x/2x Scaled) */}
+        {gameState.status === 'PLAYING' &&
+          mode === 'BATTLE' &&
+          battle &&
+          ultimateCutIn &&
+          !isGameMenuOpen &&
+          !isHowToPlayOpen &&
+          (() => {
+            const h = ultimateCutIn.hero;
+            const sprites = getHeroPixelSprites(
+              h.classId,
+              h.skinColor,
+              h.tunicColor,
+              h.pantsColor,
+              h.weaponId,
+              h.armorId,
+              Boolean(h.promoted),
+            );
+            return (
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-x-0 top-[23%] sm:top-[20%] [@media(max-height:450px)]:top-[18%] z-[28] flex justify-center overflow-hidden px-2">
+                <div
+                  key={ultimateCutIn.id}
+                  style={{
+                    animationDuration: `${ultimateCutIn.durationMs}ms`,
+                    borderColor: '#f4f7ff',
+                    boxShadow: `0 0 0 2px #060a1f, 0 0 24px ${ultimateCutIn.accentColor}, 0 8px 22px rgba(4, 7, 24, 0.85)`,
+                  }}
+                  className="ultimate-cutin-strip relative w-full max-w-[min(94vw,520px)] rounded-[6px] border-2 overflow-hidden bg-gradient-to-r from-[#07113d] via-[#1d3c99] to-[#0a1954]">
+                  {/* Animated 16-bit horizontal pixel speedlines & golden trim bars */}
+                  <div className="ultimate-cutin-lines absolute inset-0 opacity-65" />
+                  <div
+                    className="absolute inset-x-0 top-0 h-[2px]"
+                    style={{backgroundColor: ultimateCutIn.accentColor}}
+                  />
+                  <div
+                    className="absolute inset-x-0 bottom-0 h-[2px]"
+                    style={{backgroundColor: ultimateCutIn.accentColor}}
+                  />
+
+                  <div className="relative flex items-center gap-2.5 sm:gap-3.5 px-2.5 sm:px-4 py-1.5 sm:py-2 [@media(max-height:450px)]:py-1">
+                    {/* Crisp Nearest-Neighbor Pixel-Art Caster Action Portrait Strip */}
+                    <div
+                      className="relative shrink-0 w-[64px] h-[50px] sm:w-[82px] sm:h-[62px] [@media(max-height:450px)]:w-[58px] [@media(max-height:450px)]:h-[44px] rounded-[4px] border-2 border-[#fde047] bg-gradient-to-b from-[#254dc4] via-[#132978] to-[#07113d] overflow-hidden flex items-center justify-center shadow-[inset_0_0_12px_rgba(253,224,71,0.35),2px_2px_0_#050922]">
+                      <img
+                        src={sprites.actionPortraitUrl}
+                        alt={h.name}
+                        className="w-full h-full object-contain scale-110"
+                        style={{imageRendering: 'pixelated'}}
+                      />
+                    </div>
+
+                    {/* Caster Title + Glowing Level-4 Signature Skill Name */}
+                    <div className="min-w-0 flex-1 flex flex-col justify-center gap-0.5 sm:gap-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="px-1.5 py-0 rounded-[3px] bg-[#07113d] border border-[#fde047] text-[9px] sm:text-[10px] font-bold text-[#fde047] tracking-wider uppercase leading-tight">
+                          LV.4 SIGNATURE
+                        </span>
+                        <span className="text-[10px] sm:text-xs font-bold text-sky-100 truncate">
+                          {h.name} · {getHeroClassName(h)}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
+                        {ultimateCutIn.element && (
+                          <ElementPixelIcon
+                            element={ultimateCutIn.element}
+                            size={15}
+                          />
+                        )}
+                        <span
+                          className="font-pixel-title text-xs sm:text-base [@media(max-height:450px)]:text-xs tracking-wide uppercase truncate"
+                          style={{
+                            color: '#fef08a',
+                            textShadow: `2px 2px 0 #050922, 0 0 12px ${ultimateCutIn.accentColor}`,
+                          }}>
+                          {ultimateCutIn.skillName}!
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
+
         {/* SINGLE CLEAN PIXEL-ART "MENU" BUTTON IN TOP-LEFT CORNER (Clear of top-right fullscreen icon) */}
         {gameState.status === 'PLAYING' && !isGameMenuOpen && (
           <button
@@ -5359,6 +7594,8 @@ export default function App() {
               gameAudio.playMenuNav();
               setIsPartyMenuOpen(false);
               setIsMapOpen(false);
+              setMainMenuView('main');
+              setFocusedMainMenuKey('resume');
               setMapPosSnapshot({...playerPosRef.current});
               setIsGameMenuOpen(true);
             }}
@@ -5378,6 +7615,321 @@ export default function App() {
             )}
           </button>
         )}
+
+        {/* MINI DUNGEON-ROOM HUD INDICATOR (Shows live Room 1/2/3 progression & opens Dungeon Floor Map) */}
+        {gameState.status === 'PLAYING' &&
+          mode === 'EXPLORE' &&
+          activeDungeon &&
+          currentDungeonRoom &&
+          !isGameMenuOpen &&
+          !isHowToPlayOpen &&
+          !isPartyMenuOpen &&
+          !isMapOpen &&
+          (() => {
+            const d = DUNGEONS[activeDungeon];
+            const bossDead = defeatedBosses.includes(d.region);
+            return (
+              <div
+                style={{
+                  top: 'calc(49px + env(safe-area-inset-top, 0px))',
+                  left: 'calc(10px + env(safe-area-inset-left, 0px))',
+                }}
+                className="absolute z-25 max-w-[min(238px,calc(100vw-92px))]">
+                <button
+                  type="button"
+                  onClick={() => {
+                    gameAudio.playMenuNav();
+                    setMapPosSnapshot({...playerPosRef.current});
+                    setIsMapOpen(true);
+                  }}
+                  aria-label={`Dungeon Room ${currentDungeonRoom.index} of ${d.rooms.length}: ${currentDungeonRoom.name}. Open Dungeon Map`}
+                  className={`pixel-panel w-full px-2 py-1 text-left flex flex-col gap-1 leading-tight hover:brightness-110 transition-all ${
+                    currentDungeonRoom.isBossRoom ? 'border-[#fde047]' : ''
+                  }`}>
+                  {/* 1-Line Room Title + Number */}
+                  <div className="flex items-center justify-between gap-1.5 text-[10px] font-bold">
+                    <span className="text-[#fde047] truncate">
+                      R{currentDungeonRoom.index}/{d.rooms.length} ·{' '}
+                      {currentDungeonRoom.shortName}
+                    </span>
+                    <span className="text-[8px] text-sky-200 uppercase shrink-0">
+                      MAP
+                    </span>
+                  </div>
+                  {/* Crisp 3-Node Connected Pixel Room Progress Strip */}
+                  <div className="flex items-center gap-1">
+                    {d.rooms.map((rm, idx) => {
+                      const isHere = rm.id === currentDungeonRoom.id;
+                      const isPassed = rm.index < currentDungeonRoom.index;
+                      const isBossNode = Boolean(rm.isBossRoom);
+                      return (
+                        <React.Fragment key={rm.id}>
+                          <span
+                            className={`h-3.5 px-1 rounded-[2px] border text-[8px] font-bold inline-flex items-center justify-center leading-none ${
+                              isHere
+                                ? 'bg-[#2a59d9] border-[#fde047] text-[#fde047] shadow-[0_0_6px_rgba(253,224,71,0.55)]'
+                                : isBossNode && bossDead
+                                  ? 'bg-emerald-800 border-emerald-300 text-emerald-100'
+                                  : isBossNode
+                                    ? 'bg-[#6b1424] border-red-300/80 text-red-100'
+                                    : isPassed
+                                      ? 'bg-emerald-900/90 border-emerald-300/80 text-emerald-200'
+                                      : 'bg-[#07113d] border-white/40 text-blue-200'
+                            }`}>
+                            {isBossNode ? (bossDead ? '✓' : '★') : rm.index}
+                          </span>
+                          {idx < d.rooms.length - 1 && (
+                            <span
+                              aria-hidden="true"
+                              className={`flex-1 h-[2px] ${
+                                rm.index < currentDungeonRoom.index
+                                  ? 'bg-emerald-400'
+                                  : 'bg-white/35'
+                              }`}
+                            />
+                          )}
+                        </React.Fragment>
+                      );
+                    })}
+                  </div>
+                </button>
+              </div>
+            );
+          })()}
+
+        {/* COLLAPSIBLE CLASSIC BLUE OBJECTIVE PILL UNDER TOP-LEFT MENU (First 5 min: Starter Checklist -> Active Main Quest + Pinned Bounty) */}
+        {gameState.status === 'PLAYING' &&
+          mode === 'EXPLORE' &&
+          !activeDungeon &&
+          (isStarterChecklistActive || compassObjective || pinnedBounty) &&
+          !isGameMenuOpen &&
+          !isHowToPlayOpen &&
+          !isPartyMenuOpen &&
+          !isMapOpen &&
+          (() => {
+            if (isStarterChecklistActive) {
+              const steps = [
+                {
+                  id: 'armory',
+                  done: starterChecklist.armory,
+                  label: '1. Equip or buy gear at Armory',
+                },
+                {
+                  id: 'bounty',
+                  done: starterChecklist.bounty,
+                  label: '2. Check Bounty Board',
+                },
+                {
+                  id: 'westGate',
+                  done: starterChecklist.westGate,
+                  label: '3. Exit West Gate to Verdant Wilds',
+                },
+              ];
+              const nextStepIdx = steps.findIndex((s) => !s.done);
+              return (
+                <div
+                  style={{
+                    top: 'calc(49px + env(safe-area-inset-top, 0px))',
+                    left: 'calc(10px + env(safe-area-inset-left, 0px))',
+                  }}
+                  className="absolute z-25 max-w-[min(234px,calc(100vw-92px))]">
+                  {showBountyTracker ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        gameAudio.playMenuNav();
+                        setShowBountyTracker(false);
+                      }}
+                      title="Click to collapse Starter Checklist"
+                      aria-label={`Collapse Starter Checklist (${starterDoneCount} of 3 complete)`}
+                      className={`pixel-panel w-full px-2 py-1 text-left flex flex-col gap-0.5 leading-tight hover:brightness-110 transition-all ${
+                        starterAllChecked ? 'border-emerald-300' : 'border-[#fde047]/90'
+                      }`}>
+                      <div className="flex items-center justify-between gap-1.5 text-[10px] font-bold">
+                        <span className="flex items-center gap-1 min-w-0">
+                          <span
+                            aria-hidden="true"
+                            className={`w-1.5 h-1.5 shrink-0 border border-[#060a1f] ${
+                              starterAllChecked
+                                ? 'bg-emerald-400'
+                                : 'bg-[#fde047] animate-pulse'
+                            }`}
+                          />
+                          <span className="text-[#fde047] truncate">
+                            {starterAllChecked
+                              ? 'Starter Checklist Done!'
+                              : `First Steps (${starterDoneCount}/3)`}
+                          </span>
+                        </span>
+                        <span className="text-[9px] text-blue-200/90 shrink-0 leading-none">
+                          [–]
+                        </span>
+                      </div>
+                      <div className="flex flex-col gap-0.5 pt-0.5 border-t border-white/25">
+                        {steps.map((st, idx) => {
+                          const isCurrent = idx === nextStepIdx;
+                          return (
+                            <div
+                              key={st.id}
+                              className={`flex items-center gap-1 text-[9.5px] leading-tight ${
+                                !isCurrent && !starterAllChecked
+                                  ? '[@media(max-height:450px)]:hidden'
+                                  : ''
+                              } ${
+                                st.done
+                                  ? 'text-emerald-300/90 line-through'
+                                  : isCurrent
+                                    ? 'text-[#fde047] font-bold'
+                                    : 'text-blue-100/85'
+                              }`}>
+                              <span
+                                aria-hidden="true"
+                                className={`inline-flex items-center justify-center w-3 h-3 rounded-[2px] border text-[8px] font-bold shrink-0 leading-none ${
+                                  st.done
+                                    ? 'bg-emerald-800 border-emerald-300 text-emerald-100 no-underline'
+                                    : isCurrent
+                                      ? 'bg-[#2a59d9] border-[#fde047] text-[#fde047]'
+                                      : 'bg-[#07113d] border-white/45 text-transparent'
+                                }`}>
+                                {st.done ? '✓' : isCurrent ? '▸' : ''}
+                              </span>
+                              <span className="truncate">{st.label}</span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        gameAudio.playMenuNav();
+                        setShowBountyTracker(true);
+                      }}
+                      aria-label="Expand Starter Checklist"
+                      className="pixel-btn-secondary border-[#fde047]/80 px-2 py-0.5 text-[10px] leading-tight flex items-center gap-1 text-[#fde047]">
+                      <span
+                        aria-hidden="true"
+                        className="w-1.5 h-1.5 shrink-0 bg-[#fde047] animate-pulse"
+                      />
+                      <span className="tabular-nums">
+                        Steps {starterDoneCount}/3
+                      </span>
+                      <span className="text-[9px] text-blue-200">[+]</span>
+                    </button>
+                  )}
+                </div>
+              );
+            }
+
+            // Active Main Quest (+ Compact Pinned Bounty progress bar)
+            const prog = pinnedBounty
+              ? Math.min(pinnedBounty.goal, getBountyCount(pinnedBounty))
+              : 0;
+            const isBountyReady = Boolean(
+              pinnedBounty && prog >= pinnedBounty.goal,
+            );
+            const shortBountyLabel = pinnedBounty
+              ? getBountyShortLabel(pinnedBounty)
+              : null;
+            const mainQuestTitle = compassObjective
+              ? compassObjective.name
+              : victoryCrowned
+                ? 'Explore Realm'
+                : 'Dark Citadel';
+            const mainQuestNav = compassObjective
+              ? `${compassObjective.dir} ${compassObjective.dist}m`
+              : '';
+
+            return (
+              <div
+                style={{
+                  top: 'calc(49px + env(safe-area-inset-top, 0px))',
+                  left: 'calc(10px + env(safe-area-inset-left, 0px))',
+                }}
+                className="absolute z-25 max-w-[min(234px,calc(100vw-92px))]">
+                {showBountyTracker ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      gameAudio.playMenuNav();
+                      setShowBountyTracker(false);
+                    }}
+                    title="Click to collapse Objective Tracker"
+                    aria-label={`Hide objective tracker: ${mainQuestTitle}`}
+                    className={`pixel-panel w-full px-2 py-1 text-left flex flex-col gap-0.5 leading-tight hover:brightness-110 transition-all ${
+                      isBountyReady || canPromote ? 'border-[#fde047]' : ''
+                    }`}>
+                    <div className="flex items-center justify-between gap-1.5 text-[10px] font-bold">
+                      <span className="flex items-center gap-1 min-w-0">
+                        <span
+                          aria-hidden="true"
+                          className="text-[#fde047] text-[9px] shrink-0 leading-none">
+                          ★
+                        </span>
+                        <span className="text-[#fde047] truncate">
+                          {mainQuestTitle}
+                        </span>
+                      </span>
+                      <span className="flex items-center gap-1 shrink-0 text-[9px] leading-none">
+                        {mainQuestNav && (
+                          <span className="text-sky-200 tabular-nums">
+                            {mainQuestNav}
+                          </span>
+                        )}
+                        <span className="text-blue-200/90">[–]</span>
+                      </span>
+                    </div>
+                    {pinnedBounty && shortBountyLabel && (
+                      <div className="[@media(max-height:450px)]:hidden flex items-center justify-between gap-1.5 text-[9px] text-blue-100 leading-none pt-0.5 border-t border-white/20">
+                        <span className="truncate">
+                          {isBountyReady
+                            ? 'Ready! Claim at Board'
+                            : `${shortBountyLabel}: ${prog}/${pinnedBounty.goal}`}
+                        </span>
+                        <div className="pixel-bar w-10 h-1.5 shrink-0">
+                          <div
+                            className={`h-full ${
+                              isBountyReady ? 'bg-[#fde047]' : 'bg-emerald-400'
+                            }`}
+                            style={{
+                              width: `${Math.round((prog / Math.max(1, pinnedBounty.goal)) * 100)}%`,
+                            }}
+                          />
+                        </div>
+                      </div>
+                    )}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      gameAudio.playMenuNav();
+                      setShowBountyTracker(true);
+                    }}
+                    aria-label="Show objective tracker"
+                    className={`pixel-btn-secondary px-2 py-0.5 text-[10px] leading-tight flex items-center gap-1 ${
+                      isBountyReady || canPromote
+                        ? 'border-[#fde047] text-[#fde047]'
+                        : ''
+                    }`}>
+                    <span
+                      aria-hidden="true"
+                      className={`w-1.5 h-1.5 shrink-0 ${
+                        isBountyReady || canPromote
+                          ? 'bg-[#fde047] animate-pulse'
+                          : 'bg-sky-400'
+                      }`}
+                    />
+                    <span className="truncate max-w-[116px]">
+                      Quest{mainQuestNav ? ` · ${mainQuestNav}` : ''}
+                    </span>
+                    <span className="text-[9px] text-blue-200">[+]</span>
+                  </button>
+                )}
+              </div>
+            );
+          })()}
 
         {/* COMPACT PIXEL-ART SAVE INDICATOR (Strictly clear of top-left Menu & >=76px top-right fullscreen margin) */}
         {saveIndicator && (
@@ -5400,15 +7952,146 @@ export default function App() {
           </div>
         )}
 
-        {/* CLASSIC BLUE REGION ARRIVAL BANNER (Strictly below corner buttons on portrait & >=80px top-right margin on sm+) */}
+        {/* UNMISTAKABLE DUNGEON GATE UNLOCK BANNER ("Vine Gate Unlocked!") */}
         {gameState.status === 'PLAYING' &&
           mode === 'EXPLORE' &&
-          regionBanner &&
+          gateUnlockBanner &&
           !isGameMenuOpen &&
           !isHowToPlayOpen &&
           !isPartyMenuOpen &&
           !isMapOpen && (
-            <div className="pointer-events-none absolute inset-x-0 flex justify-center z-25 top-[calc(58px+env(safe-area-inset-top,0px))] sm:top-[calc(10px+env(safe-area-inset-top,0px))] px-3 sm:pl-[132px] sm:pr-[84px]">
+            <div
+              className={`pointer-events-none absolute inset-x-0 flex justify-center z-25 px-3 sm:top-[calc(10px+env(safe-area-inset-top,0px))] sm:pl-[132px] sm:pr-[84px] ${
+                pinnedBounty || activeDungeon
+                  ? 'top-[calc(94px+env(safe-area-inset-top,0px))]'
+                  : 'top-[calc(58px+env(safe-area-inset-top,0px))]'
+              }`}>
+              <div
+                key={gateUnlockBanner.id}
+                className={`pixel-parchment-banner max-w-full flex items-center gap-2.5 px-3.5 py-1.5 ${
+                  gateUnlockBanner.style === 'vine'
+                    ? 'border-[#4ade80]'
+                    : 'border-[#fde047]'
+                }`}>
+                <span
+                  aria-hidden="true"
+                  className={`w-2.5 h-5 rounded-[2px] border border-white shrink-0 ${
+                    gateUnlockBanner.style === 'vine'
+                      ? 'bg-[#22c55e]'
+                      : gateUnlockBanner.style === 'iron'
+                        ? 'bg-[#f59e0b]'
+                        : 'bg-[#34d399]'
+                  }`}
+                />
+                <div className="flex flex-col items-center leading-tight min-w-0 text-center">
+                  <span className="font-pixel-title text-[10px] sm:text-xs text-[#fde047] tracking-wide whitespace-normal break-words">
+                    {gateUnlockBanner.title}
+                  </span>
+                  <span className="text-[10px] font-bold text-emerald-100 whitespace-normal break-words">
+                    {gateUnlockBanner.subtitle}
+                  </span>
+                </div>
+                <span
+                  aria-hidden="true"
+                  className={`w-2.5 h-5 rounded-[2px] border border-white shrink-0 ${
+                    gateUnlockBanner.style === 'vine'
+                      ? 'bg-[#22c55e]'
+                      : gateUnlockBanner.style === 'iron'
+                        ? 'bg-[#f59e0b]'
+                        : 'bg-[#34d399]'
+                  }`}
+                />
+              </div>
+            </div>
+          )}
+
+        {/* ONE-TIME CONTEXTUAL EXPLORATION TUTORIAL CALLOUT (Dungeon Entry / Low HP Recovery) */}
+        {gameState.status === 'PLAYING' &&
+          mode === 'EXPLORE' &&
+          activeTipCallout &&
+          activeTipCallout.id !== 'battle_break' &&
+          !gateUnlockBanner &&
+          !isGameMenuOpen &&
+          !isHowToPlayOpen &&
+          !isPartyMenuOpen &&
+          !isMapOpen && (
+            <div
+              className={`pointer-events-none absolute inset-x-0 flex justify-center z-25 px-3 sm:top-[calc(10px+env(safe-area-inset-top,0px))] sm:pl-[132px] sm:pr-[84px] ${
+                !activeDungeon && isStarterChecklistActive && showBountyTracker
+                  ? 'top-[calc(132px+env(safe-area-inset-top,0px))]'
+                  : activeDungeon ||
+                      (showBountyTracker &&
+                        (isStarterChecklistActive ||
+                          Boolean(compassObjective) ||
+                          Boolean(pinnedBounty)))
+                    ? 'top-[calc(94px+env(safe-area-inset-top,0px))]'
+                    : 'top-[calc(58px+env(safe-area-inset-top,0px))]'
+              }`}>
+              <div className="pointer-events-auto pixel-panel border-[#fde047] max-w-[min(94vw,540px)] px-2.5 py-1.5 flex items-center gap-2 font-pixel-ui">
+                <div className="min-w-0 flex-1 leading-snug">
+                  <div className="flex items-center gap-1.5">
+                    <span className="rounded-[2px] bg-[#fde047] text-[#07113d] px-1 py-0 text-[8px] font-bold uppercase leading-tight [text-shadow:none] shrink-0">
+                      TIP
+                    </span>
+                    <span className="font-pixel-title text-[8.5px] sm:text-[9px] text-[#fde047] truncate">
+                      {activeTipCallout.title}
+                    </span>
+                  </div>
+                  <p className="mt-0.5 text-[10.5px] sm:text-[11px] text-white font-semibold whitespace-normal break-words">
+                    {activeTipCallout.message}
+                  </p>
+                </div>
+                <div className="flex items-center gap-1 shrink-0">
+                  {activeTipCallout.id === 'low_hp_heal' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        gameAudio.playMenuNav();
+                        dismissTipCallout();
+                        setPartyModalTab('character');
+                        setIsPartyMenuOpen(true);
+                      }}
+                      className="pixel-btn-primary px-2 py-1 text-[10px] leading-none text-[#fde047]">
+                      Ledger
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      gameAudio.playCrispClick();
+                      dismissTipCallout();
+                    }}
+                    aria-label="Dismiss tip"
+                    className="pixel-btn-secondary px-2 py-1 text-[10px] leading-none">
+                    Got it
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+        {/* CLASSIC BLUE REGION ARRIVAL BANNER (Strictly below corner buttons & Objective/Room pill on portrait & >=80px top-right margin on sm+) */}
+        {gameState.status === 'PLAYING' &&
+          mode === 'EXPLORE' &&
+          regionBanner &&
+          !gateUnlockBanner &&
+          !(activeTipCallout && activeTipCallout.id !== 'battle_break') &&
+          !isGameMenuOpen &&
+          !isHowToPlayOpen &&
+          !isPartyMenuOpen &&
+          !isMapOpen && (
+            <div
+              className={`pointer-events-none absolute inset-x-0 flex justify-center z-25 px-3 sm:top-[calc(10px+env(safe-area-inset-top,0px))] sm:pl-[132px] sm:pr-[84px] ${
+                !activeDungeon && isStarterChecklistActive && showBountyTracker
+                  ? 'top-[calc(132px+env(safe-area-inset-top,0px))]'
+                  : activeDungeon ||
+                      (showBountyTracker &&
+                        (isStarterChecklistActive ||
+                          Boolean(compassObjective) ||
+                          Boolean(pinnedBounty)))
+                    ? 'top-[calc(94px+env(safe-area-inset-top,0px))]'
+                    : 'top-[calc(76px+env(safe-area-inset-top,0px))]'
+              }`}>
               <div
                 key={regionBanner.id}
                 className="pixel-parchment-banner max-w-full flex items-center gap-2 px-3 py-1">
@@ -5432,16 +8115,116 @@ export default function App() {
             </div>
           )}
 
-        {/* TRANSIENT EVENT TOAST ONLY (Zero permanent top HUD clutter, strictly below top corner buttons) */}
+        {/* TRANSIENT EVENT TOAST ONLY (Zero permanent top HUD clutter, strictly below top corner buttons & Objective/Room pill) */}
         {gameState.status === 'PLAYING' &&
           toastMsg &&
+          !gateUnlockBanner &&
+          !(
+            mode === 'EXPLORE' &&
+            activeTipCallout &&
+            activeTipCallout.id !== 'battle_break'
+          ) &&
           !isGameMenuOpen &&
           !isHowToPlayOpen && (
             <div
-              style={{top: 'calc(58px + env(safe-area-inset-top, 0px))'}}
+              style={{
+                top:
+                  mode === 'EXPLORE' &&
+                  !activeDungeon &&
+                  isStarterChecklistActive &&
+                  showBountyTracker
+                    ? 'calc(132px + env(safe-area-inset-top, 0px))'
+                    : mode === 'EXPLORE' &&
+                        (activeDungeon ||
+                          (showBountyTracker &&
+                            (Boolean(compassObjective) ||
+                              Boolean(pinnedBounty))))
+                      ? 'calc(94px + env(safe-area-inset-top, 0px))'
+                      : 'calc(58px + env(safe-area-inset-top, 0px))',
+              }}
               className="pointer-events-none absolute inset-x-0 flex justify-center z-25 px-3">
               <div className="pixel-btn-primary max-w-[min(92vw,36rem)] px-2.5 py-1 text-[11px] leading-snug text-center whitespace-normal break-words">
                 {toastMsg}
+              </div>
+            </div>
+          )}
+
+        {/* FINAL BOSS GATE TABLETOP RPG STATUS PANEL (Lists both required checks: All 3 Regional Shrines vs. Class Promotion) */}
+        {gameState.status === 'PLAYING' &&
+          mode === 'EXPLORE' &&
+          !activeDungeon &&
+          nearDarkCitadel &&
+          !citadelGateStatus.unlocked &&
+          !isGameMenuOpen &&
+          !isHowToPlayOpen &&
+          !isPartyMenuOpen &&
+          !isMapOpen && (
+            <div
+              className={`pointer-events-none absolute inset-x-0 flex justify-center z-25 px-3 ${
+                showTouchControls
+                  ? 'bottom-[274px] [@media(max-height:450px)]:bottom-[226px]'
+                  : nearbyInteractable || activeVehicle !== 'none'
+                    ? 'bottom-[68px]'
+                    : 'bottom-6'
+              }`}>
+              <div className="pixel-panel w-full max-w-md px-3 py-2 flex flex-col gap-1.5 border-[#fde047] font-pixel-ui">
+                <div className="flex items-center justify-between gap-2 border-b border-white/30 pb-1">
+                  <span className="font-pixel-title text-[9px] sm:text-[10px] text-[#fde047]">
+                    {citadelGateStatus.headline}
+                  </span>
+                  <span className="pixel-badge bg-[#3b1224] border-[#fde047]/85 text-[9px] text-[#fde047] font-bold shrink-0">
+                    LOCKED ·{' '}
+                    {(citadelGateStatus.allShrinesCleared ? 1 : 0) +
+                      (citadelGateStatus.classPromotionCompleted ? 1 : 0)}
+                    /2 SEALS
+                  </span>
+                </div>
+                {/* The Two Required Gate Conditions */}
+                <div className="flex flex-col gap-1 text-[10px] leading-tight">
+                  {citadelGateStatus.requirements.map((req) => (
+                    <div
+                      key={`fbg-req-${req.id}`}
+                      className={`rounded-[3px] px-2 py-1 border flex flex-col gap-0.5 ${
+                        req.met
+                          ? 'bg-emerald-950/75 border-emerald-400/75 text-emerald-100'
+                          : 'bg-[#3b1224]/85 border-amber-300/85 text-white'
+                      }`}>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-bold">
+                          {req.met ? '✓' : '✗'} {req.label}
+                        </span>
+                        <span
+                          className={`text-[9px] font-bold uppercase shrink-0 ${
+                            req.met ? 'text-emerald-300' : 'text-[#fde047]'
+                          }`}>
+                          {req.statusTag}
+                        </span>
+                      </div>
+                      <span className="text-[9px] text-sky-100/90 whitespace-normal break-words">
+                        {req.detail}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+                {/* Individual Shrine Checklist when any Regional Shrine remains */}
+                {!citadelGateStatus.allShrinesCleared && (
+                  <div className="grid grid-cols-3 gap-1 text-[9px] leading-tight pt-0.5 border-t border-white/20">
+                    {REGIONAL_SHRINE_BOSSES.map((entry) => {
+                      const cleared = defeatedBosses.includes(entry.region);
+                      return (
+                        <div
+                          key={`cg-${entry.region}`}
+                          className={`rounded-[2px] px-1.5 py-0.5 border text-center truncate font-bold ${
+                            cleared
+                              ? 'bg-emerald-950/70 border-emerald-400/65 text-emerald-200'
+                              : 'bg-[#0b1b59]/85 border-white/40 text-blue-100'
+                          }`}>
+                          {cleared ? '✓' : '•'} {entry.shrineName.split(' ')[0]}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             </div>
           )}
@@ -5557,8 +8340,15 @@ export default function App() {
                                     ? `Fight ${nearbyInteractable.name} (${nearbyInteractable.roleLabel})`
                                     : nearbyInteractable.kind === 'dungeon_boss'
                                       ? `Challenge Boss: ${nearbyInteractable.name}`
-                                      : nearbyInteractable.kind === 'boss_shrine'
-                                        ? `Challenge ${nearbyInteractable.name}`
+                                      : nearbyInteractable.kind === 'final_boss_gate'
+                                        ? citadelGateStatus.unlocked
+                                          ? `${nearbyInteractable.name} · Unsealed`
+                                          : `${nearbyInteractable.name} · Sealed`
+                                        : nearbyInteractable.kind === 'boss_shrine'
+                                          ? nearbyInteractable.bossRegion === 4 &&
+                                            !citadelGateStatus.unlocked
+                                            ? `${nearbyInteractable.name} · Sealed`
+                                            : `Challenge ${nearbyInteractable.name}`
                                         : nearbyInteractable.kind === 'guild_master'
                                           ? canPromote
                                             ? 'Promote Guild (Guild Master Vance)'
@@ -5568,7 +8358,7 @@ export default function App() {
                                             : nearbyInteractable.kind === 'campfire'
                                               ? `Rest & Save at ${nearbyInteractable.name}`
                                               : nearbyInteractable.kind === 'bounty_board'
-                                                ? 'Guild Bounty Board'
+                                                ? nearbyInteractable.name
                                                 : nearbyInteractable.kind === 'signpost'
                                                   ? 'Read Signpost'
                                                   : (() => {
@@ -5589,11 +8379,40 @@ export default function App() {
                                                       return `${nearbyInteractable.name} · ${nearbyInteractable.roleLabel}`;
                                                     })()}
                 </span>
-                {!showTouchControls && (
-                  <span className="text-[10px] rounded-[3px] bg-white text-[#0b1b59] px-1.5 py-0 font-bold [text-shadow:none]">
-                    SPACE / ENTER
-                  </span>
-                )}
+                <span className="text-[10px] rounded-[3px] bg-[#fde047] text-[#07113d] px-1.5 py-0 font-bold [text-shadow:none]">
+                  {
+                    getInteractContextPrompt(nearbyInteractable, {
+                      isTouch: showTouchControls,
+                      opened: openedChests.includes(nearbyInteractable.id),
+                      used:
+                        usedCampfires.includes(nearbyInteractable.id) ||
+                        usedDungeonSprings.includes(nearbyInteractable.id),
+                      defeated:
+                        (nearbyInteractable.bossRegion !== undefined &&
+                          defeatedBosses.includes(
+                            nearbyInteractable.bossRegion,
+                          )) ||
+                        (nearbyInteractable.secretBossId !== undefined &&
+                          defeatedSecretBosses.includes(
+                            nearbyInteractable.secretBossId,
+                          )),
+                      claimed: claimedShrines.includes(nearbyInteractable.id),
+                      inspected: inspectedMonoliths.includes(
+                        nearbyInteractable.id,
+                      ),
+                      activated:
+                        nearbyInteractable.kind === 'final_boss_gate'
+                          ? citadelGateStatus.unlocked
+                          : Boolean(
+                              nearbyInteractable.switchId &&
+                                activatedDungeonSwitches.includes(
+                                  nearbyInteractable.switchId,
+                                ),
+                            ),
+                      canPromote,
+                    }).full
+                  }
+                </span>
               </button>
             </div>
           )}
@@ -5934,8 +8753,33 @@ export default function App() {
               (battle.pendingAction?.type === 'skill' &&
                 battle.pendingAction.skill.target === 'single_enemy');
 
-            // Top slim royal-blue Action Banner text (single place for current move OR selected skill/item effect)
-            let bannerContent: React.ReactNode = battle.log;
+            // Top slim royal-blue Action Banner (compact 3-line battle log OR selected skill/item description)
+            const recentBattleLog = (
+              battle.logHistory.length > 0 ? battle.logHistory : [battle.log]
+            ).slice(-3);
+            let bannerContent: React.ReactNode = (
+              <div className="flex flex-col items-center gap-0.5 leading-tight">
+                {recentBattleLog.map((line, idx) => {
+                  const isLatest = idx === recentBattleLog.length - 1;
+                  const isChargeDisrupt = line === 'Boss charge disrupted!';
+                  return (
+                    <div
+                      key={`${idx}-${line.slice(0, 18)}`}
+                      className={
+                        isLatest
+                          ? isChargeDisrupt
+                            ? 'text-[#fde047] font-bold'
+                            : 'text-white font-bold'
+                          : isChargeDisrupt
+                            ? '[@media(max-height:450px)]:hidden text-[10px] text-[#fde047] font-bold'
+                            : '[@media(max-height:450px)]:hidden text-[10px] text-sky-200/80 font-medium'
+                      }>
+                      {isChargeDisrupt ? `★ ${line}` : line}
+                    </div>
+                  );
+                })}
+              </div>
+            );
             if (battle.phase === 'SELECT_SKILL' && focusedSkill && activeBattleHero) {
               const unlocked =
                 (focusedSkill.unlockLevel ?? 1) <= activeBattleHero.level;
@@ -5995,7 +8839,7 @@ export default function App() {
                         });
                       } else {
                         setFocusedTargetIdx(living[0] ?? 0);
-                        setBattle({
+                        setBattleWithTransitionLock({
                           ...battle,
                           phase: 'SELECT_TARGET',
                           pendingAction: {type: 'attack'},
@@ -6010,7 +8854,10 @@ export default function App() {
                     onRun: () => {
                       gameAudio.playMenuNav();
                       setInspectedSkillId(heroSkills[0]?.id ?? null);
-                      setBattle({...battle, phase: 'SELECT_SKILL'});
+                      setBattleWithTransitionLock({
+                        ...battle,
+                        phase: 'SELECT_SKILL',
+                      });
                     },
                   },
                   {
@@ -6019,7 +8866,10 @@ export default function App() {
                     onRun: () => {
                       gameAudio.playMenuNav();
                       setInspectedItemId(APOTHECARY_ITEMS[0]?.id ?? null);
-                      setBattle({...battle, phase: 'SELECT_ITEM'});
+                      setBattleWithTransitionLock({
+                        ...battle,
+                        phase: 'SELECT_ITEM',
+                      });
                     },
                   },
                   {
@@ -6044,6 +8894,46 @@ export default function App() {
                     {bannerContent}
                   </div>
                 </div>
+
+                {/* ONE-TIME FIRST BATTLE (TURN 1) SHIELD & WEAKNESS TIP CALLOUT */}
+                {activeTipCallout?.id === 'battle_break' &&
+                  battle.phase !== 'VICTORY_BANNER' &&
+                  !ultimateCutIn && (
+                    <div className="pointer-events-none absolute inset-x-0 z-[27] flex justify-center top-[calc(102px+env(safe-area-inset-top,0px))] sm:top-[calc(58px+env(safe-area-inset-top,0px))] [@media(max-height:450px)]:top-[calc(48px+env(safe-area-inset-top,0px))] px-2.5 sm:pl-[132px] sm:pr-[84px]">
+                      <div className="pointer-events-auto pixel-panel border-[#fde047] w-full max-w-lg px-2.5 py-1.5 flex items-center gap-2 font-pixel-ui">
+                        <div className="min-w-0 flex-1 leading-snug">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="rounded-[2px] bg-[#fde047] text-[#07113d] px-1 py-0 text-[8px] font-bold uppercase leading-tight [text-shadow:none] shrink-0">
+                              BATTLE TIP
+                            </span>
+                            <span className="inline-flex items-center gap-1 rounded-[3px] bg-[#07113d] border border-[#fde047]/80 px-1.5 py-0 text-[9px] font-bold text-[#fde047]">
+                              <PixelShieldIcon size={10} />
+                              {activeTipCallout.weaknessPreview && (
+                                <ElementPixelIcon
+                                  element={activeTipCallout.weaknessPreview}
+                                  size={10}
+                                />
+                              )}
+                              <span>Shield &amp; Weakness ↘</span>
+                            </span>
+                          </div>
+                          <p className="mt-0.5 text-[10px] sm:text-[11px] text-white font-semibold whitespace-normal break-words">
+                            {activeTipCallout.message}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            gameAudio.playCrispClick();
+                            dismissTipCallout();
+                          }}
+                          aria-label="Dismiss battle shield break tip"
+                          className="shrink-0 pixel-btn-primary px-2 py-1 text-[10px] leading-none text-[#fde047]">
+                          Got it
+                        </button>
+                      </div>
+                    </div>
+                  )}
 
                 {/* COMPACT BLUE BATTLE VICTORY REWARD WINDOW (Shows Gold, XP & Item Drops while surviving heroes bounce; clear of top-right fullscreen & top banner) */}
                 {battle.phase === 'VICTORY_BANNER' && battle.rewards && (
@@ -6089,19 +8979,17 @@ export default function App() {
                       )}
                       <button
                         type="button"
-                        autoFocus
                         onClick={() => {
                           gameAudio.playConfirmSelect();
-                          sharedInputRef.current.actions.confirm = false;
+                          clearAllGameplayInputs(260);
+                          triggerDangerGrace(ENCOUNTER_GRACE_SEC.battleWin);
                           setBattle(null);
                           setMode('EXPLORE');
                         }}
                         className={`w-full min-h-[34px] px-2.5 py-1 text-xs flex items-center justify-center gap-1.5 ${THEME.ctaPrimary}`}>
                         <PixelHandCursor size={13} />
                         <span>
-                          {showTouchControls
-                            ? 'Continue'
-                            : 'Continue [Space / Enter]'}
+                          {showTouchControls ? 'Continue' : 'Continue [Esc]'}
                         </span>
                       </button>
                     </div>
@@ -6115,25 +9003,121 @@ export default function App() {
                       'calc(6px + env(safe-area-inset-bottom, 0px))',
                   }}
                   className="absolute inset-x-0 bottom-0 z-25 flex flex-col items-center px-1.5 pt-1.5 gap-1 pointer-events-none font-pixel-ui">
-                  {/* Tiny Unobtrusive Strip: Turn Order + Auto + 1x/2x */}
-                  <div className="pointer-events-auto w-full max-w-3xl flex items-center justify-between gap-1.5 px-1">
+                  {/* Tiny Unobtrusive Strip: Turn Order (with enemy letter suffixes & hover-to-highlight) + Auto + 1x/2x */}
+                  <div
+                    className={`pointer-events-auto w-full flex items-center justify-between gap-1.5 px-1 ${
+                      isSubmenuOpen ? 'max-w-3xl' : 'max-w-[668px]'
+                    }`}>
                     <div className="flex items-center gap-1 overflow-x-auto min-w-0">
                       <span className="text-[9px] font-bold text-blue-100/90 shrink-0">
                         ORDER
                       </span>
-                      {upcomingTurnActors.map((act) => (
-                        <span
-                          key={act.key}
-                          className={`px-1.5 py-0 rounded-[3px] text-[9px] font-bold whitespace-nowrap border leading-tight ${
-                            act.isCurrent
-                              ? 'bg-[#2f65e8] text-[#fde047] border-white'
-                              : act.side === 'hero'
-                                ? 'bg-[#0b1b59]/90 text-white border-white/55'
-                                : 'bg-[#5c1424]/90 text-red-100 border-red-200/60'
-                          }`}>
-                          {act.name}
-                        </span>
-                      ))}
+                      {upcomingTurnActors.map((act) => {
+                        const isEnemyActor = act.enemyIdx !== null;
+                        const isHighlighted =
+                          isEnemyActor &&
+                          activeHighlightedEnemyIdx === act.enemyIdx;
+                        const pillCls = `px-1.5 py-0 rounded-[3px] text-[9px] font-bold whitespace-nowrap border leading-tight inline-flex items-center gap-1 transition-colors ${
+                          isHighlighted
+                            ? 'bg-[#2a59d9] text-[#fde047] border-[#fde047] shadow-[0_0_8px_rgba(253,224,71,0.55)]'
+                            : act.isBroken
+                              ? 'bg-amber-950/90 text-amber-200 border-amber-300 border-dashed'
+                              : act.isCurrent
+                                ? 'bg-[#2f65e8] text-[#fde047] border-white'
+                                : act.isCharging
+                                  ? 'bg-[#7c1d1d]/95 text-[#fde047] border-amber-300'
+                                  : act.side === 'hero'
+                                    ? 'bg-[#0b1b59]/90 text-white border-white/55'
+                                    : 'bg-[#5c1424]/90 text-red-100 border-red-200/65 hover:border-[#fde047]'
+                        }`;
+                        const pillTitle = act.isBroken
+                          ? `${act.fullName} — BROKEN (Turn Skipped)`
+                          : act.isCharging
+                            ? `${act.fullName} — Charging AoE Attack`
+                            : act.fullName;
+
+                        if (isEnemyActor) {
+                          const targetIdx = act.enemyIdx!;
+                          return (
+                            <button
+                              key={act.key}
+                              type="button"
+                              title={pillTitle}
+                              onMouseEnter={() =>
+                                setHoveredBattleEnemyIdx(targetIdx)
+                              }
+                              onMouseLeave={() =>
+                                setHoveredBattleEnemyIdx(null)
+                              }
+                              onFocus={() =>
+                                setHoveredBattleEnemyIdx(targetIdx)
+                              }
+                              onBlur={() => setHoveredBattleEnemyIdx(null)}
+                              onClick={() => {
+                                if (
+                                  isSelectingSingleEnemy &&
+                                  !battle.vfx &&
+                                  !ultimateCutIn &&
+                                  performance.now() >=
+                                    battleInputLockUntilRef.current
+                                ) {
+                                  if (
+                                    battle.pendingAction?.type === 'attack'
+                                  ) {
+                                    executeHeroAction({
+                                      type: 'attack',
+                                      enemyIdx: targetIdx,
+                                    });
+                                  } else if (
+                                    battle.pendingAction?.type === 'skill' &&
+                                    battle.pendingAction.skill.target ===
+                                      'single_enemy'
+                                  ) {
+                                    executeHeroAction({
+                                      type: 'skill',
+                                      skill: battle.pendingAction.skill,
+                                      targetIdx,
+                                    });
+                                  }
+                                }
+                              }}
+                              className={`${pillCls} ${
+                                isSelectingSingleEnemy
+                                  ? 'cursor-pointer'
+                                  : 'cursor-default'
+                              }`}>
+                              {act.isBroken && (
+                                <PixelShieldIcon broken size={8} />
+                              )}
+                              <span
+                                className={
+                                  act.isBroken ? 'line-through opacity-85' : ''
+                                }>
+                                {act.name}
+                              </span>
+                              {act.isBroken && (
+                                <span className="text-[8px] text-[#fde047] uppercase tracking-tight">
+                                  SKIP
+                                </span>
+                              )}
+                              {act.isCharging && !act.isBroken && (
+                                <span className="text-[8px] text-amber-300 animate-pulse">
+                                  ⚡
+                                </span>
+                              )}
+                            </button>
+                          );
+                        }
+
+                        return (
+                          <span
+                            key={act.key}
+                            title={pillTitle}
+                            className={pillCls}>
+                            <span>{act.name}</span>
+                          </span>
+                        );
+                      })}
                     </div>
                     <div className="flex items-center gap-1 shrink-0">
                       <button
@@ -6165,11 +9149,14 @@ export default function App() {
                     </div>
                   </div>
 
-                  {/* Two Compact Royal-Blue Windows: 4-Row Party Status (Left) + Command / List (Right) */}
-                  <div className="pointer-events-auto w-full max-w-3xl flex items-stretch gap-1.5">
-                    {/* WINDOW A: COMPACT 4-ROW PARTY STATUS WINDOW (Yields full width to submenus on narrow portrait so arena stays unobstructed) */}
+                  {/* Two Compact Royal-Blue Windows: Balanced 4-Row Party Status (Left) + Command / List (Right) */}
+                  <div
+                    className={`pointer-events-auto w-full flex items-stretch gap-1.5 ${
+                      isSubmenuOpen ? 'max-w-3xl' : 'max-w-[668px]'
+                    }`}>
+                    {/* WINDOW A: BALANCED 4-ROW PARTY STATUS GRID (Hero names sit right beside proportional HP & MP bars with zero wide horizontal gaps) */}
                     <div
-                      className={`pixel-panel flex-1 min-w-0 px-1.5 sm:px-2 py-1 flex flex-col justify-between gap-0.5 overflow-hidden ${
+                      className={`pixel-panel flex-1 min-w-0 px-2 sm:px-2.5 py-1 flex flex-col justify-between gap-0.5 overflow-hidden ${
                         isSubmenuOpen ? 'max-sm:hidden' : ''
                       }`}>
                       {party.map((h) => {
@@ -6185,15 +9172,15 @@ export default function App() {
                         return (
                           <div
                             key={h.id}
-                            className={`flex items-center gap-1 sm:gap-1.5 px-1 py-0.5 rounded-[3px] leading-none min-w-0 ${
+                            className={`grid grid-cols-[minmax(52px,68px)_minmax(0,1.25fr)_minmax(0,1fr)] sm:grid-cols-[minmax(68px,86px)_minmax(0,1.22fr)_minmax(0,1fr)] items-center gap-1.5 sm:gap-2.5 px-1.5 py-0.5 rounded-[3px] leading-none min-w-0 ${
                               h.hp <= 0
                                 ? 'opacity-55 text-red-200'
                                 : isTurn
-                                  ? 'bg-[#2c59d6]/75 text-[#fde047]'
+                                  ? 'bg-[#2c59d6]/80 text-[#fde047]'
                                   : 'text-white'
                             }`}>
-                            {/* Hero Name */}
-                            <div className="w-[48px] sm:w-[78px] shrink-0 flex items-center gap-1 min-w-0">
+                            {/* Col 1: Hero Name (snug against HP column) */}
+                            <div className="min-w-0 flex items-center gap-1">
                               <span
                                 className={`text-[10px] sm:text-[11px] font-bold truncate ${
                                   h.hp <= 0
@@ -6206,12 +9193,12 @@ export default function App() {
                               </span>
                             </div>
 
-                            {/* HP Number + Thin Bar */}
-                            <div className="flex-1 min-w-0 flex items-center gap-1">
-                              <span className="text-[8px] font-bold text-emerald-300 shrink-0">
+                            {/* Col 2: Proportional HP Bar + Exact Numbers */}
+                            <div className="min-w-0 flex items-center gap-1 sm:gap-1.5">
+                              <span className="text-[8px] sm:text-[9px] font-bold text-[#86efac] shrink-0">
                                 HP
                               </span>
-                              <div className="pixel-bar flex-1 h-1.5 min-w-[14px]">
+                              <div className="pixel-bar flex-1 h-2 min-w-[24px]">
                                 <div
                                   className={`h-full ${
                                     hpPct < 30
@@ -6221,23 +9208,23 @@ export default function App() {
                                   style={{width: `${hpPct}%`}}
                                 />
                               </div>
-                              <span className="text-[9px] sm:text-[10px] font-bold text-white tabular-nums shrink-0 min-w-[38px] sm:min-w-[46px] text-right">
+                              <span className="text-[9px] sm:text-[10px] font-bold text-white tabular-nums shrink-0 min-w-[38px] sm:min-w-[44px] text-right">
                                 {h.hp}/{h.maxHp}
                               </span>
                             </div>
 
-                            {/* MP Number + Thin Bar */}
-                            <div className="w-[50px] sm:w-[92px] shrink-0 flex items-center gap-0.5 sm:gap-1 justify-end">
-                              <span className="text-[8px] font-bold text-sky-300 shrink-0">
+                            {/* Col 3: Proportional MP Bar + Exact Numbers */}
+                            <div className="min-w-0 flex items-center gap-1 sm:gap-1.5">
+                              <span className="text-[8px] sm:text-[9px] font-bold text-[#7dd3fc] shrink-0">
                                 MP
                               </span>
-                              <div className="hidden sm:block pixel-bar flex-1 h-1.5">
+                              <div className="hidden min-[380px]:block pixel-bar flex-1 h-2 min-w-[20px]">
                                 <div
-                                  className="h-full bg-sky-300"
+                                  className="h-full bg-sky-400"
                                   style={{width: `${mpPct}%`}}
                                 />
                               </div>
-                              <span className="text-[9px] sm:text-[10px] font-bold text-sky-100 tabular-nums shrink-0 min-w-[30px] sm:min-w-[38px] text-right">
+                              <span className="text-[9px] sm:text-[10px] font-bold text-sky-100 tabular-nums shrink-0 min-w-[30px] sm:min-w-[36px] text-right">
                                 {h.mp}/{h.maxMp}
                               </span>
                             </div>
@@ -6349,7 +9336,7 @@ export default function App() {
                                               party.findIndex((p) => p.hp > 0),
                                             );
                                       setFocusedTargetIdx(firstIdx);
-                                      setBattle({
+                                      setBattleWithTransitionLock({
                                         ...battle,
                                         phase: 'SELECT_TARGET',
                                         pendingAction: {
@@ -6407,7 +9394,11 @@ export default function App() {
                               type="button"
                               onClick={() => {
                                 gameAudio.playMenuNav();
-                                setBattle({...battle, phase: 'PLAYER_MENU'});
+                                setBattleWithTransitionLock({
+                                  ...battle,
+                                  phase: 'PLAYER_MENU',
+                                  pendingAction: null,
+                                });
                               }}
                               className="ml-auto px-2 py-0.5 pixel-btn-secondary text-[10px] leading-none">
                               {showTouchControls ? 'Back' : 'Back [Esc]'}
@@ -6460,7 +9451,7 @@ export default function App() {
                                               party.findIndex((p) => p.hp > 0),
                                             );
                                       setFocusedTargetIdx(firstAlly);
-                                      setBattle({
+                                      setBattleWithTransitionLock({
                                         ...battle,
                                         phase: 'SELECT_TARGET',
                                         pendingAction: {
@@ -6505,7 +9496,11 @@ export default function App() {
                               type="button"
                               onClick={() => {
                                 gameAudio.playMenuNav();
-                                setBattle({...battle, phase: 'PLAYER_MENU'});
+                                setBattleWithTransitionLock({
+                                  ...battle,
+                                  phase: 'PLAYER_MENU',
+                                  pendingAction: null,
+                                });
                               }}
                               className="ml-auto px-2 py-0.5 pixel-btn-secondary text-[10px] leading-none">
                               {showTouchControls ? 'Back' : 'Back [Esc]'}
@@ -6525,10 +9520,20 @@ export default function App() {
                                       <button
                                         key={en.uid}
                                         type="button"
-                                        onMouseEnter={() =>
-                                          setFocusedTargetIdx(i)
+                                        onMouseEnter={() => {
+                                          setFocusedTargetIdx(i);
+                                          setHoveredBattleEnemyIdx(i);
+                                        }}
+                                        onMouseLeave={() =>
+                                          setHoveredBattleEnemyIdx(null)
                                         }
-                                        onFocus={() => setFocusedTargetIdx(i)}
+                                        onFocus={() => {
+                                          setFocusedTargetIdx(i);
+                                          setHoveredBattleEnemyIdx(i);
+                                        }}
+                                        onBlur={() =>
+                                          setHoveredBattleEnemyIdx(null)
+                                        }
                                         onClick={() => {
                                           if (
                                             battle.pendingAction?.type ===
@@ -6668,7 +9673,7 @@ export default function App() {
                                       : battle.pendingAction?.type === 'item'
                                         ? 'SELECT_ITEM'
                                         : 'PLAYER_MENU';
-                                  setBattle({
+                                  setBattleWithTransitionLock({
                                     ...battle,
                                     phase: backPhase,
                                     pendingAction: null,
@@ -6729,13 +9734,16 @@ export default function App() {
                         {dialogueState.speaker}
                       </h2>
                       <span className="text-[10px] text-blue-200 shrink-0">
-                        {dialogueState.role}
+                        {dialogueState.role} · {dialogueState.page + 1}/
+                        {dialogueState.lines.length}
                       </span>
                     </div>
                     <div className="pixel-subpanel px-2.5 py-2 text-xs text-white leading-snug flex flex-col gap-1">
-                      {dialogueState.lines[0].split('\n').map((line, i) => (
-                        <p key={i}>{line}</p>
-                      ))}
+                      {(dialogueState.lines[dialogueState.page] ?? '')
+                        .split('\n')
+                        .map((line, i) => (
+                          <p key={i}>{line}</p>
+                        ))}
                     </div>
                   </div>
                 </div>
@@ -6744,7 +9752,7 @@ export default function App() {
                     type="button"
                     onClick={() => {
                       gameAudio.playMenuNav();
-                      sharedInputRef.current.actions.confirm = false;
+                      clearAllGameplayInputs(240);
                       setDialogueState(null);
                       setMode('EXPLORE');
                     }}
@@ -6755,14 +9763,30 @@ export default function App() {
                     type="button"
                     autoFocus
                     onClick={() => {
-                      gameAudio.playConfirmSelect();
-                      sharedInputRef.current.actions.confirm = false;
-                      setDialogueState(null);
-                      setMode('EXPLORE');
+                      if (dialogueState.page + 1 < dialogueState.lines.length) {
+                        gameAudio.playMenuNav();
+                        setDialogueState({
+                          ...dialogueState,
+                          page: dialogueState.page + 1,
+                        });
+                      } else {
+                        gameAudio.playConfirmSelect();
+                        clearAllGameplayInputs(240);
+                        setDialogueState(null);
+                        setMode('EXPLORE');
+                      }
                     }}
                     className={`min-h-[34px] px-3.5 text-xs flex items-center justify-center gap-1.5 ${THEME.ctaPrimary}`}>
                     <PixelHandCursor size={13} />
-                    <span>{showTouchControls ? 'Begin' : 'Begin [Space]'}</span>
+                    <span>
+                      {dialogueState.page + 1 < dialogueState.lines.length
+                        ? showTouchControls
+                          ? 'Next'
+                          : 'Next [Space]'
+                        : showTouchControls
+                          ? 'Begin'
+                          : 'Begin [Space]'}
+                    </span>
                   </button>
                 </div>
               </div>
@@ -6795,7 +9819,7 @@ export default function App() {
                   {dialogueState.page + 1}/{dialogueState.lines.length}
                 </span>
               </div>
-              <p className="pixel-subpanel text-xs text-slate-100 leading-snug p-2.5">
+              <p className="pixel-subpanel text-xs text-slate-100 leading-snug p-2.5 whitespace-pre-line">
                 {dialogueState.lines[dialogueState.page]}
               </p>
               <button
@@ -6910,7 +9934,7 @@ export default function App() {
         mode === 'SHOP_ARMORY' &&
         !isGameMenuOpen && (
           <MenuOverlay tone="neutral" zIndex={35}>
-            <div className="pixel-panel w-full max-w-md max-h-[calc(100dvh-76px)] [@media(max-height:450px)]:max-h-[calc(100dvh-20px)] overflow-y-auto p-3 flex flex-col gap-2 font-pixel-ui">
+            <div className="pixel-panel w-full max-w-lg max-h-[calc(100dvh-76px)] [@media(max-height:450px)]:max-h-[calc(100dvh-20px)] overflow-y-auto p-3 flex flex-col gap-2 font-pixel-ui">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 min-w-0">
                   <PixelNpcPortrait
@@ -6974,12 +9998,24 @@ export default function App() {
                           gameAudio.playMenuNav();
                           setShopHeroIdx(i);
                         }}
-                        className={`min-h-[30px] px-1.5 text-[11px] truncate ${
+                        className={`min-h-[32px] px-1.5 py-0.5 text-[11px] flex items-center justify-center gap-1 min-w-0 ${
                           shopHeroIdx === i
                             ? 'pixel-btn-primary'
                             : 'pixel-btn-secondary'
                         }`}>
-                        {h.name}
+                        <span className="max-[400px]:hidden shrink-0">
+                          <PixelHeroPortrait
+                            classId={h.classId}
+                            skinColor={h.skinColor}
+                            tunicColor={h.tunicColor}
+                            pantsColor={h.pantsColor}
+                            weaponId={h.weaponId}
+                            armorId={h.armorId}
+                            promoted={Boolean(h.promoted)}
+                            size={16}
+                          />
+                        </span>
+                        <span className="truncate">{h.name}</span>
                       </button>
                     ))}
                   </div>
@@ -6989,6 +10025,11 @@ export default function App() {
                       (g) => !g.shops || g.shops.includes(activeShop.shopId),
                     ).map((gear) => {
                       const hero = party[shopHeroIdx];
+                      const alderbrookLocked =
+                        activeShop.shopId === 'alderbrook_armory' &&
+                        Boolean(gear.alderbrookUnlockShrines) &&
+                        regionalBossesCleared <
+                          (gear.alderbrookUnlockShrines ?? 0);
                       const equipped =
                         hero?.weaponId === gear.id ||
                         hero?.armorId === gear.id ||
@@ -7033,46 +10074,110 @@ export default function App() {
                         text: string;
                         positive: boolean;
                       }>;
+                      const bestUpgrade = findBestUpgradeHero(party, gear);
+                      const bestIsSelected =
+                        bestUpgrade?.heroIdx === shopHeroIdx;
 
                       return (
                         <button
                           key={gear.id}
                           type="button"
-                          onClick={() => handleBuyGear(gear)}
-                          className={`group rounded-[4px] p-2 text-left border transition-colors ${
-                            equipped
-                              ? 'bg-[#19428a] border-white'
-                              : 'bg-[#08154d]/85 hover:bg-[#1b3ca1] border-white/55 hover:border-white'
+                          disabled={alderbrookLocked}
+                          onClick={() => {
+                            if (alderbrookLocked) {
+                              gameAudio.playErrorBuzz();
+                              showToast(
+                                `${gear.name} unlocks in Alderbrook after clearing Shrine ${gear.alderbrookUnlockShrines} (or visit frontier towns)!`,
+                              );
+                              return;
+                            }
+                            handleBuyGear(gear);
+                          }}
+                          className={`group rounded-[4px] p-2 text-left border transition-colors flex flex-col justify-between gap-1 ${
+                            alderbrookLocked
+                              ? 'bg-[#0c1638]/80 border-sky-300/35 opacity-70 cursor-not-allowed'
+                              : equipped
+                                ? 'bg-[#19428a] border-white'
+                                : 'bg-[#08154d]/85 hover:bg-[#1b3ca1] border-white/55 hover:border-white'
                           }`}>
-                          <div className="flex justify-between items-start text-[11px] font-bold gap-1.5 leading-tight">
-                            <span className="flex items-start gap-1 text-white min-w-0">
-                              <span className="hidden group-hover:inline-flex group-focus-visible:inline-flex shrink-0 mt-0.5">
-                                <PixelHandCursor size={11} />
-                              </span>
-                              <span className="whitespace-normal break-words">
-                                {gear.name}{' '}
-                                <span className="text-[9px] uppercase text-blue-200">
-                                  {gear.slot.slice(0, 3)}
+                          <div>
+                            <div className="flex justify-between items-start text-[11px] font-bold gap-1.5 leading-tight">
+                              <span className="flex items-start gap-1 text-white min-w-0">
+                                {!alderbrookLocked && (
+                                  <span className="hidden group-hover:inline-flex group-focus-visible:inline-flex shrink-0 mt-0.5">
+                                    <PixelHandCursor size={11} />
+                                  </span>
+                                )}
+                                <span className="whitespace-normal break-words">
+                                  {gear.name}{' '}
+                                  <span className="text-[9px] uppercase text-blue-200">
+                                    {gear.slot.slice(0, 3)}
+                                  </span>
                                 </span>
                               </span>
-                            </span>
-                            <span className="text-[#fde047] shrink-0">
-                              {equipped ? 'Eq' : `${gear.cost}G`}
-                            </span>
+                              <span className="text-[#fde047] shrink-0">
+                                {alderbrookLocked
+                                  ? `Shrine ${gear.alderbrookUnlockShrines}`
+                                  : equipped
+                                    ? 'Eq'
+                                    : `${gear.cost}G`}
+                              </span>
+                            </div>
+                            {alderbrookLocked && (
+                              <div className="mt-0.5 text-[9px] text-sky-200/90 leading-tight">
+                                Stocked after clearing {gear.alderbrookUnlockShrines} Regional Shrine
+                                {gear.alderbrookUnlockShrines === 1 ? '' : 's'} (or visit frontier shops).
+                              </div>
+                            )}
+                            {!alderbrookLocked && !equipped && diffs.length > 0 && (
+                              <div className="flex flex-wrap gap-1 mt-1">
+                                {diffs.map((d) => (
+                                  <span
+                                    key={d.text}
+                                    className={`rounded-[2px] px-1 py-0 text-[9px] font-bold ${
+                                      d.positive
+                                        ? 'bg-emerald-900/80 text-emerald-200 border border-emerald-300/60'
+                                        : 'bg-red-900/80 text-red-200 border border-red-300/60'
+                                    }`}>
+                                    {d.text}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
                           </div>
-                          {!equipped && diffs.length > 0 && (
-                            <div className="flex flex-wrap gap-1 mt-1">
-                              {diffs.map((d) => (
+
+                          {/* Automatic Best-Upgrade Party Member Mini-Portrait + Pixel Badge */}
+                          {!alderbrookLocked && bestUpgrade && (
+                            <div
+                              className={`mt-0.5 pt-1 border-t flex items-center justify-between gap-1.5 ${
+                                bestIsSelected
+                                  ? 'border-[#fde047]/45'
+                                  : 'border-white/20'
+                              }`}>
+                              <span className="flex items-center gap-1.5 min-w-0">
+                                <PixelHeroPortrait
+                                  classId={bestUpgrade.hero.classId}
+                                  skinColor={bestUpgrade.hero.skinColor}
+                                  tunicColor={bestUpgrade.hero.tunicColor}
+                                  pantsColor={bestUpgrade.hero.pantsColor}
+                                  weaponId={bestUpgrade.hero.weaponId}
+                                  armorId={bestUpgrade.hero.armorId}
+                                  promoted={Boolean(bestUpgrade.hero.promoted)}
+                                  size={18}
+                                />
                                 <span
-                                  key={d.text}
-                                  className={`rounded-[2px] px-1 py-0 text-[9px] font-bold ${
-                                    d.positive
-                                      ? 'bg-emerald-900/80 text-emerald-200 border border-emerald-300/60'
-                                      : 'bg-red-900/80 text-red-200 border border-red-300/60'
+                                  className={`inline-flex items-center gap-1 rounded-[3px] px-1.5 py-0 border text-[9px] font-bold leading-tight shrink-0 shadow-[1px_1px_0_#050922] ${
+                                    bestIsSelected
+                                      ? 'bg-[#10382a] border-[#fde047] text-[#fde047]'
+                                      : 'bg-[#0b234d] border-emerald-300/80 text-emerald-200'
                                   }`}>
-                                  {d.text}
+                                  <PixelUpgradeBadgeIcon size={9} />
+                                  <span>BEST +{bestUpgrade.netGain}</span>
                                 </span>
-                              ))}
+                                <span className="text-[9px] font-bold text-blue-100 truncate">
+                                  {bestUpgrade.hero.name}
+                                </span>
+                              </span>
                             </div>
                           )}
                         </button>
@@ -7291,46 +10396,74 @@ export default function App() {
                   const progress = Math.min(b.goal, getBountyCount(b));
                   const claimed = bountyProgress.claimedIds.includes(b.id);
                   const ready = !claimed && progress >= b.goal;
+                  const isPinned = !claimed && pinnedBountyId === b.id;
                   return (
                     <div
                       key={b.id}
-                      className={`rounded-none px-2.5 py-2 border flex items-center justify-between gap-2 ${
+                      className={`rounded-[4px] px-2.5 py-2 border flex items-center justify-between gap-2 ${
                         claimed
                           ? 'bg-[#112a26] border-emerald-500/60 opacity-80'
                           : ready
                             ? 'bg-[#2a2714] border-[#fde047]'
-                            : 'bg-[#0f1428] border-[#3d4875]'
+                            : isPinned
+                              ? 'bg-[#13296e] border-[#fde047]/85'
+                              : 'bg-[#08154d]/85 border-white/45'
                       }`}>
                       <div className="min-w-0 leading-tight">
-                        <div className="text-xs font-bold text-[#fde047]">
-                          {b.title}{' '}
-                          <span className="text-[10px] text-slate-300">
+                        <div className="text-xs font-bold text-[#fde047] flex items-center gap-1.5 flex-wrap">
+                          <span>{b.title}</span>
+                          <span className="text-[10px] text-blue-100 tabular-nums">
                             ({progress}/{b.goal})
                           </span>
+                          {isPinned && (
+                            <span className="rounded-[2px] bg-[#244ec4] border border-[#fde047] px-1 py-0 text-[8px] font-bold text-[#fde047] uppercase leading-tight">
+                              PINNED
+                            </span>
+                          )}
                         </div>
-                        <div className="text-[10px] text-slate-300 mt-0.5">
+                        <div className="text-[10px] text-blue-100/90 mt-0.5">
                           {b.description}
                         </div>
                         <div className="text-[10px] font-semibold text-emerald-300 mt-0.5">
                           {b.rewardSummary}
                         </div>
                       </div>
-                      {claimed ? (
-                        <span className="shrink-0 pixel-badge bg-emerald-950 border-emerald-400 text-emerald-200 text-[10px]">
-                          Done
-                        </span>
-                      ) : ready ? (
-                        <button
-                          type="button"
-                          onClick={() => handleClaimBounty(b)}
-                          className={`shrink-0 px-2.5 py-1 text-[11px] ${THEME.ctaPrimary}`}>
-                          Claim
-                        </button>
-                      ) : (
-                        <span className="shrink-0 pixel-badge bg-[#181e3b] border-[#525f91] text-slate-300 text-[10px]">
-                          Active
-                        </span>
-                      )}
+                      <div className="shrink-0 flex flex-col items-end gap-1">
+                        {claimed ? (
+                          <span className="pixel-badge bg-emerald-950 border-emerald-400 text-emerald-200 text-[10px]">
+                            Done
+                          </span>
+                        ) : (
+                          <>
+                            {ready && (
+                              <button
+                                type="button"
+                                onClick={() => handleClaimBounty(b)}
+                                className={`px-2.5 py-1 text-[11px] ${THEME.ctaPrimary}`}>
+                                Claim
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                gameAudio.playMenuNav();
+                                if (isPinned) {
+                                  setPinnedBountyId(null);
+                                } else {
+                                  setPinnedBountyId(b.id);
+                                  setShowBountyTracker(true);
+                                }
+                              }}
+                              className={`px-2 py-0.5 text-[10px] leading-tight ${
+                                isPinned
+                                  ? 'pixel-btn-primary text-[#fde047]'
+                                  : 'pixel-btn-secondary'
+                              }`}>
+                              {isPinned ? 'Unpin' : 'Pin'}
+                            </button>
+                          </>
+                        )}
+                      </div>
                     </div>
                   );
                 })}
@@ -7380,36 +10513,91 @@ export default function App() {
                 </span>
               </div>
 
+              {/* Quantity Toggle Bar (x1 / x5 for Potions & MP Restoratives) */}
+              <div className="pixel-subpanel px-2.5 py-1.5 flex items-center justify-between gap-2">
+                <span className="text-[10px] font-bold text-sky-100 leading-tight">
+                  Potions &amp; MP Qty
+                </span>
+                <div className="flex items-center gap-1 shrink-0">
+                  {([1, 5] as const).map((q) => {
+                    const active = apothecaryQty === q;
+                    return (
+                      <button
+                        key={`qty-${q}`}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => {
+                          gameAudio.playMenuNav();
+                          setApothecaryQty(q);
+                        }}
+                        className={`min-h-[26px] px-2.5 py-0.5 text-[11px] leading-none flex items-center gap-1 ${
+                          active
+                            ? 'pixel-btn-primary text-[#fde047]'
+                            : 'pixel-btn-secondary'
+                        }`}>
+                        {active && <PixelHandCursor size={10} />}
+                        <span>x{q}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
               <div className="flex flex-col gap-1.5">
                 {APOTHECARY_ITEMS.filter(
                   (it) => !it.shops || it.shops.includes(activeShop.shopId),
-                ).map((item) => (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() =>
-                      handleBuyConsumable(item.id, item.cost, item.name)
-                    }
-                    className="group pixel-subpanel hover:bg-[#1c3fa8]/80 hover:border-white px-2.5 py-1.5 text-left flex items-center justify-between gap-2 transition-colors">
-                    <div className="min-w-0 leading-tight">
-                      <div className="text-xs font-bold text-white flex items-center gap-1">
-                        <span className="hidden group-hover:inline-flex group-focus-visible:inline-flex">
-                          <PixelHandCursor size={11} />
-                        </span>
-                        <span>{item.name}</span>
-                        <span className="text-blue-200">
-                          x{inventory[item.id] ?? 0}
-                        </span>
+                ).map((item) => {
+                  const isBulkEligible =
+                    item.kind === 'heal_hp' || item.kind === 'heal_mp';
+                  const buyQty = isBulkEligible ? apothecaryQty : 1;
+                  const totalCost = item.cost * buyQty;
+                  const ownedCount = inventory[item.id] ?? 0;
+                  const canAfford = gold >= totalCost;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() =>
+                        handleBuyConsumable(
+                          item.id,
+                          item.cost,
+                          item.name,
+                          buyQty,
+                        )
+                      }
+                      className={`group pixel-subpanel hover:bg-[#1c3fa8]/80 hover:border-white px-2.5 py-1.5 text-left flex items-center justify-between gap-2 transition-colors ${
+                        !canAfford ? 'opacity-75' : ''
+                      }`}>
+                      <div className="min-w-0 leading-tight flex flex-col gap-0.5">
+                        <div className="text-xs font-bold text-white flex items-center gap-1 flex-wrap">
+                          <span className="hidden group-hover:inline-flex group-focus-visible:inline-flex">
+                            <PixelHandCursor size={11} />
+                          </span>
+                          <span>{item.name}</span>
+                          {isBulkEligible && buyQty > 1 && (
+                            <span className="rounded-[2px] bg-[#244ec4] border border-[#fde047]/80 px-1 py-0 text-[9px] font-bold text-[#fde047]">
+                              x{buyQty}
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[10px] text-blue-100/90 whitespace-normal break-words">
+                          {item.description}
+                        </div>
+                        <div className="text-[10px] font-bold text-sky-200 tabular-nums leading-none">
+                          Owned: {ownedCount}
+                        </div>
                       </div>
-                      <div className="text-[10px] text-blue-100/90 whitespace-normal break-words">
-                        {item.description}
-                      </div>
-                    </div>
-                    <span className="shrink-0 pixel-btn-primary px-2 py-0.5 text-[11px] text-[#fde047]">
-                      {item.cost}G
-                    </span>
-                  </button>
-                ))}
+                      <span
+                        className={`shrink-0 px-2 py-1 text-[11px] leading-none tabular-nums ${
+                          canAfford
+                            ? 'pixel-btn-primary text-[#fde047]'
+                            : 'pixel-btn-secondary text-red-200'
+                        }`}>
+                        {buyQty > 1 ? `x${buyQty} · ${totalCost}G` : `${totalCost}G`}
+                      </span>
+                    </button>
+                  );
+                })}
               </div>
 
               <button
@@ -7434,7 +10622,10 @@ export default function App() {
         inspectedStats &&
         !isGameMenuOpen && (
           <MenuOverlay tone="neutral" zIndex={38}>
-            <div className="pixel-panel w-full max-w-xl max-h-[calc(100dvh-76px)] [@media(max-height:450px)]:max-h-[calc(100dvh-20px)] overflow-y-auto p-2.5 sm:p-3 [@media(max-height:450px)]:p-2 flex flex-col gap-2 [@media(max-height:450px)]:gap-1.5 font-pixel-ui">
+            <div
+              className={`pixel-panel pixel-scroll w-full ${
+                partyModalTab === 'bestiary' ? 'max-w-2xl' : 'max-w-xl'
+              } max-h-[calc(100dvh-64px)] [@media(max-height:450px)]:max-h-[calc(100dvh-16px)] overflow-y-auto p-2 sm:p-2.5 [@media(max-height:450px)]:p-1.5 flex flex-col gap-1.5 font-pixel-ui`}>
               {/* Sleek Header + Tabs + Close */}
               <div className="flex flex-wrap items-center justify-between gap-1.5">
                 <h2 className="font-pixel-title text-[10px] sm:text-xs text-[#fde047]">
@@ -7513,7 +10704,7 @@ export default function App() {
               </div>
 
               {partyModalTab === 'quests' ? (
-                <div className="flex flex-col gap-1.5 max-h-[54vh] overflow-y-auto pr-0.5">
+                <div className="pixel-scroll flex flex-col gap-1.5 max-h-[54vh] overflow-y-auto pr-1">
                   {SIDE_QUESTS.map((q) => {
                     const st = sideQuests[q.id] ?? 0;
                     const done = st >= 3;
@@ -7601,7 +10792,7 @@ export default function App() {
                   </div>
                 </div>
               ) : partyModalTab === 'lore' ? (
-                <div className="flex flex-col gap-1.5 max-h-[54vh] overflow-y-auto pr-0.5">
+                <div className="pixel-scroll flex flex-col gap-1.5 max-h-[54vh] overflow-y-auto pr-1">
                   {TOWN_AND_WORLD_INTERACTABLES.filter(
                     (d) => d.kind === 'lore_monolith' && d.loreDef,
                   ).map((m) => {
@@ -7639,69 +10830,248 @@ export default function App() {
                   })}
                 </div>
               ) : partyModalTab === 'bestiary' ? (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-[54vh] overflow-y-auto pr-0.5">
-                  {Object.values(ENEMY_TEMPLATES).map((tpl) => {
-                    const rec = bestiary[tpl.id];
-                    const discovered = Boolean(rec);
-                    return (
-                      <div
-                        key={tpl.id}
-                        className={`rounded-none p-2 border flex gap-2 items-center ${
-                          discovered
-                            ? tpl.isBoss
-                              ? 'bg-[#2a131c] border-[#f5c451]'
-                              : 'bg-[#0f1428] border-[#404b7a]'
-                            : 'bg-[#0d1020] border-[#262e4d] opacity-60'
-                        }`}>
-                        {discovered ? (
-                          <PixelMonsterPortrait
-                            archetype={tpl.id}
-                            primaryColor={tpl.primaryColor}
-                            accentColor={tpl.accentColor}
-                            size={34}
-                          />
-                        ) : (
-                          <div className="w-[34px] h-[34px] shrink-0 border border-[#36416b] bg-[#090c1a] flex items-center justify-center text-xs text-slate-500">
-                            ?
-                          </div>
-                        )}
-                        <div className="min-w-0 flex-1 leading-tight">
-                          <div className="flex items-center justify-between gap-1">
-                            <span className="text-[11px] font-bold text-[#fde047] whitespace-normal break-words leading-tight">
-                              {discovered ? tpl.name : '??? Uncharted'}
-                              {tpl.isBoss ? ' (Boss)' : ''}
-                            </span>
-                            <span className="text-[9px] text-slate-400 shrink-0">
-                              F{tpl.region}
-                            </span>
-                          </div>
+                <div className="grid grid-cols-1 md:grid-cols-[1.1fr_1fr] gap-2 items-start">
+                  {/* LEFT: Scrollable Bestiary Roster (Click any discovered enemy to inspect) */}
+                  <div className="pixel-scroll flex flex-col gap-1 max-h-[26vh] md:max-h-[54vh] overflow-y-auto pr-1 order-2 md:order-1">
+                    {Object.values(ENEMY_TEMPLATES).map((tpl) => {
+                      const rec = bestiary[tpl.id];
+                      const discovered = Boolean(rec);
+                      const isSelected =
+                        discovered && activeBestiaryEntry?.id === tpl.id;
+                      return (
+                        <button
+                          key={tpl.id}
+                          type="button"
+                          disabled={!discovered}
+                          onClick={() => {
+                            if (!discovered) return;
+                            gameAudio.playMenuNav();
+                            setSelectedBestiaryId(tpl.id);
+                          }}
+                          className={`w-full rounded-[4px] p-1.5 border text-left flex gap-2 items-center transition-colors ${
+                            discovered
+                              ? isSelected
+                                ? 'bg-[#254dc4] border-[#fde047]'
+                                : tpl.isBoss
+                                  ? 'bg-[#2a1324]/90 border-[#f5c451]/75 hover:border-white'
+                                  : 'bg-[#08154d]/85 border-white/40 hover:bg-[#193896] hover:border-white'
+                              : 'bg-[#070f30]/65 border-white/15 opacity-55 cursor-default'
+                          }`}>
                           {discovered ? (
-                            <div className="mt-0.5 text-[10px] text-slate-300 flex flex-wrap items-center gap-x-2">
-                              <span>
-                                HP {tpl.maxHp} · ATK {tpl.atk} · DEF {tpl.def}
-                              </span>
-                              {tpl.weaknesses && tpl.weaknesses.length > 0 && (
-                                <span className="text-[#fde047] uppercase">
-                                  Weak: {tpl.weaknesses.join('/')}
-                                </span>
-                              )}
-                              <span className="text-emerald-300">
-                                KO {rec.defeated}
-                              </span>
-                            </div>
+                            <PixelMonsterPortrait
+                              archetype={tpl.id}
+                              primaryColor={tpl.primaryColor}
+                              accentColor={tpl.accentColor}
+                              size={30}
+                            />
                           ) : (
-                            <div className="text-[10px] text-slate-400 mt-0.5">
-                              Frontier {tpl.region}
+                            <div className="w-[30px] h-[30px] shrink-0 rounded-[3px] border border-white/20 bg-[#050b29] flex items-center justify-center text-xs text-blue-300/60">
+                              ?
                             </div>
                           )}
-                        </div>
+                          <div className="min-w-0 flex-1 leading-tight">
+                            <div className="flex items-center justify-between gap-1">
+                              <span className="text-[11px] font-bold text-[#fde047] flex items-center gap-1 min-w-0">
+                                {isSelected && (
+                                  <span className="shrink-0">
+                                    <PixelHandCursor size={11} />
+                                  </span>
+                                )}
+                                <span className="truncate">
+                                  {discovered ? tpl.name : '??? Uncharted'}
+                                  {tpl.isBoss ? ' ★' : ''}
+                                </span>
+                              </span>
+                              <span className="text-[9px] text-sky-200 shrink-0 tabular-nums">
+                                F{tpl.region}
+                                {discovered ? ` · KO ${rec.defeated}` : ''}
+                              </span>
+                            </div>
+                            {discovered ? (
+                              <div className="mt-0.5 text-[9px] text-blue-100/90 flex items-center justify-between gap-1.5">
+                                <span className="tabular-nums">
+                                  HP {tpl.maxHp} · ATK {tpl.atk} · DEF {tpl.def}
+                                </span>
+                                <span className="inline-flex items-center gap-0.5 text-sky-200 shrink-0 font-bold">
+                                  <PixelShieldIcon size={9} />
+                                  <span>{getEnemyMaxShields(tpl)}</span>
+                                </span>
+                              </div>
+                            ) : (
+                              <div className="text-[9px] text-blue-200/65 mt-0.5">
+                                Encounter in Frontier {tpl.region}
+                              </div>
+                            )}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* RIGHT: Compact Discovered Enemy Side Card (Exact Elemental Multipliers, Shield Count & Drop Rates) */}
+                  <div className="pixel-subpanel p-2.5 flex flex-col gap-2 order-1 md:order-2">
+                    {activeBestiaryEntry && bestiary[activeBestiaryEntry.id] ? (
+                      (() => {
+                        const tpl = activeBestiaryEntry;
+                        const rec = bestiary[tpl.id];
+                        const maxShields = getEnemyMaxShields(tpl);
+                        const elemMults = getEnemyElementMultipliers(tpl);
+                        const dropInfo = getEnemyDropInfo(tpl);
+                        return (
+                          <>
+                            {/* Monster Identity & Shield Count */}
+                            <div className="flex items-center gap-2 border-b border-white/25 pb-2">
+                              <PixelMonsterPortrait
+                                archetype={tpl.id}
+                                primaryColor={tpl.primaryColor}
+                                accentColor={tpl.accentColor}
+                                size={42}
+                              />
+                              <div className="min-w-0 flex-1 leading-tight">
+                                <div className="flex items-center justify-between gap-1">
+                                  <span className="text-xs font-bold text-[#fde047] truncate">
+                                    {tpl.name}
+                                  </span>
+                                  <span className="pixel-badge bg-[#0b1b59] border-sky-300 text-sky-100 text-[9px] font-bold inline-flex items-center gap-1 shrink-0">
+                                    <PixelShieldIcon size={10} />
+                                    <span>Shield {maxShields}</span>
+                                  </span>
+                                </div>
+                                <div className="text-[10px] text-blue-100 mt-0.5 flex flex-wrap items-center gap-x-2">
+                                  <span>
+                                    Frontier {tpl.region}
+                                    {tpl.isBoss ? ' · Boss' : ''}
+                                  </span>
+                                  <span className="text-emerald-300">
+                                    Seen {rec.seen} · KO {rec.defeated}
+                                  </span>
+                                </div>
+                                <div className="text-[9px] text-amber-200/95 mt-0.5 truncate">
+                                  Signature: {tpl.specialName}
+                                </div>
+                              </div>
+                            </div>
+
+                            {/* Compact Core Stats Row */}
+                            <div className="grid grid-cols-4 gap-1 text-center">
+                              <div className="rounded-[3px] bg-[#060f38] border border-white/25 py-0.5">
+                                <div className="text-[8px] text-emerald-300 leading-none">
+                                  HP
+                                </div>
+                                <div className="text-[11px] font-bold text-white tabular-nums leading-tight">
+                                  {tpl.maxHp}
+                                </div>
+                              </div>
+                              <div className="rounded-[3px] bg-[#060f38] border border-white/25 py-0.5">
+                                <div className="text-[8px] text-red-300 leading-none">
+                                  ATK
+                                </div>
+                                <div className="text-[11px] font-bold text-white tabular-nums leading-tight">
+                                  {tpl.atk}
+                                </div>
+                              </div>
+                              <div className="rounded-[3px] bg-[#060f38] border border-white/25 py-0.5">
+                                <div className="text-[8px] text-sky-300 leading-none">
+                                  DEF
+                                </div>
+                                <div className="text-[11px] font-bold text-white tabular-nums leading-tight">
+                                  {tpl.def}
+                                </div>
+                              </div>
+                              <div className="rounded-[3px] bg-[#060f38] border border-white/25 py-0.5">
+                                <div className="text-[8px] text-[#fde047] leading-none">
+                                  SPD
+                                </div>
+                                <div className="text-[11px] font-bold text-white tabular-nums leading-tight">
+                                  {tpl.spd}
+                                </div>
+                              </div>
+                            </div>
+
+                            {/* Exact Elemental Multipliers Grid (All 5 Elements) */}
+                            <div className="flex flex-col gap-1">
+                              <div className="flex items-center justify-between text-[9px] font-bold text-blue-100 uppercase tracking-wide">
+                                <span>Elemental Multipliers</span>
+                                <span className="text-amber-200 normal-case">
+                                  Broken: {COMBAT_BALANCE_CONFIG.brokenDamageMultiplier}x DMG
+                                </span>
+                              </div>
+                              <div className="grid grid-cols-5 gap-1">
+                                {elemMults.map((em) => (
+                                  <div
+                                    key={em.element}
+                                    className={`rounded-[3px] px-1 py-1 border flex flex-col items-center gap-0.5 leading-none ${
+                                      em.tag === 'WEAK'
+                                        ? 'bg-amber-950/75 border-[#fde047] text-[#fde047]'
+                                        : em.tag === 'RESIST'
+                                          ? 'bg-indigo-950/80 border-indigo-400/60 text-indigo-200'
+                                          : 'bg-[#060f38] border-white/25 text-blue-100'
+                                    }`}>
+                                    <ElementPixelIcon
+                                      element={em.element}
+                                      size={11}
+                                    />
+                                    <span className="text-[8px] font-bold">
+                                      {em.label}
+                                    </span>
+                                    <span className="text-[10px] font-bold tabular-nums">
+                                      {em.mult === 1 ? '1.0x' : `${em.mult}x`}
+                                    </span>
+                                  </div>
+                                ))}
+                              </div>
+                            </div>
+
+                            {/* Rewards & Exact Drop Rates */}
+                            <div className="flex flex-col gap-1 border-t border-white/25 pt-1.5">
+                              <div className="flex items-center justify-between gap-1 text-[9px] font-bold">
+                                <span className="text-blue-100 uppercase tracking-wide">
+                                  Drop Rates ({dropInfo.overallChancePct}% Loot)
+                                </span>
+                                <span className="text-[#fde047] tabular-nums">
+                                  +{tpl.goldReward}G · +{tpl.xpReward} XP
+                                </span>
+                              </div>
+                              {dropInfo.guaranteedDrops.length > 0 && (
+                                <div className="rounded-[3px] bg-amber-950/65 border border-[#fde047]/80 px-2 py-1 text-[10px] flex items-center justify-between gap-1.5">
+                                  <span className="font-bold text-[#fde047] truncate">
+                                    ★ {dropInfo.guaranteedDrops.join(', ')}
+                                  </span>
+                                  <span className="text-emerald-300 font-bold shrink-0 tabular-nums">
+                                    100%
+                                  </span>
+                                </div>
+                              )}
+                              <div className="grid grid-cols-2 gap-1">
+                                {dropInfo.poolDrops.map((d) => (
+                                  <div
+                                    key={d.id}
+                                    className="rounded-[3px] bg-[#060f38] border border-white/25 px-1.5 py-0.5 text-[9px] flex items-center justify-between gap-1">
+                                    <span className="text-white truncate">
+                                      {d.name}
+                                    </span>
+                                    <span className="text-emerald-300 font-bold tabular-nums shrink-0">
+                                      {d.chancePct}%
+                                    </span>
+                                  </div>
+                                ))}
+                              </div>
+                            </div>
+                          </>
+                        );
+                      })()
+                    ) : (
+                      <div className="py-8 px-3 text-center text-[11px] text-blue-100/85 leading-snug">
+                        Encounter monsters across the frontiers to record their
+                        exact elemental multipliers, Shield count, and item drop
+                        rates here.
                       </div>
-                    );
-                  })}
+                    )}
+                  </div>
                 </div>
               ) : (
                 <>
-                  {/* Compact 4-Hero Tabs */}
+                  {/* Compact 4-Hero Tabs (Tight vertical rhythm so Heroes tab fits cleanly without scrolling on 16:9 screens) */}
                   <div className="grid grid-cols-4 gap-1">
                     {party.map((h, i) => {
                       const active = i === partySheetHeroIdx;
@@ -7716,7 +11086,7 @@ export default function App() {
                             gameAudio.playMenuNav();
                             setPartySheetHeroIdx(i);
                           }}
-                          className={`rounded-[4px] px-1.5 py-1 text-left border-2 transition-colors ${
+                          className={`rounded-[4px] px-1.5 py-0.5 text-left border-2 transition-colors ${
                             active
                               ? 'bg-[#2850c4] border-white'
                               : 'bg-[#09164a]/80 border-white/45 hover:border-white'
@@ -7736,7 +11106,7 @@ export default function App() {
                                 weaponId={h.weaponId}
                                 armorId={h.armorId}
                                 promoted={Boolean(h.promoted)}
-                                size={20}
+                                size={18}
                               />
                             </span>
                             <div className="min-w-0 flex-1 leading-none">
@@ -7744,11 +11114,11 @@ export default function App() {
                                 {h.name}
                               </div>
                               <div className="text-[9px] text-[#fde047] truncate">
-                                L{h.level} {i === 0 ? '★' : ''}
+                                L{h.level} {i === 0 ? '★ Lead' : `#${i + 1}`}
                               </div>
                             </div>
                           </div>
-                          <div className="pixel-bar mt-1 w-full h-1.5">
+                          <div className="pixel-bar mt-0.5 w-full h-1.5">
                             <div
                               className={`h-full ${
                                 hpPct < 30 ? 'bg-red-400' : 'bg-emerald-400'
@@ -7762,57 +11132,86 @@ export default function App() {
                   </div>
 
                   {/* Sleek 2-Column Character Sheet */}
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-                    {/* LEFT: Identity + Inline Formation + Vitals + 4-Col Stats + Skills */}
-                    <div className="pixel-subpanel p-2 flex flex-col gap-1.5">
-                      <div className="flex items-center justify-between gap-1.5">
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-1.5">
+                    {/* LEFT: Identity + Clear Formation Controls + Vitals + High-Contrast Stats + Skills */}
+                    <div className="pixel-subpanel p-1.5 sm:p-2 flex flex-col gap-1.5">
+                      <div className="flex flex-wrap items-center justify-between gap-1">
                         <div className="min-w-0 leading-tight">
                           <div className="text-xs font-bold text-[#fde047] truncate">
                             {inspectedHero.name}{' '}
-                            <span className="text-slate-300 font-normal">
+                            <span className="text-blue-100 font-semibold">
                               Lv{inspectedHero.level}{' '}
                               {getHeroClassName(inspectedHero)}
                             </span>
                             {inspectedHero.promoted && (
-                              <span className="ml-1 text-[9px] text-fuchsia-300">
+                              <span className="ml-1 text-[9px] text-fuchsia-200">
                                 ★
                               </span>
                             )}
                           </div>
-                          <div className="text-[10px] text-slate-400">
-                            XP {inspectedHero.xp}/{inspectedHero.xpToNext}
+                          <div className="text-[10px] text-sky-200 font-semibold leading-none mt-0.5">
+                            XP {inspectedHero.xp}/{inspectedHero.xpToNext} · Slot #{partySheetHeroIdx + 1}
                           </div>
                         </div>
                         {mode !== 'BATTLE' && (
                           <div className="flex items-center gap-1 shrink-0">
-                            {partySheetHeroIdx > 0 && (
+                            <button
+                              type="button"
+                              aria-pressed={partySheetHeroIdx === 0}
+                              title={
+                                partySheetHeroIdx === 0
+                                  ? 'Current Party Leader (Walks in front during exploration)'
+                                  : `Set ${inspectedHero.name} as Party Leader (Slot 1)`
+                              }
+                              onClick={() => {
+                                if (partySheetHeroIdx > 0) {
+                                  handleSetPartyLeader(partySheetHeroIdx);
+                                }
+                              }}
+                              className={`px-1.5 py-0.5 text-[10px] leading-tight ${
+                                partySheetHeroIdx === 0
+                                  ? 'rounded-[4px] bg-[#163b2a] border border-[#fde047] text-[#fde047] font-bold cursor-default'
+                                  : 'pixel-btn-primary text-[#fef08a]'
+                              }`}>
+                              {partySheetHeroIdx === 0
+                                ? '★ Leader'
+                                : 'Set Leader'}
+                            </button>
+                            <div className="inline-flex items-center gap-0.5 rounded-[4px] bg-[#060f38] border border-white/45 px-1 py-0.5">
+                              <span className="text-[9px] font-bold text-sky-200 px-0.5">
+                                Order
+                              </span>
                               <button
                                 type="button"
-                                onClick={() =>
-                                  handleSetPartyLeader(partySheetHeroIdx)
+                                disabled={partySheetHeroIdx === 0}
+                                title={
+                                  partySheetHeroIdx === 0
+                                    ? 'Already first in party order'
+                                    : `Move ${inspectedHero.name} earlier (Slot #${partySheetHeroIdx + 1} -> #${partySheetHeroIdx})`
                                 }
-                                className="pixel-btn-primary px-1.5 py-0.5 text-[10px]">
-                                Lead
+                                aria-label="Move hero earlier in party order"
+                                onClick={() =>
+                                  handleMoveHeroFormation(partySheetHeroIdx, -1)
+                                }
+                                className="pixel-btn-secondary px-1.5 py-0 text-[10px] leading-tight">
+                                &lt;
                               </button>
-                            )}
-                            <button
-                              type="button"
-                              disabled={partySheetHeroIdx === 0}
-                              onClick={() =>
-                                handleMoveHeroFormation(partySheetHeroIdx, -1)
-                              }
-                              className="pixel-btn-secondary disabled:opacity-35 px-1.5 py-0.5 text-[10px]">
-                              &lt;
-                            </button>
-                            <button
-                              type="button"
-                              disabled={partySheetHeroIdx === party.length - 1}
-                              onClick={() =>
-                                handleMoveHeroFormation(partySheetHeroIdx, 1)
-                              }
-                              className="pixel-btn-secondary disabled:opacity-35 px-1.5 py-0.5 text-[10px]">
-                              &gt;
-                            </button>
+                              <button
+                                type="button"
+                                disabled={partySheetHeroIdx === party.length - 1}
+                                title={
+                                  partySheetHeroIdx === party.length - 1
+                                    ? 'Already last in party order'
+                                    : `Move ${inspectedHero.name} later (Slot #${partySheetHeroIdx + 1} -> #${partySheetHeroIdx + 2})`
+                                }
+                                aria-label="Move hero later in party order"
+                                onClick={() =>
+                                  handleMoveHeroFormation(partySheetHeroIdx, 1)
+                                }
+                                className="pixel-btn-secondary px-1.5 py-0 text-[10px] leading-tight">
+                                &gt;
+                              </button>
+                            </div>
                           </div>
                         )}
                       </div>
@@ -7821,12 +11220,12 @@ export default function App() {
                       <div className="grid grid-cols-2 gap-1.5 text-[10px]">
                         <div>
                           <div className="flex justify-between leading-none">
-                            <span className="text-emerald-300 font-bold">HP</span>
-                            <span>
+                            <span className="text-[#86efac] font-bold">HP</span>
+                            <span className="font-bold text-white tabular-nums">
                               {inspectedHero.hp}/{inspectedHero.maxHp}
                             </span>
                           </div>
-                          <div className="pixel-bar mt-0.5 h-2">
+                          <div className="pixel-bar mt-0.5 h-1.5">
                             <div
                               className="h-full bg-emerald-400"
                               style={{
@@ -7837,12 +11236,12 @@ export default function App() {
                         </div>
                         <div>
                           <div className="flex justify-between leading-none">
-                            <span className="text-sky-300 font-bold">MP</span>
-                            <span>
+                            <span className="text-[#7dd3fc] font-bold">MP</span>
+                            <span className="font-bold text-sky-100 tabular-nums">
                               {inspectedHero.mp}/{inspectedHero.maxMp}
                             </span>
                           </div>
-                          <div className="pixel-bar mt-0.5 h-2">
+                          <div className="pixel-bar mt-0.5 h-1.5">
                             <div
                               className="h-full bg-sky-400"
                               style={{
@@ -7853,29 +11252,37 @@ export default function App() {
                         </div>
                       </div>
 
-                      {/* 4-Column Compact Stats Row */}
+                      {/* 4-Column High-Contrast Stats Row */}
                       <div className="grid grid-cols-4 gap-1 text-center">
-                        <div className="bg-[#090c1a] border border-[#36416b] py-1">
-                          <div className="text-[9px] text-red-300 leading-none">ATK</div>
-                          <div className="text-xs font-bold text-white leading-tight">
+                        <div className="rounded-[3px] bg-[#071036] border border-[#ff9b9b]/55 py-0.5">
+                          <div className="text-[10px] font-bold tracking-wider text-[#ff9b9b] leading-none">
+                            ATK
+                          </div>
+                          <div className="text-xs font-bold text-white tabular-nums leading-tight">
                             {inspectedStats.atk}
                           </div>
                         </div>
-                        <div className="bg-[#090c1a] border border-[#36416b] py-1">
-                          <div className="text-[9px] text-sky-300 leading-none">DEF</div>
-                          <div className="text-xs font-bold text-white leading-tight">
+                        <div className="rounded-[3px] bg-[#071036] border border-[#7dd3fc]/55 py-0.5">
+                          <div className="text-[10px] font-bold tracking-wider text-[#7dd3fc] leading-none">
+                            DEF
+                          </div>
+                          <div className="text-xs font-bold text-white tabular-nums leading-tight">
                             {inspectedStats.def}
                           </div>
                         </div>
-                        <div className="bg-[#090c1a] border border-[#36416b] py-1">
-                          <div className="text-[9px] text-purple-300 leading-none">MAG</div>
-                          <div className="text-xs font-bold text-white leading-tight">
+                        <div className="rounded-[3px] bg-[#071036] border border-[#e9b5ff]/55 py-0.5">
+                          <div className="text-[10px] font-bold tracking-wider text-[#e9b5ff] leading-none">
+                            MAG
+                          </div>
+                          <div className="text-xs font-bold text-white tabular-nums leading-tight">
                             {inspectedStats.mag}
                           </div>
                         </div>
-                        <div className="bg-[#090c1a] border border-[#36416b] py-1">
-                          <div className="text-[9px] text-[#fde047] leading-none">SPD</div>
-                          <div className="text-xs font-bold text-white leading-tight">
+                        <div className="rounded-[3px] bg-[#071036] border border-[#fef08a]/65 py-0.5">
+                          <div className="text-[10px] font-bold tracking-wider text-[#fef08a] leading-none">
+                            SPD
+                          </div>
+                          <div className="text-xs font-bold text-white tabular-nums leading-tight">
                             {inspectedStats.spd}
                           </div>
                         </div>
@@ -7889,25 +11296,25 @@ export default function App() {
                           return (
                             <div
                               key={sk.id}
-                              className={`border px-2 py-1 leading-tight ${
+                              className={`rounded-[3px] border px-2 py-0.5 leading-tight ${
                                 unlocked
-                                  ? 'bg-[#090c1a] border-[#36416b]'
-                                  : 'bg-[#090c1a]/60 border-indigo-500/40 opacity-70'
+                                  ? 'bg-[#071036] border-white/40'
+                                  : 'bg-[#071036]/75 border-indigo-300/45'
                               }`}>
                               <div className="flex justify-between text-[11px] font-bold text-[#fde047]">
                                 <span>{sk.name}</span>
                                 <span
                                   className={
                                     unlocked
-                                      ? 'text-sky-300'
-                                      : 'text-indigo-300'
+                                      ? 'text-[#7dd3fc]'
+                                      : 'text-[#c7d2fe]'
                                   }>
                                   {unlocked
                                     ? `${sk.mpCost} MP`
                                     : `Lv ${sk.unlockLevel}`}
                                 </span>
                               </div>
-                              <div className="text-[10px] text-slate-300 leading-snug whitespace-normal break-words mt-0.5">
+                              <div className="text-[10px] text-blue-50 leading-snug whitespace-normal break-words">
                                 {sk.description}
                               </div>
                             </div>
@@ -7916,41 +11323,47 @@ export default function App() {
                       </div>
                     </div>
 
-                    {/* RIGHT: Slim 3 Gear Slots + Stash + Compact Supplies */}
-                    <div className="pixel-subpanel p-2 flex flex-col justify-between gap-2">
+                    {/* RIGHT: High-Contrast 3 Gear Slots + Stash + Compact Supplies */}
+                    <div className="pixel-subpanel p-1.5 sm:p-2 flex flex-col justify-between gap-1.5">
                       <div className="flex flex-col gap-1">
                         {[
                           {
                             slot: 'weapon' as const,
                             label: 'WPN',
-                            color: 'text-red-300',
+                            badgeCls:
+                              'bg-[#4a1520] border-[#ff9b9b] text-[#ffd4d4]',
                             gear: inspectedStats.weapon,
                             fallback: 'Starter Weapon',
                           },
                           {
                             slot: 'armor' as const,
                             label: 'ARM',
-                            color: 'text-sky-300',
+                            badgeCls:
+                              'bg-[#103057] border-[#7dd3fc] text-[#d6f2ff]',
                             gear: inspectedStats.armor,
                             fallback: 'Cloth Tunic',
                           },
                           {
                             slot: 'accessory' as const,
                             label: 'RLC',
-                            color: 'text-emerald-300',
+                            badgeCls:
+                              'bg-[#103828] border-[#6ee7b7] text-[#d1fae5]',
                             gear: inspectedStats.accessory,
                             fallback: 'Empty Relic',
                           },
                         ].map((row) => (
                           <div
                             key={row.slot}
-                            className="bg-[#090c1a] border border-[#3c4775] px-2 py-1 flex items-center justify-between gap-1.5">
-                            <div className="min-w-0 leading-tight">
+                            className="rounded-[3px] bg-[#071036] border border-white/40 px-2 py-1 flex items-center justify-between gap-1.5">
+                            <div className="min-w-0 flex items-center gap-1.5 leading-tight">
                               <span
-                                className={`text-[9px] font-bold mr-1.5 ${row.color}`}>
+                                className={`shrink-0 rounded-[2px] border px-1 py-0 text-[9px] font-bold tracking-wider ${row.badgeCls}`}>
                                 {row.label}
                               </span>
-                              <span className="text-[11px] font-bold text-white">
+                              <span
+                                className={`text-[11px] font-bold truncate ${
+                                  row.gear ? 'text-white' : 'text-[#cbd8f7]'
+                                }`}>
                                 {row.gear ? row.gear.name : row.fallback}
                               </span>
                             </div>
@@ -7968,20 +11381,20 @@ export default function App() {
                         ))}
 
                         {/* Compact Gear Stash */}
-                        <div className="pt-1">
-                          <div className="text-[10px] font-bold text-slate-400 mb-1">
+                        <div className="pt-0.5">
+                          <div className="text-[10px] font-bold text-[#fde047] mb-1">
                             Stash ({stashedGearList.reduce((s, g) => s + (gearStash[g.id] ?? 0), 0)})
                           </div>
                           {stashedGearList.length === 0 ? (
-                            <div className="bg-[#090c1a] border border-[#2a3254] px-2 py-1 text-[10px] text-slate-400">
+                            <div className="rounded-[3px] bg-[#071036] border border-white/30 px-2 py-1 text-[10px] text-[#cbd8f7]">
                               No spare gear in stash.
                             </div>
                           ) : (
-                            <div className="flex flex-col gap-1 max-h-24 overflow-y-auto">
+                            <div className="pixel-scroll flex flex-col gap-1 max-h-24 overflow-y-auto pr-0.5">
                               {stashedGearList.map((gear) => (
                                 <div
                                   key={gear.id}
-                                  className="bg-[#090c1a] border border-[#36416b] px-2 py-1 flex items-center justify-between gap-1.5">
+                                  className="rounded-[3px] bg-[#071036] border border-white/35 px-2 py-1 flex items-center justify-between gap-1.5">
                                   <span className="text-[11px] font-bold text-[#fde047] whitespace-normal break-words leading-tight">
                                     {gear.promotedOnly ? '★ ' : ''}
                                     {gear.name} x{gearStash[gear.id]}
@@ -7997,7 +11410,7 @@ export default function App() {
                                       }
                                       className={`shrink-0 px-2 py-0 text-[10px] ${
                                         gear.promotedOnly && !inspectedHero.promoted
-                                          ? 'pixel-btn-secondary opacity-65'
+                                          ? 'pixel-btn-secondary'
                                           : 'pixel-btn-primary'
                                       }`}>
                                       {gear.promotedOnly && !inspectedHero.promoted
@@ -8014,7 +11427,7 @@ export default function App() {
 
                       {/* Sleek 1-Row Supplies & Auto-Heal */}
                       {mode !== 'BATTLE' && (
-                        <div className="border-t border-[#2e385e] pt-1.5 flex flex-col gap-1">
+                        <div className="border-t border-white/30 pt-1.5 flex flex-col gap-1">
                           <div className="grid grid-cols-4 gap-1">
                             <button
                               type="button"
@@ -8026,7 +11439,7 @@ export default function App() {
                               onClick={() =>
                                 handleUseFieldItem('potion', partySheetHeroIdx)
                               }
-                              className="min-h-[28px] pixel-btn-secondary bg-[#123328] border-emerald-400 disabled:opacity-35 text-[10px]">
+                              className="min-h-[28px] pixel-btn-secondary bg-[#123328] border-emerald-400 text-[10px]">
                               +HP ({inventory.potion ?? 0})
                             </button>
                             <button
@@ -8039,7 +11452,7 @@ export default function App() {
                               onClick={() =>
                                 handleUseFieldItem('elixir', partySheetHeroIdx)
                               }
-                              className="min-h-[28px] pixel-btn-secondary bg-[#143757] border-sky-400 disabled:opacity-35 text-[10px]">
+                              className="min-h-[28px] pixel-btn-secondary bg-[#143757] border-sky-400 text-[10px]">
                               +MP ({inventory.elixir ?? 0})
                             </button>
                             <button
@@ -8051,13 +11464,13 @@ export default function App() {
                               onClick={() =>
                                 handleUseFieldItem('feather', partySheetHeroIdx)
                               }
-                              className="min-h-[28px] pixel-btn-secondary bg-[#3d2d11] border-[#f5c451] disabled:opacity-35 text-[10px]">
+                              className="min-h-[28px] pixel-btn-secondary bg-[#3d2d11] border-[#f5c451] text-[10px]">
                               Rev ({inventory.feather ?? 0})
                             </button>
                             <button
                               type="button"
                               onClick={handleAutoHealParty}
-                              className="min-h-[28px] pixel-btn-primary bg-emerald-400 text-[10px]">
+                              className="min-h-[28px] pixel-btn-primary text-[10px]">
                               Heal All
                             </button>
                           </div>
@@ -8086,6 +11499,7 @@ export default function App() {
             usedDungeonSprings={usedDungeonSprings}
             defeatedMiniBosses={defeatedMiniBosses}
             defeatedBosses={defeatedBosses}
+            party={party}
             isPartyPromoted={isPartyPromoted}
             openedChests={openedChests}
             usedCampfires={usedCampfires}
@@ -8093,6 +11507,8 @@ export default function App() {
             sideQuests={sideQuests}
             inspectedMonoliths={inspectedMonoliths}
             defeatedSecretBosses={defeatedSecretBosses}
+            revealedMapSecrets={revealedMapSecrets}
+            bestiary={bestiary}
             discoveredCampfires={discoveredCampfires}
             discoveredTowns={discoveredTowns}
             shipUnlocked={shipUnlocked}
@@ -8172,6 +11588,12 @@ export default function App() {
                     Lv{savedGame.party[0]?.level ?? 1} · {savedGame.gold}G ·{' '}
                     {savedGame.defeatedBosses.length}/4
                   </span>
+                </div>
+              )}
+
+              {storageHealth?.isEphemeral && storageHealth.warningMessage && (
+                <div className="[@media(max-height:450px)]:hidden rounded-[4px] bg-amber-950/85 border border-[#fde047]/80 px-2 py-1 text-[9px] text-amber-100 leading-snug text-center">
+                  {storageHealth.warningMessage}
                 </div>
               )}
 
@@ -8261,31 +11683,52 @@ export default function App() {
                   </span>
                 </button>
 
-                <button
-                  type="button"
-                  onMouseEnter={() => setFocusedStartKey('controls')}
-                  onFocus={() => setFocusedStartKey('controls')}
-                  onClick={() => {
-                    gameAudio.playMenuNav();
-                    setIsHowToPlayOpen(true);
-                  }}
-                  className={`w-full min-h-[36px] px-2.5 sm:px-3 py-1 rounded-[4px] text-left flex items-center justify-between gap-2 border-2 transition-colors ${
-                    focusedStartKey === 'controls'
-                      ? 'bg-[#2a59d9] border-white text-[#fde047]'
-                      : 'bg-[#0a1954]/85 border-white/40 text-blue-100 hover:border-white'
-                  }`}>
-                  <span className="flex items-center gap-1.5 font-bold text-xs shrink-0">
-                    <span className="w-[15px] flex items-center justify-center shrink-0">
-                      {focusedStartKey === 'controls' && (
-                        <PixelHandCursor size={13} />
-                      )}
+                <div className="grid grid-cols-2 gap-1 [@media(max-height:450px)]:contents">
+                  <button
+                    type="button"
+                    onMouseEnter={() => setFocusedStartKey('savecode')}
+                    onFocus={() => setFocusedStartKey('savecode')}
+                    onClick={() => openSaveCodeModal('import')}
+                    className={`w-full min-h-[36px] px-2 py-1 rounded-[4px] text-left flex items-center justify-between gap-1 border-2 transition-colors ${
+                      focusedStartKey === 'savecode'
+                        ? 'bg-[#2a59d9] border-white text-[#fde047]'
+                        : 'bg-[#0a1954]/85 border-white/40 text-blue-100 hover:border-white'
+                    }`}>
+                    <span className="flex items-center gap-1 font-bold text-[11px] sm:text-xs min-w-0">
+                      <span className="w-[13px] flex items-center justify-center shrink-0">
+                        {focusedStartKey === 'savecode' ? (
+                          <PixelHandCursor size={12} />
+                        ) : (
+                          <PixelDiskIcon size={10} />
+                        )}
+                      </span>
+                      <span className="truncate">Save Code</span>
                     </span>
-                    <span>Controls &amp; Guide</span>
-                  </span>
-                  <span className="text-[10px] text-blue-200 shrink-0">
-                    {isMobile ? 'Tap' : 'Keys · Mouse'}
-                  </span>
-                </button>
+                  </button>
+
+                  <button
+                    type="button"
+                    onMouseEnter={() => setFocusedStartKey('controls')}
+                    onFocus={() => setFocusedStartKey('controls')}
+                    onClick={() => {
+                      gameAudio.playMenuNav();
+                      setIsHowToPlayOpen(true);
+                    }}
+                    className={`w-full min-h-[36px] px-2 py-1 rounded-[4px] text-left flex items-center justify-between gap-1 border-2 transition-colors ${
+                      focusedStartKey === 'controls'
+                        ? 'bg-[#2a59d9] border-white text-[#fde047]'
+                        : 'bg-[#0a1954]/85 border-white/40 text-blue-100 hover:border-white'
+                    }`}>
+                    <span className="flex items-center gap-1 font-bold text-[11px] sm:text-xs min-w-0">
+                      <span className="w-[13px] flex items-center justify-center shrink-0">
+                        {focusedStartKey === 'controls' && (
+                          <PixelHandCursor size={12} />
+                        )}
+                      </span>
+                      <span className="truncate">Controls</span>
+                    </span>
+                  </button>
+                </div>
               </div>
             </div>
           </div>
@@ -8293,327 +11736,623 @@ export default function App() {
       )}
 
       {/* ==================================================================== */}
-      {/* CLASSIC 16-BIT ROYAL-BLUE MAIN MENU OVERLAY (Top-left Menu button)   */}
+      {/* CLASSIC TWO-COLUMN 16-BIT ROYAL-BLUE ALDERBROOK MENU                 */}
+      {/* Left: 4-Hero Party Summary + Region, Gold & Main Objective           */}
+      {/* Right: Vertical Command List (Main / Save & Load / System & Options) */}
       {/* ==================================================================== */}
-      {gameState.status === 'PLAYING' && isGameMenuOpen && (
-        <MenuOverlay
-          tone="neutral"
-          zIndex={40}
-          backdropClassName="bg-[#050922]/85">
-          <div className="pixel-panel w-full max-w-lg max-h-[calc(100dvh-76px)] [@media(max-height:450px)]:max-h-[calc(100dvh-20px)] overflow-y-auto flex flex-col p-3 sm:p-4 [@media(max-height:450px)]:p-2.5 gap-2 [@media(max-height:450px)]:gap-1.5 font-pixel-ui">
-            {/* Menu Title + Current Region, Gold, Valor & Bosses Status Strip */}
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <h2 className="font-pixel-title text-xs sm:text-sm text-white flex items-center gap-1.5">
-                {victoryCrowned && <PixelVictoryCrownIcon size={15} />}
-                <span>ALDERBROOK MENU</span>
-              </h2>
-              <div className="flex flex-wrap items-center gap-1 text-[11px]">
-                <span className="pixel-badge bg-[#0b1b59] border-white/80 text-white font-bold leading-tight">
-                  {activeRegionMeta.name}
-                </span>
-                <span className="pixel-badge bg-[#0b1b59] border-white/80 text-[#fde047] font-bold leading-tight">
-                  {gold}G
-                </span>
-                <span className="pixel-badge bg-[#0b1b59] border-white/70 text-sky-100 font-bold leading-tight">
-                  VP {gameState.score}
-                </span>
-                <span className="pixel-badge bg-[#0b1b59] border-white/70 text-red-200 font-bold leading-tight">
-                  Boss {defeatedBosses.length}/4
-                </span>
-              </div>
-            </div>
+      {gameState.status === 'PLAYING' &&
+        isGameMenuOpen &&
+        (() => {
+          const objectiveSummary = compassObjective
+            ? `${compassObjective.name} (${compassObjective.dir} ${compassObjective.dist}m)`
+            : victoryCrowned
+              ? 'Realm Saved! Explore Side Quests & Secret Bosses'
+              : 'Confront the Obsidian Overlord at Dark Citadel';
+          const canReturnToTown = mode === 'EXPLORE' && region !== 'town';
+          const hasPersistedSave = Boolean(savedGame);
 
-            {/* Compact World Info & Settings Strip (Vol & Reset Save always accessible; Compass/Danger compacts on short landscape) */}
-            <div className="pixel-subpanel px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-1.5 text-[11px]">
-              <div className="[@media(max-height:450px)]:hidden flex flex-wrap items-center gap-2 min-w-0">
-                {region !== 'town' && (
-                  <span className="flex items-center gap-1.5 text-amber-200">
-                    <span className="text-[10px]">Danger</span>
-                    <span className="pixel-bar w-14 h-2 inline-block align-middle">
-                      <span
-                        className={`block h-full ${
-                          dangerPct > 75
-                            ? 'bg-red-400'
-                            : dangerPct > 45
-                              ? 'bg-amber-300'
-                              : 'bg-emerald-400'
-                        }`}
-                        style={{width: `${dangerPct}%`}}
-                      />
-                    </span>
-                  </span>
-                )}
-                {compassObjective && (
-                  <span className="text-sky-100 whitespace-normal break-words leading-tight">
-                    Next: {compassObjective.name} ({compassObjective.dir}{' '}
-                    {compassObjective.dist}m)
-                  </span>
-                )}
-              </div>
-              <div className="flex items-center gap-1.5 ml-auto shrink-0">
-                <button
-                  type="button"
-                  onClick={cycleMasterVolume}
-                  className="pixel-btn-secondary px-2 py-0.5 text-[10px] leading-none shrink-0">
-                  Vol: {isAllAudioMuted ? '0%' : `${Math.round(masterVolume * 100)}%`}
-                </button>
-                <button
-                  type="button"
-                  disabled={!savedGame}
-                  onClick={() => {
-                    gameAudio.playMenuNav();
-                    setConfirmDialog({
-                      title: 'RESET SAVE DATA?',
-                      message:
-                        'Permanently erase your saved adventure from this browser and return to the Start Screen? This cannot be undone.',
-                      detail: savedGame
-                        ? `Current Save: ${savedGame.locationLabel} · Lv${savedGame.party[0]?.level ?? 1} · ${savedGame.gold}G`
-                        : undefined,
-                      confirmLabel: 'Reset Save Data',
-                      danger: true,
-                      onConfirm: handleResetSaveData,
-                    });
-                  }}
-                  className="pixel-btn-danger disabled:opacity-40 px-2 py-0.5 text-[10px] leading-none shrink-0">
-                  Reset Save Data
-                </button>
-              </div>
-            </div>
-
-            {/* ONLY Resume is full-width */}
-            <button
-              type="button"
-              autoFocus
-              onMouseEnter={() => setFocusedMainMenuKey('resume')}
-              onFocus={() => setFocusedMainMenuKey('resume')}
-              onClick={() => {
+          const mainCommandItems: Array<{
+            key: string;
+            label: string;
+            rightTag?: string;
+            highlighted?: boolean;
+            disabled?: boolean;
+            autoFocus?: boolean;
+            onClick: () => void;
+          }> = [
+            {
+              key: 'resume',
+              label: 'Resume',
+              rightTag: showTouchControls ? undefined : 'Esc',
+              autoFocus: true,
+              onClick: () => {
                 gameAudio.playMenuNav();
                 setIsGameMenuOpen(false);
-              }}
-              className={`w-full min-h-[42px] px-3 py-1.5 text-sm flex items-center justify-center gap-2 ${THEME.ctaPrimary}`}>
-              {focusedMainMenuKey === 'resume' && <PixelHandCursor size={15} />}
-              <Play size={15} />
-              <span>Resume Adventure</span>
-            </button>
+              },
+            },
+            {
+              key: 'gear',
+              label: showTouchControls ? 'Party & Gear' : 'Party & Gear (C)',
+              disabled: mode === 'PARTY_CREATE',
+              onClick: () => {
+                gameAudio.playMenuNav();
+                setIsGameMenuOpen(false);
+                setIsMapOpen(false);
+                setPartyModalTab('character');
+                setIsPartyMenuOpen(true);
+              },
+            },
+            {
+              key: 'map',
+              label: showTouchControls ? 'Realm Map' : 'Realm Map (M)',
+              rightTag: activeDungeon ? 'Dungeon' : undefined,
+              disabled: mode === 'PARTY_CREATE',
+              onClick: () => {
+                gameAudio.playMenuNav();
+                setIsGameMenuOpen(false);
+                setIsPartyMenuOpen(false);
+                setMapPosSnapshot({...playerPosRef.current});
+                setIsMapOpen(true);
+              },
+            },
+            {
+              key: 'quests',
+              label: showTouchControls
+                ? 'Quests & Bestiary'
+                : 'Quests & Bestiary (Q)',
+              rightTag:
+                claimableBountyCount > 0
+                  ? `${claimableBountyCount}!`
+                  : undefined,
+              disabled: mode === 'PARTY_CREATE',
+              onClick: () => {
+                gameAudio.playMenuNav();
+                setIsGameMenuOpen(false);
+                setIsMapOpen(false);
+                setPartyModalTab('quests');
+                setIsPartyMenuOpen(true);
+              },
+            },
+            {
+              key: 'promote',
+              label: isPartyPromoted ? 'Promote ★' : 'Promote',
+              rightTag: canPromote
+                ? 'READY!'
+                : isPartyPromoted
+                  ? 'Done'
+                  : `${regionalBossesCleared}/3`,
+              highlighted: canPromote,
+              disabled:
+                mode === 'PARTY_CREATE' ||
+                mode === 'BATTLE' ||
+                Boolean(activeDungeon),
+              onClick: () => {
+                gameAudio.playConfirmSelect();
+                setIsGameMenuOpen(false);
+                setMode('GUILD_MASTER');
+              },
+            },
+            {
+              key: 'save_load',
+              label: 'Save / Load',
+              rightTag: '>',
+              disabled: mode === 'PARTY_CREATE',
+              onClick: () => {
+                gameAudio.playMenuNav();
+                setMainMenuView('save_load');
+                setFocusedMainMenuKey('save_game');
+              },
+            },
+            {
+              key: 'system',
+              label: 'System / Options',
+              rightTag: '>',
+              onClick: () => {
+                gameAudio.playMenuNav();
+                setMainMenuView('system');
+                setFocusedMainMenuKey('audio');
+              },
+            },
+          ];
 
-            {/* All Menu Commands in a responsive 2-col portrait / 4-col desktop & short-landscape grid */}
-            <div className="w-full grid grid-cols-2 sm:grid-cols-4 [@media(max-height:450px)]:grid-cols-4 gap-1.5">
-              {[
-                {
-                  key: 'gear',
-                  label: showTouchControls ? 'Stats & Gear' : 'Gear [C]',
-                  icon: <Activity size={12} />,
-                  disabled: mode === 'PARTY_CREATE',
-                  cls: THEME.ctaSecondary,
-                  onClick: () => {
-                    gameAudio.playMenuNav();
-                    setIsGameMenuOpen(false);
-                    setIsMapOpen(false);
-                    setPartyModalTab('character');
-                    setIsPartyMenuOpen(true);
+          const saveLoadItems: Array<{
+            key: string;
+            label: string;
+            rightTag?: string;
+            disabled?: boolean;
+            autoFocus?: boolean;
+            onClick: () => void;
+          }> = [
+            {
+              key: 'save_game',
+              label: 'Save Game',
+              rightTag: 'Slot 1',
+              autoFocus: true,
+              disabled: mode === 'PARTY_CREATE',
+              onClick: () => {
+                const existing = readSaveSync().data ?? savedGameRef.current;
+                if (!existing) {
+                  const ok = saveGameToLocal({kind: 'manual'});
+                  if (ok) gameAudio.playConfirmSelect();
+                  return;
+                }
+                gameAudio.playMenuNav();
+                setConfirmDialog({
+                  title: 'OVERWRITE SAVE?',
+                  message:
+                    'Replace your existing saved adventure with your current party, location, and progress?',
+                  detail: `Previous Save: ${existing.locationLabel} · Lv${existing.party[0]?.level ?? 1} · ${existing.gold}G · Boss ${existing.defeatedBosses.length}/4`,
+                  confirmLabel: 'Overwrite Save',
+                  onConfirm: () => {
+                    setConfirmDialog(null);
+                    const ok = saveGameToLocal({kind: 'manual'});
+                    if (ok) gameAudio.playConfirmSelect();
                   },
-                },
-                {
-                  key: 'map',
-                  label: showTouchControls
-                    ? activeDungeon
-                      ? 'Dungeon Map'
-                      : 'Realm Map'
-                    : 'Map [M]',
-                  icon: null,
-                  disabled: mode === 'PARTY_CREATE',
-                  cls: THEME.ctaSecondary,
-                  onClick: () => {
-                    gameAudio.playMenuNav();
+                });
+              },
+            },
+            {
+              key: 'load_save',
+              label: 'Load Save',
+              rightTag: hasPersistedSave
+                ? savedGame?.locationLabel
+                : 'No Save',
+              disabled: !hasPersistedSave,
+              onClick: () => loadSavedGame(),
+            },
+            {
+              key: 'to_town',
+              label: 'To Town',
+              rightTag: canReturnToTown
+                ? 'Alderbrook'
+                : region === 'town'
+                  ? 'In Town'
+                  : 'Explore',
+              disabled: !canReturnToTown,
+              onClick: () => {
+                setIsGameMenuOpen(false);
+                handleFastTravel('Alderbrook Town', 0, 9.5);
+              },
+            },
+            {
+              key: 'back_save',
+              label: showTouchControls ? 'Back' : 'Back (Esc)',
+              onClick: () => {
+                gameAudio.playMenuNav();
+                setMainMenuView('main');
+                setFocusedMainMenuKey('save_load');
+              },
+            },
+          ];
+
+          const systemOptionItems: Array<{
+            key: string;
+            label: string;
+            rightTag?: string;
+            danger?: boolean;
+            disabled?: boolean;
+            autoFocus?: boolean;
+            onClick: () => void;
+          }> = [
+            {
+              key: 'audio',
+              label: 'Audio',
+              rightTag: isAllAudioMuted ? 'Off' : 'On',
+              autoFocus: true,
+              onClick: toggleAllAudioMute,
+            },
+            {
+              key: 'volume',
+              label: 'Volume',
+              rightTag: isAllAudioMuted
+                ? '0%'
+                : `${Math.round(masterVolume * 100)}%`,
+              onClick: cycleMasterVolume,
+            },
+            {
+              key: 'assist',
+              label: 'Assist Mode',
+              rightTag: assistOn ? 'On' : 'Off',
+              onClick: () => {
+                gameAudio.playMenuNav();
+                setAssistOn((a) => !a);
+              },
+            },
+            {
+              key: 'tips',
+              label: 'Tutorial Tips',
+              rightTag: tutorialTips.enabled ? 'On' : 'Off',
+              onClick: () => {
+                gameAudio.playMenuNav();
+                setTutorialTips((prev) => {
+                  const nextEnabled = !prev.enabled;
+                  if (!nextEnabled) {
+                    dismissTipCallout();
+                  }
+                  return {...prev, enabled: nextEnabled};
+                });
+              },
+            },
+            {
+              key: 'controls',
+              label: showTouchControls ? 'Controls' : 'Controls (H)',
+              onClick: () => {
+                gameAudio.playMenuNav();
+                setIsHowToPlayOpen(true);
+              },
+            },
+            {
+              key: 'save_code',
+              label: 'Save Code',
+              rightTag: 'Backup',
+              onClick: () => openSaveCodeModal('export'),
+            },
+            {
+              key: 'new_run',
+              label: 'New Run',
+              onClick: () => {
+                gameAudio.playMenuNav();
+                setConfirmDialog({
+                  title: 'RESTART ADVENTURE?',
+                  message:
+                    'Start a fresh run from the beginning? Any unsaved progress from your current session will be lost.',
+                  detail: savedGame
+                    ? `Saved File: ${savedGame.locationLabel} (kept until you save again)`
+                    : undefined,
+                  confirmLabel: 'Restart Now',
+                  danger: true,
+                  onConfirm: () => {
+                    setConfirmDialog(null);
                     setIsGameMenuOpen(false);
-                    setIsPartyMenuOpen(false);
-                    setMapPosSnapshot({...playerPosRef.current});
-                    setIsMapOpen(true);
-                  },
-                },
-                {
-                  key: 'quests',
-                  label: showTouchControls ? 'Quests & Lore' : 'Quests [Q]',
-                  icon: null,
-                  disabled: mode === 'PARTY_CREATE',
-                  cls: THEME.ctaSecondary,
-                  onClick: () => {
-                    gameAudio.playMenuNav();
-                    setIsGameMenuOpen(false);
-                    setIsMapOpen(false);
-                    setPartyModalTab('quests');
-                    setIsPartyMenuOpen(true);
-                  },
-                },
-                {
-                  key: 'town',
-                  label: 'To Town',
-                  icon: <Home size={12} />,
-                  disabled: mode !== 'EXPLORE' || region === 'town',
-                  cls: THEME.ctaSecondary,
-                  onClick: () => {
-                    setIsGameMenuOpen(false);
-                    handleFastTravel('Alderbrook Town', 0, 9.5);
-                  },
-                },
-                {
-                  key: 'promote',
-                  label: isPartyPromoted ? 'Promoted ★' : 'Promote',
-                  icon: <Trophy size={12} />,
-                  disabled:
-                    mode === 'PARTY_CREATE' ||
-                    mode === 'BATTLE' ||
-                    Boolean(activeDungeon),
-                  cls: canPromote
-                    ? `${THEME.ctaPrimary} text-[#fde047]`
-                    : THEME.ctaSecondary,
-                  onClick: () => {
                     gameAudio.playConfirmSelect();
-                    setIsGameMenuOpen(false);
-                    setMode('GUILD_MASTER');
+                    startRun(
+                      gameStateRef.current.level,
+                      levelStartScoreRef.current,
+                    );
                   },
-                },
-                {
-                  key: 'save',
-                  label: 'Save Game',
-                  icon: <PixelDiskIcon size={11} />,
-                  disabled: mode === 'PARTY_CREATE',
-                  cls: THEME.ctaSecondary,
-                  onClick: () => {
-                    const existing = readLocalSave();
-                    if (!existing) {
-                      const ok = saveGameToLocal({kind: 'manual'});
-                      if (ok) gameAudio.playConfirmSelect();
-                      return;
-                    }
-                    gameAudio.playMenuNav();
-                    setConfirmDialog({
-                      title: 'OVERWRITE SAVE?',
-                      message:
-                        'Replace your existing saved adventure with your current party, location, and progress?',
-                      detail: `Previous Save: ${existing.locationLabel} · Lv${existing.party[0]?.level ?? 1} · ${existing.gold}G · Boss ${existing.defeatedBosses.length}/4`,
-                      confirmLabel: 'Overwrite Save',
-                      onConfirm: () => {
-                        setConfirmDialog(null);
-                        const ok = saveGameToLocal({kind: 'manual'});
-                        if (ok) gameAudio.playConfirmSelect();
-                      },
-                    });
-                  },
-                },
-                {
-                  key: 'load',
-                  label: 'Load Save',
-                  icon: <PixelDiskIcon size={11} />,
-                  disabled: !savedGame,
-                  cls: THEME.ctaSecondary,
-                  onClick: () => loadSavedGame(),
-                },
-                {
-                  key: 'audio',
-                  label: `Audio: ${isAllAudioMuted ? 'Off' : 'On'}`,
-                  icon: isAllAudioMuted ? (
-                    <VolumeX size={12} />
-                  ) : (
-                    <Volume2 size={12} />
-                  ),
-                  disabled: false,
-                  cls: THEME.ctaSecondary,
-                  onClick: toggleAllAudioMute,
-                },
-                {
-                  key: 'help',
-                  label: showTouchControls ? 'Controls' : 'Controls [H]',
-                  icon: <Info size={12} />,
-                  disabled: false,
-                  cls: THEME.ctaSecondary,
-                  onClick: () => {
-                    gameAudio.playMenuNav();
-                    setIsHowToPlayOpen(true);
-                  },
-                },
-                {
-                  key: 'retry',
-                  label: 'New Run',
-                  icon: <RotateCw size={12} />,
-                  disabled: false,
-                  cls: THEME.ctaSecondary,
-                  onClick: () => {
-                    gameAudio.playMenuNav();
-                    setConfirmDialog({
-                      title: 'RESTART ADVENTURE?',
-                      message:
-                        'Start a fresh run from the beginning? Any unsaved progress from your current session will be lost.',
-                      detail: savedGame
-                        ? `Saved File: ${savedGame.locationLabel} (kept until you save again)`
-                        : undefined,
-                      confirmLabel: 'Restart Now',
-                      danger: true,
-                      onConfirm: () => {
-                        setConfirmDialog(null);
-                        setIsGameMenuOpen(false);
-                        gameAudio.playConfirmSelect();
-                        startRun(
-                          gameStateRef.current.level,
-                          levelStartScoreRef.current,
+                });
+              },
+            },
+            {
+              key: 'reset_save',
+              label: 'Reset Save',
+              rightTag: hasPersistedSave ? 'Erase' : 'Empty',
+              danger: true,
+              disabled: !hasPersistedSave,
+              onClick: () => {
+                gameAudio.playMenuNav();
+                setConfirmDialog({
+                  title: 'RESET SAVE DATA?',
+                  message:
+                    'Permanently erase your saved adventure from this browser and return to the Start Screen? This cannot be undone.',
+                  detail: savedGame
+                    ? `Current Save: ${savedGame.locationLabel} · Lv${savedGame.party[0]?.level ?? 1} · ${savedGame.gold}G`
+                    : undefined,
+                  confirmLabel: 'Reset Save Data',
+                  danger: true,
+                  onConfirm: handleResetSaveData,
+                });
+              },
+            },
+            {
+              key: 'quit_title',
+              label: 'Quit to Title',
+              danger: true,
+              onClick: () => {
+                gameAudio.playMenuNav();
+                setIsGameMenuOpen(false);
+                setIsHowToPlayOpen(false);
+                setIsPartyMenuOpen(false);
+                setIsMapOpen(false);
+                setActiveDungeon(null);
+                setActiveVehicle('none');
+                setRegion('town');
+                setBattle(null);
+                setDialogueState(null);
+                setGameState((prev) => ({...prev, status: 'START'}));
+              },
+            },
+            {
+              key: 'back_system',
+              label: showTouchControls ? 'Back' : 'Back (Esc)',
+              onClick: () => {
+                gameAudio.playMenuNav();
+                setMainMenuView('main');
+                setFocusedMainMenuKey('system');
+              },
+            },
+          ];
+
+          const activeCommandItems =
+            mainMenuView === 'save_load'
+              ? saveLoadItems
+              : mainMenuView === 'system'
+                ? systemOptionItems
+                : mainCommandItems;
+
+          return (
+            <MenuOverlay
+              tone="neutral"
+              zIndex={40}
+              backdropClassName="bg-[#050922]/85">
+              <div className="w-full max-w-2xl max-h-[calc(100dvh-76px)] [@media(max-height:450px)]:max-h-[calc(100dvh-16px)] overflow-y-auto grid grid-cols-1 sm:grid-cols-[1.28fr_0.92fr] [@media(max-height:450px)]:grid-cols-[1.22fr_1fr] gap-2 font-pixel-ui">
+                {/* LEFT PANEL: 4-HERO PARTY SUMMARY + REGION, GOLD & ACTIVE MAIN OBJECTIVE */}
+                <div className="pixel-panel p-2.5 sm:p-3 [@media(max-height:450px)]:p-2 flex flex-col justify-between gap-2 [@media(max-height:450px)]:gap-1.5 min-w-0">
+                  <div className="flex flex-col gap-1.5 [@media(max-height:450px)]:gap-1">
+                    {/* Header Title */}
+                    <div className="flex items-center justify-between gap-2 border-b border-white/35 pb-1.5 [@media(max-height:450px)]:pb-1">
+                      <h2 className="font-pixel-title text-[10px] sm:text-xs text-[#fde047] flex items-center gap-1.5 truncate">
+                        {victoryCrowned && <PixelVictoryCrownIcon size={14} />}
+                        <span>ALDERBROOK MENU</span>
+                      </h2>
+                      <span className="text-[10px] text-sky-200 font-bold shrink-0 tabular-nums">
+                        Boss {defeatedBosses.length}/4 · VP {gameState.score}
+                      </span>
+                    </div>
+
+                    {/* Compact 4-Hero Party Summary Rows */}
+                    <div className="flex flex-col gap-1">
+                      {party.map((h, idx) => {
+                        const hpPct = Math.round(
+                          (h.hp / Math.max(1, h.maxHp)) * 100,
                         );
-                      },
-                    });
-                  },
-                },
-                {
-                  key: 'assist',
-                  label: `Assist: ${assistOn ? 'On' : 'Off'}`,
-                  icon: <Settings size={12} />,
-                  disabled: false,
-                  cls: THEME.ctaSecondary,
-                  onClick: () => {
-                    gameAudio.playMenuNav();
-                    setAssistOn((a) => !a);
-                  },
-                },
-                {
-                  key: 'quit',
-                  label: 'Quit',
-                  icon: <Home size={12} />,
-                  disabled: false,
-                  cls: 'pixel-btn-danger',
-                  onClick: () => {
-                    gameAudio.playMenuNav();
-                    setIsGameMenuOpen(false);
-                    setIsHowToPlayOpen(false);
-                    setIsPartyMenuOpen(false);
-                    setIsMapOpen(false);
-                    setActiveDungeon(null);
-                    setActiveVehicle('none');
-                    setRegion('town');
-                    setBattle(null);
-                    setDialogueState(null);
-                    setGameState((prev) => ({...prev, status: 'START'}));
-                  },
-                },
-              ].map((btn) => {
-                const isFocused = focusedMainMenuKey === btn.key && !btn.disabled;
-                return (
-                  <button
-                    key={btn.key}
-                    type="button"
-                    disabled={btn.disabled}
-                    onMouseEnter={() => setFocusedMainMenuKey(btn.key)}
-                    onFocus={() => setFocusedMainMenuKey(btn.key)}
-                    onClick={btn.onClick}
-                    className={`min-h-[38px] px-1.5 py-1 text-[11px] flex items-center justify-center gap-1 disabled:opacity-40 ${btn.cls} ${
-                      isFocused ? 'border-white text-[#fde047]' : ''
-                    }`}>
-                    {isFocused ? <PixelHandCursor size={12} /> : btn.icon}
-                    <span className="truncate">{btn.label}</span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        </MenuOverlay>
-      )}
+                        const mpPct = Math.round(
+                          (h.mp / Math.max(1, h.maxMp)) * 100,
+                        );
+                        const isKO = h.hp <= 0;
+                        return (
+                          <div
+                            key={`mm-${h.id}`}
+                            className={`pixel-subpanel px-2 py-1.5 [@media(max-height:450px)]:py-1 flex items-center gap-2 min-w-0 ${
+                              isKO ? 'border-red-400/75 bg-[#301020]/75' : ''
+                            }`}>
+                            <div className="shrink-0">
+                              <PixelHeroPortrait
+                                classId={h.classId}
+                                skinColor={h.skinColor}
+                                tunicColor={h.tunicColor}
+                                pantsColor={h.pantsColor}
+                                weaponId={h.weaponId}
+                                armorId={h.armorId}
+                                promoted={Boolean(h.promoted)}
+                                size={28}
+                              />
+                            </div>
+                            <div className="min-w-0 flex-1 flex flex-col gap-1">
+                              <div className="flex items-center justify-between gap-1.5 leading-none">
+                                <span className="text-xs font-bold text-white truncate flex items-center gap-1">
+                                  <span>{h.name}</span>
+                                  {idx === 0 && (
+                                    <span className="text-[9px] text-[#fde047]">
+                                      ★
+                                    </span>
+                                  )}
+                                </span>
+                                <span className="text-[10px] font-bold text-[#fde047] shrink-0 tabular-nums">
+                                  Lv {h.level}{' '}
+                                  <span className="text-blue-200 font-normal hidden sm:inline">
+                                    {getHeroClassName(h)}
+                                  </span>
+                                </span>
+                              </div>
+                              <div className="grid grid-cols-2 gap-1.5 leading-none">
+                                <div className="flex items-center gap-1 min-w-0">
+                                  <span className="text-[8px] font-bold text-emerald-300 shrink-0">
+                                    HP
+                                  </span>
+                                  <div className="pixel-bar flex-1 h-1.5 min-w-[18px]">
+                                    <div
+                                      className={`h-full ${
+                                        hpPct < 30
+                                          ? 'bg-red-400'
+                                          : 'bg-emerald-400'
+                                      }`}
+                                      style={{width: `${hpPct}%`}}
+                                    />
+                                  </div>
+                                  <span className="text-[9px] font-bold text-white tabular-nums shrink-0">
+                                    {h.hp}/{h.maxHp}
+                                  </span>
+                                </div>
+                                <div className="flex items-center gap-1 min-w-0">
+                                  <span className="text-[8px] font-bold text-sky-300 shrink-0">
+                                    MP
+                                  </span>
+                                  <div className="pixel-bar flex-1 h-1.5 min-w-[18px]">
+                                    <div
+                                      className="h-full bg-sky-400"
+                                      style={{width: `${mpPct}%`}}
+                                    />
+                                  </div>
+                                  <span className="text-[9px] font-bold text-sky-100 tabular-nums shrink-0">
+                                    {h.mp}/{h.maxMp}
+                                  </span>
+                                </div>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Left Panel Footer: Current Region, Gold & Active Main Objective */}
+                  <div className="pixel-subpanel px-2.5 py-2 [@media(max-height:450px)]:py-1.5 flex flex-col gap-1.5 border-white/65">
+                    <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px] leading-tight">
+                      <span className="flex items-center gap-1.5 min-w-0">
+                        <span className="text-[9px] uppercase font-bold text-sky-200 shrink-0">
+                          Region
+                        </span>
+                        <span className="font-bold text-white truncate">
+                          {activeRegionMeta.name}
+                        </span>
+                      </span>
+                      <span className="flex items-center gap-1.5 shrink-0">
+                        {region !== 'town' && (
+                          <span className="[@media(max-height:450px)]:hidden inline-flex items-center gap-1 text-[9px] text-amber-200">
+                            <span>Danger</span>
+                            <span className="pixel-bar w-9 h-1.5 inline-block align-middle">
+                              <span
+                                className={`block h-full ${
+                                  dangerPct > 75
+                                    ? 'bg-red-400'
+                                    : dangerPct > 45
+                                      ? 'bg-amber-300'
+                                      : 'bg-emerald-400'
+                                }`}
+                                style={{width: `${dangerPct}%`}}
+                              />
+                            </span>
+                          </span>
+                        )}
+                        <span className="pixel-badge bg-[#0b1b59] border-[#fde047]/80 text-[#fde047] font-bold text-[11px] tabular-nums leading-tight">
+                          {gold}G
+                        </span>
+                      </span>
+                    </div>
+                    <div className="border-t border-white/25 pt-1 text-[10px] leading-snug flex items-start gap-1.5">
+                      <span className="text-[9px] uppercase font-bold text-[#fde047] shrink-0 mt-[1px]">
+                        Goal
+                      </span>
+                      <span className="text-blue-50 whitespace-normal break-words">
+                        {objectiveSummary}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                {/* RIGHT PANEL: CLASSIC VERTICAL COMMAND LIST WITH GLOVED HAND CURSOR */}
+                <div className="pixel-panel p-2.5 sm:p-3 [@media(max-height:450px)]:p-2 flex flex-col justify-between gap-1.5 min-w-0">
+                  <div className="flex flex-col gap-1.5">
+                    <div className="flex items-center justify-between gap-2 border-b border-white/35 pb-1.5 [@media(max-height:450px)]:pb-1">
+                      <span className="font-pixel-title text-[9px] sm:text-[10px] text-[#fde047]">
+                        {mainMenuView === 'save_load'
+                          ? 'SAVE / LOAD'
+                          : mainMenuView === 'system'
+                            ? 'SYSTEM / OPTIONS'
+                            : 'COMMANDS'}
+                      </span>
+                      {mainMenuView !== 'main' && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            gameAudio.playMenuNav();
+                            setMainMenuView('main');
+                            setFocusedMainMenuKey(
+                              mainMenuView === 'save_load'
+                                ? 'save_load'
+                                : 'system',
+                            );
+                          }}
+                          className="pixel-btn-secondary px-1.5 py-0.5 text-[9px] leading-none">
+                          Back
+                        </button>
+                      )}
+                    </div>
+
+                    {storageHealth?.isEphemeral &&
+                      storageHealth.warningMessage && (
+                        <div className="rounded-[4px] bg-amber-950/85 border border-[#fde047]/80 px-2 py-1 text-[9px] text-amber-100 leading-snug">
+                          {storageHealth.warningMessage}
+                        </div>
+                      )}
+
+                    <div className="flex flex-col gap-1">
+                      {activeCommandItems.map((item) => {
+                        const isFocused =
+                          focusedMainMenuKey === item.key && !item.disabled;
+                        const isPromotedHighlight = Boolean(
+                          'highlighted' in item && item.highlighted,
+                        );
+                        const isDanger = Boolean(
+                          'danger' in item && item.danger,
+                        );
+
+                        return (
+                          <button
+                            key={item.key}
+                            type="button"
+                            autoFocus={Boolean(item.autoFocus)}
+                            disabled={item.disabled}
+                            onMouseEnter={() => {
+                              if (!item.disabled) {
+                                setFocusedMainMenuKey(item.key);
+                              }
+                            }}
+                            onFocus={() => {
+                              if (!item.disabled) {
+                                setFocusedMainMenuKey(item.key);
+                              }
+                            }}
+                            onClick={item.onClick}
+                            className={`w-full min-h-[34px] [@media(max-height:450px)]:min-h-[29px] px-2 py-1 text-left text-xs font-bold flex items-center justify-between gap-2 transition-colors ${
+                              item.disabled
+                                ? 'pixel-btn-secondary'
+                                : isPromotedHighlight
+                                  ? 'pixel-btn-primary border-[#fde047] text-[#fde047]'
+                                  : isDanger
+                                    ? isFocused
+                                      ? 'pixel-btn-danger border-[#fde047] text-[#fde047]'
+                                      : 'pixel-btn-danger'
+                                    : isFocused
+                                      ? 'pixel-btn-primary text-[#fde047]'
+                                      : 'pixel-btn-secondary text-white'
+                            }`}>
+                            <span className="flex items-center gap-1.5 min-w-0">
+                              <span className="w-[14px] flex items-center justify-center shrink-0">
+                                {isFocused && <PixelHandCursor size={13} />}
+                              </span>
+                              <span className="truncate">{item.label}</span>
+                            </span>
+                            {item.rightTag && (
+                              <span
+                                className={`text-[10px] shrink-0 max-w-[92px] truncate ${
+                                  item.disabled
+                                    ? 'text-[#dce6ff] font-semibold'
+                                    : isPromotedHighlight
+                                      ? 'text-[#fef08a] font-bold'
+                                      : isFocused
+                                        ? 'text-[#fef08a]'
+                                        : 'text-sky-200'
+                                }`}>
+                                {item.rightTag}
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Subtle Save-Slot Footnote inside Save / Load sub-menu */}
+                  {mainMenuView === 'save_load' && (
+                    <div className="pixel-subpanel px-2 py-1.5 text-[10px] text-blue-100 leading-snug">
+                      {savedGame ? (
+                        <div className="flex flex-col gap-0.5">
+                          <span className="font-bold text-[#fde047] flex items-center gap-1">
+                            <PixelDiskIcon size={10} />
+                            <span className="truncate">
+                              Saved: {savedGame.locationLabel}
+                            </span>
+                          </span>
+                          <span className="text-sky-200 text-[9px]">
+                            Lv{savedGame.party[0]?.level ?? 1} · {savedGame.gold}
+                            G · Bosses {savedGame.defeatedBosses.length}/4
+                          </span>
+                        </div>
+                      ) : (
+                        <span className="text-[#dce6ff]">
+                          No saved file yet. Choose Save Game or rest at any Inn
+                          or Campfire to save.
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </MenuOverlay>
+          );
+        })()}
 
       {/* ==================================================================== */}
       {/* SLEEK HOW TO PLAY OVERLAY                                            */}
@@ -8671,11 +12410,11 @@ export default function App() {
       )}
 
       {/* ==================================================================== */}
-      {/* CLASSIC GAME OVER OVERLAY (Load Last Save OR Revive at Alderbrook Inn) */}
+      {/* CLASSIC GAME OVER OVERLAY (Load Last Save OR Return to Alderbrook Inn) */}
       {/* ==================================================================== */}
       {gameState.status === 'GAME_OVER' && (() => {
-        const reviveFee = Math.floor(gold * 0.2);
-        const hasSave = Boolean(savedGame);
+        const persistedSave = savedGame ?? readSaveSync().data;
+        const hasSave = Boolean(persistedSave);
         return (
           <MenuOverlay tone="danger" zIndex={45}>
             <div className="pixel-panel-danger w-full max-w-sm max-h-[calc(100dvh-76px)] [@media(max-height:450px)]:max-h-[calc(100dvh-20px)] overflow-y-auto flex flex-col items-center p-4 [@media(max-height:450px)]:p-2.5 gap-2.5 [@media(max-height:450px)]:gap-1.5 font-pixel-ui">
@@ -8697,8 +12436,8 @@ export default function App() {
                   type="button"
                   disabled={!hasSave}
                   autoFocus={hasSave}
-                  onClick={() => loadSavedGame()}
-                  className={`w-full min-h-[42px] px-3 py-1.5 text-xs sm:text-sm flex items-center justify-between gap-2 disabled:opacity-45 ${
+                  onClick={() => loadSavedGame(persistedSave ?? undefined)}
+                  className={`w-full min-h-[42px] px-3 py-1.5 text-xs sm:text-sm flex items-center justify-between gap-2 ${
                     hasSave ? THEME.ctaPrimary : THEME.ctaSecondary
                   }`}>
                   <span className="flex items-center gap-1.5 font-bold">
@@ -8707,7 +12446,7 @@ export default function App() {
                     <span>Load Last Save</span>
                   </span>
                   <span className="text-[10px] text-sky-200 truncate max-w-[125px]">
-                    {savedGame ? savedGame.locationLabel : 'No Save'}
+                    {persistedSave ? persistedSave.locationLabel : 'No Save'}
                   </span>
                 </button>
 
@@ -8721,21 +12460,179 @@ export default function App() {
                   <span className="flex items-center gap-1.5 font-bold text-left">
                     {!hasSave && <PixelHandCursor size={13} />}
                     <Home size={14} />
-                    <span>Revive at Alderbrook Inn</span>
+                    <span>Return to Alderbrook Inn</span>
                   </span>
-                  <span className="text-[10px] text-[#fde047] font-bold shrink-0">
-                    -{reviveFee}G (20%)
+                  <span className="text-[10px] text-emerald-300 font-bold shrink-0">
+                    Keep Gold &amp; XP
                   </span>
                 </button>
               </div>
 
               <p className="[@media(max-height:450px)]:hidden text-[10px] text-red-100/85 text-center leading-snug">
-                Inn revival restores 100% HP &amp; MP and keeps all XP, levels, quests, and equipment.
+                Returning to Alderbrook Inn restores 100% HP &amp; MP and keeps all Gold, XP, gear, and pre-battle supplies.
               </p>
             </div>
           </MenuOverlay>
         );
       })()}
+
+      {/* ==================================================================== */}
+      {/* EXPORT / IMPORT BASE64 SAVE CODE BACKUP MODAL                        */}
+      {/* ==================================================================== */}
+      {saveCodeModal && (
+        <MenuOverlay
+          tone="neutral"
+          zIndex={54}
+          backdropClassName="bg-[#050922]/88">
+          <div className="pixel-panel w-full max-w-md max-h-[calc(100dvh-76px)] [@media(max-height:450px)]:max-h-[calc(100dvh-20px)] overflow-y-auto p-3 sm:p-4 flex flex-col gap-2 font-pixel-ui">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="font-pixel-title text-[10px] sm:text-xs text-[#fde047] flex items-center gap-1.5">
+                <PixelDiskIcon size={12} />
+                <span>SAVE CODE BACKUP</span>
+              </h2>
+              {storageHealth && (
+                <span
+                  className={`pixel-badge text-[9px] font-bold shrink-0 ${
+                    storageHealth.isEphemeral
+                      ? 'bg-amber-950 border-[#fde047] text-[#fde047]'
+                      : 'bg-emerald-950 border-emerald-400 text-emerald-200'
+                  }`}>
+                  {storageHealth.activeBackend === 'localStorage'
+                    ? 'LocalStorage OK'
+                    : storageHealth.activeBackend === 'indexedDB'
+                      ? 'IndexedDB OK'
+                      : 'Session Fallback'}
+                </span>
+              )}
+            </div>
+
+            <div className="grid grid-cols-2 gap-1">
+              <button
+                type="button"
+                onClick={() => {
+                  gameAudio.playMenuNav();
+                  setSaveCodeModal((prev) =>
+                    prev
+                      ? {...prev, tab: 'export', statusMsg: null}
+                      : null,
+                  );
+                }}
+                className={`min-h-[30px] text-[11px] ${
+                  saveCodeModal.tab === 'export'
+                    ? 'pixel-btn-primary text-[#fde047]'
+                    : 'pixel-btn-secondary'
+                }`}>
+                Export Code
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  gameAudio.playMenuNav();
+                  setSaveCodeModal((prev) =>
+                    prev
+                      ? {...prev, tab: 'import', statusMsg: null}
+                      : null,
+                  );
+                }}
+                className={`min-h-[30px] text-[11px] ${
+                  saveCodeModal.tab === 'import'
+                    ? 'pixel-btn-primary text-[#fde047]'
+                    : 'pixel-btn-secondary'
+                }`}>
+                Import Code
+              </button>
+            </div>
+
+            {saveCodeModal.tab === 'export' ? (
+              <div className="flex flex-col gap-1.5">
+                <p className="text-[10px] text-blue-100 leading-snug">
+                  Copy this compact Base64 code to back up your party, gear,
+                  location, and progress across browsers or sandboxed reloads.
+                </p>
+                {saveCodeModal.exportText ? (
+                  <>
+                    <textarea
+                      ref={exportCodeRef}
+                      readOnly
+                      rows={4}
+                      value={saveCodeModal.exportText}
+                      onFocus={(e) => e.currentTarget.select()}
+                      className="w-full rounded-[4px] bg-[#050b29] border border-white/60 p-2 text-[10px] font-mono text-sky-100 break-all select-all focus:border-[#fde047] focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      autoFocus
+                      onClick={handleCopySaveCode}
+                      className={`w-full min-h-[36px] text-xs flex items-center justify-center gap-1.5 ${THEME.ctaPrimary}`}>
+                      <PixelHandCursor size={12} />
+                      <span>Copy Save Code</span>
+                    </button>
+                  </>
+                ) : (
+                  <div className="pixel-subpanel p-3 text-center text-[11px] text-blue-100/80">
+                    No active save yet. Start an adventure or switch to Import
+                    Code to paste an existing backup.
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="flex flex-col gap-1.5">
+                <p className="text-[10px] text-blue-100 leading-snug">
+                  Paste an exported Alderbrook Guild Save Code (ABG1:...) below
+                  to restore and resume your adventure immediately.
+                </p>
+                <textarea
+                  rows={4}
+                  placeholder="Paste ABG1:... save code here"
+                  value={saveCodeModal.importText}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setSaveCodeModal((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            importText: val,
+                            statusMsg: null,
+                            statusError: false,
+                          }
+                        : null,
+                    );
+                  }}
+                  className="w-full rounded-[4px] bg-[#050b29] border border-white/60 p-2 text-[10px] font-mono text-white placeholder:text-blue-300/50 break-all select-text focus:border-[#fde047] focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={handleImportSaveCode}
+                  className={`w-full min-h-[36px] text-xs flex items-center justify-center gap-1.5 ${THEME.ctaPrimary}`}>
+                  <PixelHandCursor size={12} />
+                  <span>Import &amp; Load Adventure</span>
+                </button>
+              </div>
+            )}
+
+            {saveCodeModal.statusMsg && (
+              <div
+                className={`rounded-[4px] px-2.5 py-1.5 text-[10px] font-bold text-center border ${
+                  saveCodeModal.statusError
+                    ? 'bg-red-950/85 border-red-400 text-red-200'
+                    : 'bg-emerald-950/85 border-emerald-400 text-emerald-200'
+                }`}>
+                {saveCodeModal.statusMsg}
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={() => {
+                gameAudio.playMenuNav();
+                setSaveCodeModal(null);
+              }}
+              className={`w-full min-h-[34px] text-xs ${THEME.ctaSecondary}`}>
+              Close
+            </button>
+          </div>
+        </MenuOverlay>
+      )}
 
       {/* ==================================================================== */}
       {/* SAFE SAVE / NEW GAME / RESET SAVE CONFIRMATION PROMPT                */}
