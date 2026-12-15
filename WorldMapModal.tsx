@@ -8,6 +8,7 @@ import {
   DUNGEON_GRID_ROWS,
   DUNGEONS,
   getBossSealProgress,
+  getDungeonRoomAt,
   gridToWorld,
 } from './dungeons';
 import {
@@ -17,19 +18,23 @@ import {
 } from './pixelSprites';
 import type {
   DungeonId,
+  HeroMember,
   PlayerMapPos,
   SecretBossId,
   SideQuestId,
   VehicleId,
 } from './types';
+import {checkFinalBossGate} from './utils';
 import {gameAudio, MenuOverlay} from './utils/helper';
 import {
+  ALDERBROOK_CREEK,
   CITADEL_GRASS_PAD,
   CITADEL_MOUNTAIN_OUTER,
   CITADEL_PLATEAU_INNER,
   FROSTPEAK_ISLE,
   MAINLAND_BEACHES,
   MAINLAND_BOUNDS,
+  OVERWORLD_BRIDGES,
   PORT_MIRE_CHANNEL,
   SKYCREST_GRASS_INNER,
   SKYCREST_MOUNTAIN_OUTER,
@@ -62,6 +67,7 @@ export function WorldMapModal({
   usedDungeonSprings,
   defeatedMiniBosses,
   defeatedBosses,
+  party,
   isPartyPromoted,
   openedChests,
   usedCampfires,
@@ -69,6 +75,8 @@ export function WorldMapModal({
   sideQuests,
   inspectedMonoliths,
   defeatedSecretBosses,
+  revealedMapSecrets,
+  bestiary,
   discoveredCampfires,
   discoveredTowns,
   shipUnlocked,
@@ -91,6 +99,7 @@ export function WorldMapModal({
   usedDungeonSprings: string[];
   defeatedMiniBosses: string[];
   defeatedBosses: number[];
+  party?: HeroMember[];
   isPartyPromoted: boolean;
   openedChests: string[];
   usedCampfires: string[];
@@ -98,6 +107,8 @@ export function WorldMapModal({
   sideQuests: Record<SideQuestId, number>;
   inspectedMonoliths: string[];
   defeatedSecretBosses: SecretBossId[];
+  revealedMapSecrets: string[];
+  bestiary: Record<string, {seen: number; defeated: number}>;
   discoveredCampfires: string[];
   discoveredTowns: string[];
   shipUnlocked: boolean;
@@ -149,21 +160,24 @@ export function WorldMapModal({
     const secretWallPos = d.secretWallCell
       ? gridToWorld(d.secretWallCell[0], d.secretWallCell[1])
       : null;
+    const curRoom = getDungeonRoomAt(d, playerPos.x, playerPos.z);
 
     return (
       <MenuOverlay tone="neutral" zIndex={38}>
-        <div className="pixel-panel w-full max-w-md max-h-[calc(100dvh-76px)] [@media(max-height:450px)]:max-h-[calc(100dvh-20px)] overflow-y-auto p-2.5 sm:p-3 [@media(max-height:450px)]:p-2 flex flex-col gap-2 [@media(max-height:450px)]:gap-1.5 font-pixel-ui">
+        <div className="pixel-panel pixel-scroll w-full max-w-md max-h-[calc(100dvh-76px)] [@media(max-height:450px)]:max-h-[calc(100dvh-20px)] overflow-y-auto p-2.5 sm:p-3 [@media(max-height:450px)]:p-2 flex flex-col gap-2 [@media(max-height:450px)]:gap-1.5 font-pixel-ui">
           <div className="flex flex-wrap items-start justify-between gap-1.5">
             <div className="min-w-0 flex-1">
               <h2 className="font-pixel-title text-[11px] sm:text-xs text-[#fde047] leading-none">
-                {d.name.toUpperCase()}
+                {d.name.toUpperCase()} · R{curRoom.index}/{d.rooms.length}
               </h2>
               <p className="text-[10px] text-blue-100/90 mt-1 leading-snug whitespace-normal break-words">
                 {bossDead
                   ? 'Boss Defeated! Take the North Exit Portal or Leave Dungeon.'
-                  : doorOpen
-                    ? `All Seals Broken! Confront ${d.bossName} in the North Sanctum.`
-                    : `Seals Broken ${sealState.broken}/${sealState.total} — ${d.unlockHint}`}
+                  : !wingOpen && d.wingDoorStyle === 'vine'
+                    ? d.unlockHint
+                    : doorOpen
+                      ? `Room ${curRoom.index}: ${curRoom.name} — Confront ${d.bossName} in the North Boss Chamber.`
+                      : `Seals Broken ${sealState.broken}/${sealState.total} — ${d.unlockHint}`}
               </p>
             </div>
             <span className="pixel-badge text-[9px] text-[#fde047] bg-[#0b1a59] border-white/75 shrink-0">
@@ -212,30 +226,48 @@ export function WorldMapModal({
               }),
             )}
 
-            {/* Locked / Open Multi-Seal Boss Door */}
-            <div
-              className={`absolute -translate-x-1/2 -translate-y-1/2 px-1 text-[7px] font-bold border z-10 ${
-                doorOpen
-                  ? 'bg-emerald-700 border-emerald-200 text-white'
-                  : 'bg-red-700 border-[#fde047] text-[#fde047]'
-              }`}
-              style={{
-                left: `${dxPct(bossDoorPos[0])}%`,
-                top: `${dzPct(bossDoorPos[1])}%`,
-              }}>
-              {doorOpen ? 'OPEN' : `${sealState.broken}/${sealState.total}`}
-            </div>
+            {/* Dungeon Stone Pillars */}
+            {d.pillars.map((p) => (
+              <div
+                key={p.id}
+                className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 w-1.5 h-1.5 bg-slate-400/75 border border-[#070b1f]"
+                style={{
+                  left: `${dxPct(p.x)}%`,
+                  top: `${dzPct(p.z)}%`,
+                }}
+              />
+            ))}
 
-            {/* Locked Wing Gate */}
+            {/* Locked / Open Multi-Seal Boss Door (only when dungeon uses multi-seals) */}
+            {sealState.total > 0 && (
+              <div
+                className={`absolute -translate-x-1/2 -translate-y-1/2 px-1 text-[7px] font-bold border z-10 ${
+                  doorOpen
+                    ? 'bg-emerald-700 border-emerald-200 text-white'
+                    : 'bg-red-700 border-[#fde047] text-[#fde047]'
+                }`}
+                style={{
+                  left: `${dxPct(bossDoorPos[0])}%`,
+                  top: `${dzPct(bossDoorPos[1])}%`,
+                }}>
+                {doorOpen ? 'OPEN' : `${sealState.broken}/${sealState.total}`}
+              </div>
+            )}
+
+            {/* Locked Vine Gate / Wing Gate */}
             {wingDoorPos && !wingOpen && (
               <div
                 title={d.wingDoorName ?? 'Locked Wing Gate'}
-                className="absolute -translate-x-1/2 -translate-y-1/2 px-1 text-[7px] font-bold bg-amber-800 border border-[#fde047] text-[#fde047] z-10"
+                className={`absolute -translate-x-1/2 -translate-y-1/2 px-1 text-[7px] font-bold border z-10 ${
+                  d.wingDoorStyle === 'vine'
+                    ? 'bg-emerald-800 border-[#bbf7d0] text-[#fde047]'
+                    : 'bg-amber-800 border-[#fde047] text-[#fde047]'
+                }`}
                 style={{
                   left: `${dxPct(wingDoorPos[0])}%`,
                   top: `${dzPct(wingDoorPos[1])}%`,
                 }}>
-                GATE
+                {d.wingDoorStyle === 'vine' ? 'VINE' : 'GATE'}
               </div>
             )}
 
@@ -439,10 +471,59 @@ export function WorldMapModal({
   const campfires = TOWN_AND_WORLD_INTERACTABLES.filter(
     (d) => d.kind === 'campfire',
   );
+  const citadelGate = checkFinalBossGate({
+    defeatedBosses,
+    party,
+    partyPromoted: isPartyPromoted,
+  });
+
+  // Island & Secret Boss fog-of-war visibility: hidden behind '?' markers until
+  // physically discovered, hinted by NPCs/quests, or revealed by Lore Monoliths.
+  const frostpeakRevealed =
+    revealedMapSecrets.includes('frostpeak_isle') ||
+    (sideQuests.quest_frost_stalker ?? 0) >= 1 ||
+    claimedShrines.includes('hidden_shrine_frostpeak') ||
+    openedChests.includes('chest_frostpeak') ||
+    inspectedMonoliths.includes('monolith_4') ||
+    defeatedSecretBosses.includes('secret_boss_frost') ||
+    Boolean(bestiary.frost_sovereign_boss);
+
+  const atollRevealed =
+    revealedMapSecrets.includes('sunken_atoll') ||
+    claimedShrines.includes('hidden_shrine_atoll') ||
+    openedChests.includes('chest_atoll') ||
+    inspectedMonoliths.includes('monolith_5') ||
+    defeatedSecretBosses.includes('secret_boss_atoll') ||
+    Boolean(bestiary.abyssal_leviathan_boss);
+
+  const skycrestRevealed =
+    revealedMapSecrets.includes('skycrest_shrine') ||
+    claimedShrines.includes('hidden_shrine_skycrest') ||
+    openedChests.includes('chest_skycrest');
+
+  const frostBossRevealed =
+    revealedMapSecrets.includes('secret_boss_frost') ||
+    inspectedMonoliths.includes('monolith_4') ||
+    defeatedSecretBosses.includes('secret_boss_frost') ||
+    Boolean(bestiary.frost_sovereign_boss);
+
+  const atollBossRevealed =
+    revealedMapSecrets.includes('secret_boss_atoll') ||
+    inspectedMonoliths.includes('monolith_5') ||
+    defeatedSecretBosses.includes('secret_boss_atoll') ||
+    Boolean(bestiary.abyssal_leviathan_boss);
+
+  const anySecretBossRevealed = frostBossRevealed || atollBossRevealed;
+  const anyUnchartedMarkerVisible =
+    !frostpeakRevealed ||
+    !atollRevealed ||
+    !skycrestRevealed ||
+    !frostBossRevealed ||
+    !atollBossRevealed;
 
   return (
     <MenuOverlay tone="neutral" zIndex={38}>
-      <div className="pixel-panel w-full max-w-lg max-h-[calc(100dvh-76px)] [@media(max-height:450px)]:max-h-[calc(100dvh-20px)] overflow-y-auto p-2.5 sm:p-3 [@media(max-height:450px)]:p-2 flex flex-col gap-2 [@media(max-height:450px)]:gap-1.5 font-pixel-ui">
+      <div className="pixel-panel pixel-scroll w-full max-w-lg max-h-[calc(100dvh-76px)] [@media(max-height:450px)]:max-h-[calc(100dvh-20px)] overflow-y-auto p-2.5 sm:p-3 [@media(max-height:450px)]:p-2 flex flex-col gap-2 [@media(max-height:450px)]:gap-1.5 font-pixel-ui">
         <div className="flex flex-wrap items-center justify-between gap-1.5">
           <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 min-w-0">
             <h2 className="font-pixel-title text-[11px] sm:text-xs text-white leading-none">
@@ -514,6 +595,29 @@ export function WorldMapModal({
             />
           </div>
 
+          {/* ALDERBROOK CREEK (WOODLAND RIVER & BRIDGE CROSSINGS) */}
+          <div
+            className="pointer-events-none absolute bg-[#1d628a] border-x border-sky-200/45"
+            style={{
+              left: `${toPctX(ALDERBROOK_CREEK.minX)}%`,
+              width: `${Math.max(1.2, toPctX(ALDERBROOK_CREEK.maxX) - toPctX(ALDERBROOK_CREEK.minX))}%`,
+              top: `${toPctY(ALDERBROOK_CREEK.minZ)}%`,
+              height: `${toPctY(ALDERBROOK_CREEK.maxZ) - toPctY(ALDERBROOK_CREEK.minZ)}%`,
+            }}
+          />
+          {OVERWORLD_BRIDGES.map((br) => (
+            <div
+              key={`map-br-${br.id}`}
+              className="pointer-events-none absolute bg-[#b08657] border-y border-[#fde68a]/80 z-[5]"
+              style={{
+                left: `${toPctX(br.minX)}%`,
+                width: `${Math.max(1.8, toPctX(br.maxX) - toPctX(br.minX))}%`,
+                top: `${toPctY(br.minZ)}%`,
+                height: `${Math.max(1.2, toPctY(br.maxZ) - toPctY(br.minZ))}%`,
+              }}
+            />
+          ))}
+
           {/* PORT MIRE OPEN OCEAN HARBOR CHANNEL */}
           <div
             className="pointer-events-none absolute bg-[#124573] border-x border-sky-300/60"
@@ -539,71 +643,109 @@ export function WorldMapModal({
             />
           ))}
 
-          {/* UNCHARTED ISLAND 1: FROSTPEAK ISLE (Northeast Ocean) */}
-          <div
-            className="pointer-events-none absolute bg-[#cfe8fc] border-2 border-white/90"
-            style={{
-              left: `${toPctX(FROSTPEAK_ISLE.minX)}%`,
-              width: `${toPctX(FROSTPEAK_ISLE.maxX) - toPctX(FROSTPEAK_ISLE.minX)}%`,
-              top: `${toPctY(FROSTPEAK_ISLE.minZ)}%`,
-              height: `${toPctY(FROSTPEAK_ISLE.maxZ) - toPctY(FROSTPEAK_ISLE.minZ)}%`,
-            }}>
-            {/* SW Docking Beach */}
+          {/* UNCHARTED ISLAND 1: FROSTPEAK ISLE (Hidden behind '?' until discovered or hinted by NPCs) */}
+          {frostpeakRevealed ? (
+            <>
+              <div
+                className="pointer-events-none absolute bg-[#cfe8fc] border-2 border-white/90"
+                style={{
+                  left: `${toPctX(FROSTPEAK_ISLE.minX)}%`,
+                  width: `${toPctX(FROSTPEAK_ISLE.maxX) - toPctX(FROSTPEAK_ISLE.minX)}%`,
+                  top: `${toPctY(FROSTPEAK_ISLE.minZ)}%`,
+                  height: `${toPctY(FROSTPEAK_ISLE.maxZ) - toPctY(FROSTPEAK_ISLE.minZ)}%`,
+                }}>
+                {/* SW Docking Beach */}
+                <div
+                  className="absolute left-0 bottom-0 bg-[#e6c98a]"
+                  style={{width: '54%', height: '16%'}}
+                />
+                <div
+                  className="absolute left-0 bottom-0 bg-[#e6c98a]"
+                  style={{width: '16%', height: '52%'}}
+                />
+                {/* Alpine Grass Landing Pad */}
+                <div
+                  className="absolute bg-[#5da36a]"
+                  style={{left: '22%', top: '38%', width: '56%', height: '42%'}}
+                />
+              </div>
+              <span
+                className="pointer-events-none absolute -translate-x-1/2 whitespace-nowrap rounded-full bg-[#071547]/95 border border-cyan-200/85 px-2 py-[1px] text-[6.5px] font-bold text-cyan-100 leading-tight shadow-[1px_1px_0_#04081a] z-15"
+                style={{
+                  left: `${Math.min(89, toPctX((FROSTPEAK_ISLE.minX + FROSTPEAK_ISLE.maxX) / 2))}%`,
+                  top: `${Math.max(4, toPctY(FROSTPEAK_ISLE.minZ) - 5.5)}%`,
+                }}>
+                Frostpeak Isle
+              </span>
+            </>
+          ) : (
             <div
-              className="absolute left-0 bottom-0 bg-[#e6c98a]"
-              style={{width: '54%', height: '16%'}}
-            />
-            <div
-              className="absolute left-0 bottom-0 bg-[#e6c98a]"
-              style={{width: '16%', height: '52%'}}
-            />
-            {/* Alpine Grass Landing Pad */}
-            <div
-              className="absolute bg-[#5da36a]"
-              style={{left: '22%', top: '38%', width: '56%', height: '42%'}}
-            />
-          </div>
-          <span
-            className="pointer-events-none absolute -translate-x-1/2 whitespace-nowrap bg-[#0b1b59]/90 border border-cyan-200/80 px-1 text-[6.5px] font-bold text-cyan-100 leading-tight"
-            style={{
-              left: `${toPctX((FROSTPEAK_ISLE.minX + FROSTPEAK_ISLE.maxX) / 2)}%`,
-              top: `${toPctY(FROSTPEAK_ISLE.minZ - 14)}%`,
-            }}>
-            FROSTPEAK ISLE
-          </span>
+              title="Uncharted Northeast Waters — Speak with harbor NPCs or explore by sea"
+              className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 flex flex-col items-center gap-0.5 z-10"
+              style={{
+                left: `${toPctX((FROSTPEAK_ISLE.minX + FROSTPEAK_ISLE.maxX) / 2)}%`,
+                top: `${toPctY((FROSTPEAK_ISLE.minZ + FROSTPEAK_ISLE.maxZ) / 2)}%`,
+              }}>
+              <div className="w-5 h-5 rounded-[3px] bg-[#071547]/90 border-2 border-dashed border-sky-200/85 flex items-center justify-center text-[10px] font-bold text-[#fde047] shadow-[1px_1px_0_#04081a]">
+                ?
+              </div>
+              <span className="whitespace-nowrap rounded-full bg-[#071547]/95 border border-sky-300/75 px-1.5 py-[1px] text-[6.5px] font-bold text-sky-100 leading-tight shadow-[1px_1px_0_#04081a]">
+                Uncharted
+              </span>
+            </div>
+          )}
 
-          {/* UNCHARTED ISLAND 2: SUNKEN ATOLL (Southwest Ocean) */}
-          <div
-            className="pointer-events-none absolute bg-[#3b8a7a] border-2 border-[#e6c98a]"
-            style={{
-              left: `${toPctX(SUNKEN_ATOLL.minX)}%`,
-              width: `${toPctX(SUNKEN_ATOLL.maxX) - toPctX(SUNKEN_ATOLL.minX)}%`,
-              top: `${toPctY(SUNKEN_ATOLL.minZ)}%`,
-              height: `${toPctY(SUNKEN_ATOLL.maxZ) - toPctY(SUNKEN_ATOLL.minZ)}%`,
-            }}>
-            {/* NE Docking Beach */}
+          {/* UNCHARTED ISLAND 2: SUNKEN ATOLL (Hidden behind '?' until discovered or hinted by NPCs) */}
+          {atollRevealed ? (
+            <>
+              <div
+                className="pointer-events-none absolute bg-[#3b8a7a] border-2 border-[#e6c98a]"
+                style={{
+                  left: `${toPctX(SUNKEN_ATOLL.minX)}%`,
+                  width: `${toPctX(SUNKEN_ATOLL.maxX) - toPctX(SUNKEN_ATOLL.minX)}%`,
+                  top: `${toPctY(SUNKEN_ATOLL.minZ)}%`,
+                  height: `${toPctY(SUNKEN_ATOLL.maxZ) - toPctY(SUNKEN_ATOLL.minZ)}%`,
+                }}>
+                {/* NE Docking Beach */}
+                <div
+                  className="absolute right-0 top-0 bg-[#e6c98a]"
+                  style={{width: '52%', height: '16%'}}
+                />
+                <div
+                  className="absolute right-0 top-0 bg-[#e6c98a]"
+                  style={{width: '16%', height: '52%'}}
+                />
+                {/* Palm Grass Landing Pad */}
+                <div
+                  className="absolute bg-[#488c49]"
+                  style={{left: '24%', top: '24%', width: '54%', height: '52%'}}
+                />
+              </div>
+              <span
+                className="pointer-events-none absolute -translate-x-1/2 whitespace-nowrap rounded-full bg-[#071547]/95 border border-teal-200/85 px-2 py-[1px] text-[6.5px] font-bold text-teal-100 leading-tight shadow-[1px_1px_0_#04081a] z-15"
+                style={{
+                  left: `${Math.max(11, toPctX((SUNKEN_ATOLL.minX + SUNKEN_ATOLL.maxX) / 2))}%`,
+                  top: `${toPctY(SUNKEN_ATOLL.minZ) - 5.5}%`,
+                }}>
+                Sunken Atoll
+              </span>
+            </>
+          ) : (
             <div
-              className="absolute right-0 top-0 bg-[#e6c98a]"
-              style={{width: '52%', height: '16%'}}
-            />
-            <div
-              className="absolute right-0 top-0 bg-[#e6c98a]"
-              style={{width: '16%', height: '52%'}}
-            />
-            {/* Palm Grass Landing Pad */}
-            <div
-              className="absolute bg-[#488c49]"
-              style={{left: '24%', top: '24%', width: '54%', height: '52%'}}
-            />
-          </div>
-          <span
-            className="pointer-events-none absolute -translate-x-1/2 whitespace-nowrap bg-[#0b1b59]/90 border border-teal-200/80 px-1 text-[6.5px] font-bold text-teal-100 leading-tight"
-            style={{
-              left: `${toPctX((SUNKEN_ATOLL.minX + SUNKEN_ATOLL.maxX) / 2)}%`,
-              top: `${toPctY(SUNKEN_ATOLL.maxZ + 6)}%`,
-            }}>
-            SUNKEN ATOLL
-          </span>
+              title="Uncharted Southwest Waters — Speak with harbor NPCs or explore by sea"
+              className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 flex flex-col items-center gap-0.5 z-10"
+              style={{
+                left: `${toPctX((SUNKEN_ATOLL.minX + SUNKEN_ATOLL.maxX) / 2)}%`,
+                top: `${toPctY((SUNKEN_ATOLL.minZ + SUNKEN_ATOLL.maxZ) / 2)}%`,
+              }}>
+              <div className="w-5 h-5 rounded-[3px] bg-[#071547]/90 border-2 border-dashed border-sky-200/85 flex items-center justify-center text-[10px] font-bold text-[#fde047] shadow-[1px_1px_0_#04081a]">
+                ?
+              </div>
+              <span className="whitespace-nowrap rounded-full bg-[#071547]/95 border border-sky-300/75 px-1.5 py-[1px] text-[6.5px] font-bold text-sky-100 leading-tight shadow-[1px_1px_0_#04081a]">
+                Uncharted
+              </span>
+            </div>
+          )}
 
           {/* MOUNTAIN-RINGED DARK CITADEL NORTHERN PLATEAU */}
           <div
@@ -718,8 +860,8 @@ export function WorldMapModal({
                 onClick={() => onFastTravel(st.name, st.spawn[0], st.spawn[1])}
                 title={
                   discovered
-                    ? `Fast Travel to ${st.name}`
-                    : `${st.name} (Visit to unlock Fast Travel)`
+                    ? `Fast Travel to ${st.name} (${st.regionLabel})`
+                    : `${st.name} — ${st.regionLabel} (Visit to unlock Fast Travel)`
                 }
                 className={`absolute -translate-x-1/2 -translate-y-1/2 flex flex-col items-center z-10 ${
                   clickable ? 'cursor-pointer group' : 'cursor-default'
@@ -735,7 +877,7 @@ export function WorldMapModal({
                     isCapital
                       ? 'w-5 h-5 border-[#fde047] bg-[#2448b5] shadow-[0_0_8px_rgba(253,224,71,0.55)]'
                       : discovered
-                        ? 'w-4 h-4 border-white bg-[#1d3c99] shadow-[2px_2px_0_#070b1f]'
+                        ? 'w-4.5 h-4.5 border-[#fde047] bg-[#1d3c99] shadow-[0_0_6px_rgba(253,224,71,0.45),2px_2px_0_#070b1f]'
                         : 'w-3.5 h-3.5 border-slate-400/70 bg-slate-700/80 opacity-75'
                   }`}>
                   <span className="text-[7px] font-bold text-[#fde047] leading-none">
@@ -743,10 +885,10 @@ export function WorldMapModal({
                   </span>
                 </div>
                 <span
-                  className={`mt-0.5 whitespace-nowrap px-1 text-[7px] font-bold border leading-tight ${
+                  className={`mt-1 whitespace-nowrap rounded-full px-2 py-[1px] text-[7px] font-bold border leading-tight shadow-[1px_1px_0_#04081a] ${
                     discovered
-                      ? 'bg-[#0b1b59] border-white/85 text-[#fde047]'
-                      : 'bg-[#0b0d1a]/85 border-slate-500/60 text-slate-300'
+                      ? 'bg-[#071547]/95 border-[#fde047]/90 text-[#fde047] group-hover:bg-[#2448b5]'
+                      : 'bg-[#071547]/95 border-sky-200/65 text-[#dce8ff]'
                   }`}>
                   {st.name}
                   {!discovered ? ' ?' : ''}
@@ -795,8 +937,11 @@ export function WorldMapModal({
             );
           })}
 
-          {/* Overworld Treasure Chests */}
+          {/* Overworld Treasure Chests (Hide chests on unvisited/unhinted islands & hidden Skycrest) */}
           {chests.map((ch) => {
+            if (ch.id === 'chest_frostpeak' && !frostpeakRevealed) return null;
+            if (ch.id === 'chest_atoll' && !atollRevealed) return null;
+            if (ch.id === 'chest_skycrest' && !skycrestRevealed) return null;
             const opened = openedChests.includes(ch.id);
             return (
               <div
@@ -818,8 +963,31 @@ export function WorldMapModal({
             );
           })}
 
-          {/* Hidden Shrines (Frostpeak, Sunken Atoll, Skycrest) */}
+          {/* Hidden Shrines (Frostpeak, Sunken Atoll, Skycrest — masked behind '?' until discovered/hinted) */}
           {hiddenShrines.map((hs) => {
+            if (hs.id === 'hidden_shrine_frostpeak' && !frostpeakRevealed) {
+              return null;
+            }
+            if (hs.id === 'hidden_shrine_atoll' && !atollRevealed) {
+              return null;
+            }
+            const isSkycrest = hs.id === 'hidden_shrine_skycrest';
+            if (isSkycrest && !skycrestRevealed) {
+              return (
+                <div
+                  key={hs.id}
+                  title="Uncharted Mountain Glade — Ask Ashenwatch scholars or explore by Airship"
+                  className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 z-10"
+                  style={{
+                    left: `${toPctX(hs.position[0])}%`,
+                    top: `${toPctY(hs.position[2])}%`,
+                  }}>
+                  <div className="w-3.5 h-3.5 rounded-[2px] bg-[#071547]/95 border border-sky-200/85 text-[8px] font-bold text-[#fde047] flex items-center justify-center shadow-[1px_1px_0_#04081a]">
+                    ?
+                  </div>
+                </div>
+              );
+            }
             const claimed = claimedShrines.includes(hs.id);
             return (
               <div
@@ -837,12 +1005,19 @@ export function WorldMapModal({
                       : 'bg-cyan-300 border-[#070b1f] shadow-[0_0_6px_#38bdf8]'
                   }`}
                 />
+                {isSkycrest && (
+                  <span className="absolute bottom-full mb-1.5 whitespace-nowrap rounded-full bg-[#071547]/95 border border-amber-200/85 px-1.5 py-[1px] text-[6.5px] font-bold text-[#fde047] leading-tight shadow-[1px_1px_0_#04081a]">
+                    Skycrest
+                  </span>
+                )}
               </div>
             );
           })}
 
-          {/* 5 Glowing Lore Monoliths */}
+          {/* 5 Glowing Lore Monoliths (Island monoliths stay hidden until their island is revealed) */}
           {monoliths.map((m) => {
+            if (m.id === 'monolith_4' && !frostpeakRevealed) return null;
+            if (m.id === 'monolith_5' && !atollRevealed) return null;
             const read = inspectedMonoliths.includes(m.id);
             return (
               <div
@@ -879,41 +1054,62 @@ export function WorldMapModal({
             </div>
           )}
 
-          {/* 2 Optional Secret Endgame Bosses (Frostpeak Isle & Sunken Atoll) */}
+          {/* 2 Optional Secret Endgame Bosses (Hidden behind '?' until island/boss is discovered or hinted) */}
           {secretBosses.map((sb) => {
+            const isFrost = sb.secretBossId === 'secret_boss_frost';
+            const islandShown = isFrost ? frostpeakRevealed : atollRevealed;
+            if (!islandShown) return null;
+            const bossKnown = isFrost ? frostBossRevealed : atollBossRevealed;
             const cleared = sb.secretBossId
               ? defeatedSecretBosses.includes(sb.secretBossId)
               : false;
             return (
               <div
                 key={sb.id}
-                title={`Secret Boss: ${sb.name}`}
+                title={
+                  bossKnown
+                    ? `Secret Boss: ${sb.name}`
+                    : 'Mysterious Island Presence — Explore or read local Lore Monolith'
+                }
                 className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 z-12"
                 style={{
                   left: `${toPctX(sb.position[0])}%`,
                   top: `${toPctY(sb.position[2])}%`,
                 }}>
-                <div
-                  className={`w-3.5 h-3.5 border-2 flex items-center justify-center text-[7px] font-bold ${
-                    cleared
-                      ? 'bg-emerald-500 border-white text-slate-950'
-                      : 'bg-[#7f1d1d] border-[#fde047] text-[#fde047] shadow-[0_0_7px_#ef4444]'
-                  }`}>
-                  ☠
-                </div>
+                {bossKnown ? (
+                  <div
+                    className={`w-3.5 h-3.5 border-2 flex items-center justify-center text-[7px] font-bold ${
+                      cleared
+                        ? 'bg-emerald-500 border-white text-slate-950'
+                        : 'bg-[#7f1d1d] border-[#fde047] text-[#fde047] shadow-[0_0_7px_#ef4444]'
+                    }`}>
+                    ☠
+                  </div>
+                ) : (
+                  <div className="w-3.5 h-3.5 rounded-[2px] bg-[#071547]/95 border border-[#fde047]/85 text-[#fde047] text-[8px] font-bold flex items-center justify-center shadow-[1px_1px_0_#04081a]">
+                    ?
+                  </div>
+                )}
               </div>
             );
           })}
 
-          {/* Boss Shrines + Dark Citadel */}
+          {/* Boss Shrines + Dark Citadel (Non-colliding dark-blue location pills positioned clear of icons & borders) */}
           {shrines.map((s) => {
             const cleared = defeatedBosses.includes(s.bossRegion ?? 0);
             const isCitadel = s.bossRegion === 4;
-            const locked = isCitadel && !isPartyPromoted;
+            const locked = isCitadel && !citadelGate.unlocked;
+            // Place Mossback, Sunken Crypt & Dark Citadel pills ABOVE their icon; Volcanic Caldera BELOW (clear of Citadel ring)
+            const labelAbove = s.bossRegion !== 3;
             return (
               <div
                 key={s.id}
-                className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 flex flex-col items-center z-10"
+                title={
+                  isCitadel
+                    ? citadelGate.summaryText
+                    : `${s.name}${cleared ? ' (Cleared)' : ''}`
+                }
+                className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 flex flex-col items-center z-14"
                 style={{
                   left: `${toPctX(s.position[0])}%`,
                   top: `${toPctY(s.position[2])}%`,
@@ -923,16 +1119,25 @@ export function WorldMapModal({
                     cleared
                       ? 'bg-emerald-500 border-white text-slate-950'
                       : locked
-                        ? 'bg-slate-700 border-fuchsia-400/70 text-fuchsia-200'
+                        ? 'bg-[#1a2859] border-fuchsia-300 text-fuchsia-100'
                         : isCitadel
                           ? 'bg-fuchsia-600 border-[#fde047] text-white shadow-[0_0_8px_#e879f9]'
                           : 'bg-red-600 border-[#fde047] text-white shadow-[1px_1px_0_#0b0d1a]'
                   }`}>
                   {isCitadel ? '★' : s.bossRegion}
                 </div>
-                <span className="mt-0.5 whitespace-nowrap bg-[#0b0d1a]/90 border border-white/60 px-1 text-[6.5px] text-white leading-tight">
+                <span
+                  className={`absolute whitespace-nowrap rounded-full bg-[#071547]/95 border px-2 py-[1px] text-[6.5px] font-bold leading-tight shadow-[1px_1px_0_#04081a] ${
+                    labelAbove ? 'bottom-full mb-1' : 'top-full mt-1'
+                  } ${
+                    cleared
+                      ? 'border-emerald-300/85 text-emerald-200'
+                      : isCitadel
+                        ? 'border-fuchsia-300/85 text-fuchsia-100'
+                        : 'border-sky-200/80 text-white'
+                  }`}>
                   {s.name}
-                  {locked ? ' [AIRSHIP]' : ''}
+                  {locked ? ' · Airship' : ''}
                 </span>
               </div>
             );
@@ -989,11 +1194,57 @@ export function WorldMapModal({
           </div>
         </div>
 
-        {/* Sleek Fast Travel Town & Campfire Strip */}
+        {/* Compact Tabletop RPG Final Boss Gate Status Strip (Shows both required checks clearly!) */}
+        <div
+          className={`[@media(max-height:450px)]:hidden pixel-subpanel px-2 py-1.5 text-[10px] leading-snug flex flex-col gap-1 ${
+            citadelGate.unlocked
+              ? 'border-emerald-300/80 bg-emerald-950/45'
+              : 'border-[#fde047]/70'
+          }`}>
+          <div className="flex items-center justify-between gap-1.5">
+            <span
+              className={`font-pixel-title text-[8.5px] ${
+                citadelGate.unlocked ? 'text-emerald-300' : 'text-[#fde047]'
+              }`}>
+              {citadelGate.headline}
+            </span>
+            <span
+              className={`rounded-[2px] border px-1.5 py-0 text-[8.5px] font-bold uppercase leading-tight ${
+                citadelGate.unlocked
+                  ? 'bg-emerald-900 border-emerald-300 text-emerald-100'
+                  : 'bg-[#3b1224] border-amber-300 text-[#fde047]'
+              }`}>
+              {citadelGate.unlocked ? 'OPEN' : 'SEALED'}
+            </span>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-1">
+            {citadelGate.requirements.map((req) => (
+              <div
+                key={`map-req-${req.id}`}
+                className={`rounded-[3px] px-1.5 py-0.5 border flex items-center justify-between gap-1.5 ${
+                  req.met
+                    ? 'bg-emerald-950/75 border-emerald-400/70 text-emerald-200'
+                    : 'bg-[#2a1228]/85 border-amber-300/75 text-white'
+                }`}>
+                <span className="truncate font-bold">
+                  {req.met ? '✓' : '✗'} {req.label}
+                </span>
+                <span
+                  className={`text-[8.5px] font-bold shrink-0 ${
+                    req.met ? 'text-emerald-300' : 'text-[#fde047]'
+                  }`}>
+                  {req.statusTag}
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        {/* Sleek Fast Travel Town & Campfire Strip (High-contrast locked/unvisited buttons) */}
         {canFastTravel && (
           <div className="flex flex-col gap-1">
             <div className="flex flex-wrap items-center gap-1">
-              <span className="text-[9px] font-bold text-blue-100 uppercase mr-0.5">
+              <span className="text-[9px] font-bold text-[#fde047] uppercase mr-0.5">
                 Towns:
               </span>
               {SETTLEMENTS.map((st) => {
@@ -1004,10 +1255,19 @@ export function WorldMapModal({
                     key={`ft-town-${st.id}`}
                     type="button"
                     disabled={!unlocked}
+                    title={
+                      unlocked
+                        ? `Fast Travel to ${st.name}`
+                        : `Visit ${st.name} on foot first to unlock Fast Travel`
+                    }
                     onClick={() =>
                       onFastTravel(st.name, st.spawn[0], st.spawn[1])
                     }
-                    className="pixel-btn-secondary px-2 py-0.5 text-[10px] disabled:opacity-35">
+                    className={`px-2 py-0.5 text-[10px] ${
+                      unlocked
+                        ? 'pixel-btn-primary text-[#fde047]'
+                        : 'pixel-btn-secondary'
+                    }`}>
                     {st.name}
                     {!unlocked ? ' (Visit)' : ''}
                   </button>
@@ -1015,7 +1275,7 @@ export function WorldMapModal({
               })}
             </div>
             <div className="flex flex-wrap items-center gap-1">
-              <span className="text-[9px] font-bold text-blue-100 uppercase mr-0.5">
+              <span className="text-[9px] font-bold text-[#fde047] uppercase mr-0.5">
                 Camps:
               </span>
               {campfires.map((c) => {
@@ -1025,10 +1285,19 @@ export function WorldMapModal({
                     key={`ft-${c.id}`}
                     type="button"
                     disabled={!discovered}
+                    title={
+                      discovered
+                        ? `Fast Travel to ${c.name}`
+                        : `Discover ${c.name} in the wilds to unlock Fast Travel`
+                    }
                     onClick={() =>
                       onFastTravel(c.name, c.position[0], c.position[2] + 3.2)
                     }
-                    className="pixel-btn-secondary px-2 py-0.5 text-[10px] disabled:opacity-35">
+                    className={`px-2 py-0.5 text-[10px] ${
+                      discovered
+                        ? 'pixel-btn-primary text-[#fde047]'
+                        : 'pixel-btn-secondary'
+                    }`}>
                     {c.name.replace(' Campfire', '')}
                     {!discovered ? ' (Locked)' : ''}
                   </button>
@@ -1067,12 +1336,22 @@ export function WorldMapModal({
               <span className="w-1.5 h-2.5 bg-sky-400 border border-white inline-block" />
               Lore
             </span>
-            <span className="flex items-center gap-1">
-              <span className="w-2.5 h-2.5 bg-[#7f1d1d] border border-[#fde047] inline-block text-[6px] text-[#fde047] text-center leading-[8px]">
-                ☠
+            {anyUnchartedMarkerVisible && (
+              <span className="flex items-center gap-1">
+                <span className="w-2.5 h-2.5 bg-[#071547] border border-sky-200 inline-block text-[7px] text-[#fde047] font-bold text-center leading-[8px]">
+                  ?
+                </span>
+                Uncharted
               </span>
-              Secret
-            </span>
+            )}
+            {anySecretBossRevealed && (
+              <span className="flex items-center gap-1">
+                <span className="w-2.5 h-2.5 bg-[#7f1d1d] border border-[#fde047] inline-block text-[6px] text-[#fde047] text-center leading-[8px]">
+                  ☠
+                </span>
+                Secret
+              </span>
+            )}
             {shipUnlocked && (
               <span className="flex items-center gap-0.5">
                 <PixelShipIcon size={11} />

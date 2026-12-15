@@ -1,4 +1,9 @@
 import * as THREE from 'three';
+import type {
+  FinalBossGateInput,
+  FinalBossGateStatus,
+  ShrineBossGateEntry,
+} from './types';
 
 export {
   BackgroundMusic,
@@ -61,6 +66,23 @@ export {
   type UsePlaygroundResumeOptions,
   type Vector2ConfigEntry,
 } from './utils/usePlayground';
+
+export {
+  clearSaveMultiTier,
+  decodeSaveCode,
+  encodeSaveCode,
+  hydrateSaveAndProbeStorage,
+  probeLocalStorage,
+  readSaveSync,
+  sanitizeSaveData,
+  SAVE_SCHEMA_VERSION,
+  SAVE_STORAGE_KEY,
+  writeSaveMultiTier,
+  type SaveReadResult,
+  type SaveWriteResult,
+  type StorageBackend,
+  type StorageHealth,
+} from './saveStorage';
 
 /** Converts degrees to radians. */
 export function degToRad(deg: number): number {
@@ -339,4 +361,448 @@ export const tempMatrix = new THREE.Matrix4();
 
 /** Memory GC safe temporary Euler angles for local calculations. */
 export const tempEuler = new THREE.Euler();
+
+// ============================================================================
+// Three.js WebGL Resource Disposal & Strict NearestFilter Enforcement Helpers
+// ============================================================================
+
+const MATERIAL_TEX_KEYS = [
+  'map',
+  'bumpMap',
+  'normalMap',
+  'roughnessMap',
+  'metalnessMap',
+  'emissiveMap',
+  'alphaMap',
+  'aoMap',
+  'lightMap',
+] as const;
+
+function enforceNearestOnTexture(tex: THREE.Texture | null | undefined): void {
+  if (!tex) return;
+  if (tex.userData?.__allowLinear) return;
+  let changed = false;
+  if (tex.magFilter !== THREE.NearestFilter) {
+    tex.magFilter = THREE.NearestFilter;
+    changed = true;
+  }
+  if (tex.minFilter !== THREE.NearestFilter) {
+    tex.minFilter = THREE.NearestFilter;
+    changed = true;
+  }
+  if (tex.generateMipmaps) {
+    tex.generateMipmaps = false;
+    changed = true;
+  }
+  if (tex.anisotropy !== 1) {
+    tex.anisotropy = 1;
+    changed = true;
+  }
+  if (changed) {
+    tex.needsUpdate = true;
+  }
+}
+
+/**
+ * Traverses a Three.js scene graph and re-enforces strict NearestFilter, zero
+ * mipmaps, and anisotropy = 1 on every pixel-art texture (including ShaderMaterial
+ * texture uniforms), skipping intentionally feathered gradient textures marked
+ * with `userData.__allowLinear = true`.
+ */
+export function enforceNearestFilterOnScene(
+  root: THREE.Object3D | null | undefined,
+): void {
+  if (!root) return;
+  const visitedTextures = new Set<THREE.Texture>();
+
+  const checkTex = (val: unknown) => {
+    if (val instanceof THREE.Texture) {
+      const tex = val as THREE.Texture;
+      if (!visitedTextures.has(tex)) {
+        visitedTextures.add(tex);
+        enforceNearestOnTexture(tex);
+      }
+    }
+  };
+
+  root.traverse((obj) => {
+    const mesh = obj as THREE.Mesh;
+    const matOrArr = mesh.material;
+    if (!matOrArr) return;
+    const mats = Array.isArray(matOrArr) ? matOrArr : [matOrArr];
+    for (let i = 0; i < mats.length; i++) {
+      const m = mats[i] as unknown as Record<string, unknown>;
+      if (!m) continue;
+      for (let k = 0; k < MATERIAL_TEX_KEYS.length; k++) {
+        checkTex(m[MATERIAL_TEX_KEYS[k]]);
+      }
+      if (m.uniforms && typeof m.uniforms === 'object') {
+        const uniforms = m.uniforms as Record<string, {value?: unknown}>;
+        for (const key of Object.keys(uniforms)) {
+          checkTex(uniforms[key]?.value);
+        }
+      }
+    }
+  });
+}
+
+/**
+ * Explicitly disposes all transient BufferGeometries, Materials, and
+ * `__transient`-tagged CanvasTextures under a Three.js subtree on unmount or
+ * region/stage transitions, while preserving long-lived shared sprite atlases
+ * and `__sharedPooled` geometries so re-mounted stages render cleanly.
+ */
+export function disposeTransientObjectTree(
+  root: THREE.Object3D | null | undefined,
+): void {
+  if (!root) return;
+  const geometries = new Set<THREE.BufferGeometry>();
+  const materials = new Set<THREE.Material>();
+  const transientTextures = new Set<THREE.Texture>();
+
+  const collectTransientTex = (val: unknown) => {
+    if (val instanceof THREE.Texture) {
+      const tex = val as THREE.Texture;
+      if (tex.userData?.__transient === true) {
+        transientTextures.add(tex);
+      }
+    }
+  };
+
+  root.traverse((obj) => {
+    const mesh = obj as THREE.Mesh;
+    if (
+      mesh.geometry instanceof THREE.BufferGeometry &&
+      !mesh.geometry.userData?.__sharedPooled
+    ) {
+      geometries.add(mesh.geometry);
+    }
+    const matOrArr = mesh.material;
+    if (!matOrArr) return;
+    const mats = Array.isArray(matOrArr) ? matOrArr : [matOrArr];
+    for (let i = 0; i < mats.length; i++) {
+      const mat = mats[i];
+      if (!mat) continue;
+      materials.add(mat);
+      const rec = mat as unknown as Record<string, unknown>;
+      for (let k = 0; k < MATERIAL_TEX_KEYS.length; k++) {
+        collectTransientTex(rec[MATERIAL_TEX_KEYS[k]]);
+      }
+      if (rec.uniforms && typeof rec.uniforms === 'object') {
+        const uniforms = rec.uniforms as Record<string, {value?: unknown}>;
+        for (const key of Object.keys(uniforms)) {
+          collectTransientTex(uniforms[key]?.value);
+        }
+      }
+    }
+  });
+
+  transientTextures.forEach((tex) => {
+    try {
+      tex.dispose();
+    } catch {
+      // Ignore already-disposed textures.
+    }
+  });
+  materials.forEach((mat) => {
+    try {
+      mat.dispose();
+    } catch {
+      // Ignore already-disposed materials.
+    }
+  });
+  geometries.forEach((geo) => {
+    try {
+      geo.dispose();
+    } catch {
+      // Ignore already-disposed geometries.
+    }
+  });
+}
+
+// ============================================================================
+// Progression, Danger Meter Grace Period & Dark Citadel Endgame Gating Helpers
+// ============================================================================
+
+export const ENCOUNTER_GRACE_SEC = {
+  battleWin: 3.2,
+  battleFlee: 3.5,
+  campfireRest: 3.8,
+  campfireArrive: 2.0,
+  fastTravel: 3.2,
+  innReturn: 3.5,
+  dungeonExit: 2.8,
+} as const;
+
+export interface DangerResetRequest {
+  token: number;
+  graceSec: number;
+}
+
+/**
+ * Smooth quadratic RPG level-up XP threshold curve preventing early over-leveling
+ * before Shrine 2 (Sunken Crypt):
+ *   Lv 1->2: 75 XP · Lv 2->3: 158 XP · Lv 3->4: 297 XP
+ *   Lv 4->5: 492 XP · Lv 5->6: 743 XP · Lv 6->7: 1050 XP
+ */
+export function getXpToNextLevel(level: number): number {
+  const safeLvl = Math.max(1, Math.floor(level));
+  const step = safeLvl - 1;
+  return Math.round(75 + step * 55 + step * step * 28);
+}
+
+export const REGIONAL_SHRINE_BOSSES: readonly ShrineBossGateEntry[] = [
+  {
+    region: 1,
+    bossName: 'Mossback Colossus',
+    shrineName: 'Mossback Hollow',
+    directionHint: 'West · Verdant Wilds',
+  },
+  {
+    region: 2,
+    bossName: 'Bone Warlord',
+    shrineName: 'Sunken Crypt',
+    directionHint: 'East · Whispering Ruins',
+  },
+  {
+    region: 3,
+    bossName: 'Dread Wyvern',
+    shrineName: 'Volcanic Caldera',
+    directionHint: 'North · Cinder Ridge',
+  },
+] as const;
+
+export type DarkCitadelGateStatus = FinalBossGateStatus;
+
+/**
+ * Authoritative Final Boss Gate validator shared across exploration, 3D gate
+ * visuals/colliders, Realm Map, save/load hydration, and boss interaction.
+ * Requires BOTH:
+ *   1. All 3 Regional Shrine Bosses defeated (regions 1, 2, and 3)
+ *   2. Class Promotion completed for all active party heroes
+ */
+export function checkFinalBossGate(
+  state: FinalBossGateInput,
+): FinalBossGateStatus {
+  const defeated = Array.isArray(state.defeatedBosses)
+    ? state.defeatedBosses
+    : [];
+  const remainingBosses = REGIONAL_SHRINE_BOSSES.filter(
+    (entry) => !defeated.includes(entry.region),
+  );
+  const totalShrines = REGIONAL_SHRINE_BOSSES.length;
+  const clearedShrinesCount = totalShrines - remainingBosses.length;
+  const allShrinesCleared = remainingBosses.length === 0;
+
+  // Verify Class Promotion consistently from the active hero roster when provided,
+  // falling back to the persisted partyPromoted flag only when no roster is passed.
+  const hasRoster = Array.isArray(state.party) && state.party.length > 0;
+  const classPromotionCompleted = hasRoster
+    ? state.party!.every((hero) => Boolean(hero?.promoted))
+    : Boolean(state.partyPromoted);
+
+  const needsPromotion = !classPromotionCompleted;
+  const unlocked = allShrinesCleared && classPromotionCompleted;
+
+  const missingNames = remainingBosses
+    .map((b) => `${b.bossName} (${b.shrineName})`)
+    .join(', ');
+
+  const requirements: readonly [
+    FinalBossGateStatus['requirements'][0],
+    FinalBossGateStatus['requirements'][1],
+  ] = [
+    {
+      id: 'shrines',
+      label: 'All 3 Regional Shrines Cleared',
+      met: allShrinesCleared,
+      statusTag: allShrinesCleared ? 'COMPLETE' : `${clearedShrinesCount}/3`,
+      detail: allShrinesCleared
+        ? 'Mossback Hollow, Sunken Crypt & Volcanic Caldera conquered.'
+        : `Missing: ${missingNames}`,
+    },
+    {
+      id: 'promotion',
+      label: 'Guild Class Promotion Completed',
+      met: classPromotionCompleted,
+      statusTag: classPromotionCompleted ? 'COMPLETE' : 'MISSING',
+      detail: classPromotionCompleted
+        ? 'All 4 heroes promoted by Guild Master Vance.'
+        : 'Promote your party with Guild Master Vance in Alderbrook.',
+    },
+  ];
+
+  if (unlocked) {
+    return {
+      unlocked: true,
+      allShrinesCleared: true,
+      classPromotionCompleted: true,
+      clearedShrinesCount,
+      totalShrines,
+      remainingBosses: [],
+      needsPromotion: false,
+      requirements,
+      headline: 'FINAL BOSS GATE UNSEALED',
+      summaryText:
+        'Both seals shattered! Fly over the northern ridge or enter the Dark Citadel Gate to face the Obsidian Overlord.',
+      dialogueLines: [
+        'Both Ancient Seals have shattered — All 3 Regional Shrines Cleared and Guild Class Promotion Completed!',
+        'The Dark Citadel Gate stands open. Confront the Obsidian Overlord atop the northern plateau!',
+      ],
+    };
+  }
+
+  const shrinesLine = allShrinesCleared
+    ? '✓ Requirement 1 (All 3 Regional Shrines): COMPLETE (3/3 Cleared)'
+    : `✗ Requirement 1 (All 3 Regional Shrines): ${clearedShrinesCount}/3 — Remaining: ${missingNames}`;
+  const promoLine = classPromotionCompleted
+    ? '✓ Requirement 2 (Class Promotion): COMPLETE (Promoted Guild)'
+    : '✗ Requirement 2 (Class Promotion): MISSING — Visit Guild Master Vance in Alderbrook Guild Hall';
+
+  const headline = !allShrinesCleared
+    ? 'FINAL BOSS GATE SEALED'
+    : 'CLASS PROMOTION REQUIRED';
+
+  const summaryText = !allShrinesCleared
+    ? `Gate Locked — Shrines ${clearedShrinesCount}/3 (${missingNames}) · Class Promotion: ${classPromotionCompleted ? 'Complete' : 'Missing'}.`
+    : 'Gate Locked — All 3 Shrines Cleared (3/3), but Class Promotion is still missing! Visit Guild Master Vance in Alderbrook.';
+
+  return {
+    unlocked: false,
+    allShrinesCleared,
+    classPromotionCompleted,
+    clearedShrinesCount,
+    totalShrines,
+    remainingBosses,
+    needsPromotion,
+    requirements,
+    headline,
+    summaryText,
+    dialogueLines: [
+      `Twin obsidian seals bar the Dark Citadel!\n${shrinesLine}\n${promoLine}`,
+      allShrinesCleared
+        ? 'Return to Guild Master Vance at Alderbrook Guild Hall to complete Class Promotion, unlock the Guild Airship, and shatter the final seal!'
+        : 'Conquer all three regional Shrine Bosses, then complete Class Promotion with Guild Master Vance in Alderbrook to unseal the Final Boss Gate!',
+    ],
+  };
+}
+
+/**
+ * Backward-compatible wrapper around `checkFinalBossGate`.
+ */
+export function getDarkCitadelGateStatus(
+  defeatedBosses: readonly number[],
+  isPartyPromoted: boolean,
+): DarkCitadelGateStatus {
+  return checkFinalBossGate({
+    defeatedBosses,
+    partyPromoted: isPartyPromoted,
+  });
+}
+
+/**
+ * True when the player in the overworld approaches the northern Dark Citadel
+ * mountain pass, Obsidian Seal Gate, or Citadel plateau (clear of Volcanic Caldera entrance at z = -248).
+ */
+export function isApproachingDarkCitadel(x: number, z: number): boolean {
+  return x >= -76 && x <= 76 && z <= -255 && z >= -362;
+}
+
+/**
+ * Formats a compact, consistent context interaction prompt above in-range 3D
+ * interactables (e.g., "[Space] Talk", "[Space] Open Chest", "[Space] Enter Armory"),
+ * automatically adapting to "Tap Act" on touch / mobile devices.
+ */
+export function getInteractContextPrompt(
+  def: {
+    id?: string;
+    kind: string;
+    name?: string;
+    shopId?: string;
+    warpLabel?: string;
+  },
+  opts: {
+    isTouch: boolean;
+    opened?: boolean;
+    used?: boolean;
+    defeated?: boolean;
+    claimed?: boolean;
+    inspected?: boolean;
+    activated?: boolean;
+    canPromote?: boolean;
+  },
+): {keyTag: string; action: string; full: string; doneTag?: string} {
+  const keyTag = opts.isTouch ? 'Tap Act' : '[Space]';
+  const make = (action: string, doneTag?: string) => ({
+    keyTag,
+    action,
+    full: doneTag ? doneTag : `${keyTag} ${action}`,
+    doneTag,
+  });
+
+  switch (def.kind) {
+    case 'armory':
+      if (
+        def.shopId === 'briargate_fletcher' ||
+        def.shopId === 'portmire_relics'
+      ) {
+        return make('Enter Shop');
+      }
+      return make('Enter Armory');
+    case 'apothecary':
+      return make('Enter Apothecary');
+    case 'inn':
+      return make('Enter Inn');
+    case 'bounty_board':
+      return make('Check Board');
+    case 'guild_master':
+      return make(opts.canPromote ? 'Promote Guild' : 'Talk');
+    case 'npc':
+      return make('Talk');
+    case 'signpost':
+      return make('Read Sign');
+    case 'chest':
+      return opts.opened ? make('Looted', 'Looted') : make('Open Chest');
+    case 'campfire':
+      return opts.used ? make('Rested', 'Rested') : make('Rest & Save');
+    case 'dungeon_entrance':
+      return make('Enter Dungeon');
+    case 'final_boss_gate':
+      return opts.activated ? make('Enter Citadel') : make('Inspect Gate');
+    case 'boss_shrine':
+      return opts.defeated ? make('Cleared', 'Cleared') : make('Challenge');
+    case 'hidden_shrine':
+      return opts.claimed ? make('Blessed', 'Blessed') : make('Claim Shrine');
+    case 'lore_monolith':
+      return make(opts.inspected ? 'Read Lore' : 'Inspect Lore');
+    case 'secret_boss':
+      return opts.defeated ? make('Vanquished', 'Vanquished') : make('Challenge');
+    case 'quest_monster':
+      return make('Engage Hunt');
+    case 'board_ship':
+      return make('Board Ship');
+    case 'board_airship':
+      return make('Board Airship');
+    case 'dungeon_exit':
+      return make('Exit Dungeon');
+    case 'dungeon_portal':
+      return make('Warp Out');
+    case 'dungeon_switch':
+      return opts.activated ? make('Activated', 'Activated') : make('Activate');
+    case 'dungeon_warp':
+      return make('Warp');
+    case 'dungeon_spring':
+      return opts.used ? make('Depleted', 'Depleted') : make('Restore HP/MP');
+    case 'dungeon_door':
+    case 'dungeon_wing_door':
+      return make('Inspect Gate');
+    case 'dungeon_secret_wall':
+      return make('Break Wall');
+    case 'dungeon_miniboss':
+    case 'dungeon_boss':
+      return make('Challenge');
+    default:
+      return make('Interact');
+  }
+}
 // ============================================================================

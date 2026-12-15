@@ -5,6 +5,8 @@ import type {MutableRefObject} from 'react';
 import React, {useEffect, useMemo, useRef, useState} from 'react';
 import * as THREE from 'three';
 import {
+  BATTLE_BACKDROP_LAYOUT,
+  disposeBattleBackdropSet,
   getBattleBackdropSet,
   resolveBattleBackdropTheme,
 } from './battleBackdrops';
@@ -16,6 +18,7 @@ import {
   getPixelWorldAssets,
 } from './pixelSprites';
 import type {BattleState, HeroMember} from './types';
+import {disposeTransientObjectTree} from './utils';
 import {BATTLE_ARENA_X} from './worldTerrain';
 
 const ARENA_X = BATTLE_ARENA_X;
@@ -60,7 +63,7 @@ const HERO_SLOTS_PORTRAIT: Array<[number, number, number]> = [
   [ARENA_X - 2.15, 0, 2.45],
 ];
 
-function getHeroSlot(
+export function getBattleHeroSlot(
   index: number,
   isPortrait: boolean,
 ): [number, number, number] {
@@ -68,10 +71,43 @@ function getHeroSlot(
   return arr[index] ?? arr[0];
 }
 
+function getHeroSlot(
+  index: number,
+  isPortrait: boolean,
+): [number, number, number] {
+  return getBattleHeroSlot(index, isPortrait);
+}
+
 /**
- * Staggered, viewport-safe enemy formations.
- * On portrait screens, shifts enemies inward from the right margin and gives every enemy
- * a distinct X column AND distinct Z depth so no two enemies share a vertical column.
+ * Computes the smooth 0..1 dramatic arena ambient dimming envelope during a
+ * Level-4 Signature Skill cut-in (0.8s at 1x, 0.45s at 2x). Zero-GC pure helper
+ * shared by BattleArena3D (backdrop + caster spotlight) and Game.tsx (lighting rig).
+ */
+export function computeUltimateDimFactor(
+  vfx: BattleState['vfx'] | null | undefined,
+): number {
+  if (!vfx || !vfx.isUltimate || !vfx.cutInDurationMs) return 0;
+  const ageMs = performance.now() - vfx.timestamp;
+  const dur = vfx.cutInDurationMs;
+  const endMs = dur * 1.25;
+  if (ageMs < 0 || ageMs >= endMs) return 0;
+  const fadeInEnd = dur * 0.14;
+  const holdEnd = dur * 0.88;
+  if (ageMs < fadeInEnd) {
+    return THREE.MathUtils.clamp(ageMs / Math.max(1, fadeInEnd), 0, 1);
+  }
+  if (ageMs <= holdEnd) return 1;
+  return THREE.MathUtils.clamp(
+    1 - (ageMs - holdEnd) / Math.max(1, endMs - holdEnd),
+    0,
+    1,
+  );
+}
+
+/**
+ * Well-separated, distinct X/Z enemy formations.
+ * Every enemy occupies a unique horizontal screen column AND staggered Z depth
+ * so monster sprites and their floating HP/Shield bars never stack on top of each other.
  */
 function getEnemySlot(
   index: number,
@@ -81,33 +117,49 @@ function getEnemySlot(
   if (count === 1) {
     return isPortrait
       ? [ARENA_X + 1.95, 0, -0.3]
-      : [ARENA_X + 3.25, 0, -0.15];
+      : [ARENA_X + 3.35, 0, -0.2];
   }
   if (count === 2) {
     if (isPortrait) {
       return index === 0
-        ? [ARENA_X + 1.1, 0, -2.25]
-        : [ARENA_X + 2.45, 0, 1.45];
+        ? [ARENA_X + 0.95, 0, -2.55]
+        : [ARENA_X + 2.75, 0, 1.65];
     }
     return index === 0
-      ? [ARENA_X + 2.25, 0, -2.1]
-      : [ARENA_X + 3.65, 0, 1.65];
+      ? [ARENA_X + 1.85, 0, -2.55]
+      : [ARENA_X + 4.35, 0, 1.85];
   }
-  // 3 enemies: every enemy occupies a unique horizontal column AND staggered depth!
-  if (isPortrait) {
+  if (count === 3) {
+    if (isPortrait) {
+      const slots: Array<[number, number, number]> = [
+        [ARENA_X + 2.35, 0, -3.45], // Back-center column
+        [ARENA_X + 0.55, 0, -0.2], // Mid-left column
+        [ARENA_X + 2.75, 0, 2.35], // Front-right column (inward from right margin)
+      ];
+      return slots[index] ?? [ARENA_X + 1.8, 0, 0];
+    }
     const slots: Array<[number, number, number]> = [
-      [ARENA_X + 1.72, 0, -3.15], // Back-middle column
-      [ARENA_X + 0.68, 0, -0.35], // Mid-inner column
-      [ARENA_X + 2.52, 0, 2.05], // Front-outer column (still safely inward from right edge)
+      [ARENA_X + 3.85, 0, -3.35], // Back-center column
+      [ARENA_X + 1.35, 0, -0.25], // Mid-inner column
+      [ARENA_X + 4.25, 0, 2.25], // Front-outer column
     ];
-    return slots[index] ?? [ARENA_X + 1.8, 0, 0];
+    return slots[index] ?? [ARENA_X + 3.0, 0, 0];
   }
-  const slots: Array<[number, number, number]> = [
-    [ARENA_X + 2.65, 0, -2.85], // Back-mid
-    [ARENA_X + 1.7, 0, -0.15], // Mid-inner
-    [ARENA_X + 3.75, 0, 2.3], // Front-outer
-  ];
-  return slots[index] ?? [ARENA_X + 2.8, 0, 0];
+  // 4+ enemies fallback: wide staggered diamond across distinct X/Z lanes
+  const quadSlots: Array<[number, number, number]> = isPortrait
+    ? [
+        [ARENA_X + 2.55, 0, -3.7],
+        [ARENA_X + 0.5, 0, -1.3],
+        [ARENA_X + 2.85, 0, 0.85],
+        [ARENA_X + 1.15, 0, 2.8],
+      ]
+    : [
+        [ARENA_X + 4.45, 0, -3.6],
+        [ARENA_X + 1.35, 0, -1.45],
+        [ARENA_X + 4.75, 0, 0.95],
+        [ARENA_X + 2.25, 0, 2.9],
+      ];
+  return quadSlots[index % quadSlots.length];
 }
 
 // ============================================================================
@@ -126,7 +178,7 @@ type SpellStyle =
   | 'arrow'
   | 'slash';
 
-const SPELL_POOL_SIZE = 18;
+const SPELL_POOL_SIZE = 24;
 
 interface SpellSpriteSlot {
   active: boolean;
@@ -175,11 +227,13 @@ function resolveSpellStyle(
 function ElementalSpellVfx({
   battle,
   party,
+  battleSpeed = 1,
   isPortrait,
   paused,
 }: {
   battle: BattleState;
   party: HeroMember[];
+  battleSpeed?: 1 | 2;
   isPortrait: boolean;
   paused: boolean;
 }) {
@@ -311,6 +365,217 @@ function ElementalSpellVfx({
       2,
       Math.floor(SPELL_POOL_SIZE / Math.max(1, targets.length)),
     );
+
+    // Level-4 Signature Skill Dedicated Sprite Choreography
+    if (vfx.isUltimate && vfx.skillId) {
+      const skId = vfx.skillId;
+      if (skId === 'meteor_storm') {
+        // Blazing pixel meteors plunging diagonally from upper sky + erupting ground flames!
+        targets.forEach((tPos, tIdx) => {
+          for (let k = 0; k < 3; k++) {
+            const ox = (k - 1) * 0.85;
+            const oz = ((k % 2) - 0.5) * 0.7;
+            pushSlot({
+              style: 'fire',
+              startX: tPos[0] - 4.4 + ox,
+              startY: 8.4 + k * 0.85,
+              startZ: tPos[2] + oz + 0.35,
+              endX: tPos[0] + ox * 0.5,
+              endY: 0.9 + (k % 2) * 0.25,
+              endZ: tPos[2] + oz + 0.35,
+              delay: tIdx * 0.055 + k * 0.06,
+              duration: 0.34,
+              baseScaleX: 2.35 * scaleBoost,
+              baseScaleY: 2.65 * scaleBoost,
+              rotZ: -0.58,
+              phase: k + tIdx,
+            });
+          }
+          // Ground fireball eruption on meteor impact
+          pushSlot({
+            style: 'fire',
+            startX: tPos[0],
+            startY: 0.85,
+            startZ: tPos[2] + 0.42,
+            endX: tPos[0],
+            endY: 2.35,
+            endZ: tPos[2] + 0.42,
+            delay: 0.26 + tIdx * 0.06,
+            duration: 0.46,
+            baseScaleX: 3.1 * scaleBoost,
+            baseScaleY: 3.1 * scaleBoost,
+            rotZ: 0,
+            phase: tIdx * 2,
+          });
+        });
+        return;
+      }
+      if (skId === 'divine_bastion') {
+        // Radial golden Holy Pillars beaming down onto EVERY living ally + protective chevrons!
+        targets.forEach((tPos, tIdx) => {
+          pushSlot({
+            style: 'holy',
+            startX: tPos[0],
+            startY: 4.3,
+            startZ: tPos[2] + 0.35,
+            endX: tPos[0],
+            endY: 3.1,
+            endZ: tPos[2] + 0.35,
+            delay: tIdx * 0.05,
+            duration: 0.64,
+            baseScaleX: 2.25 * scaleBoost,
+            baseScaleY: 6.8 * scaleBoost,
+            rotZ: 0,
+            phase: tIdx,
+          });
+          for (let k = 0; k < 2; k++) {
+            const side = k === 0 ? -0.75 : 0.75;
+            pushSlot({
+              style: 'buff',
+              startX: tPos[0] + side,
+              startY: 0.45,
+              startZ: tPos[2] + 0.44,
+              endX: tPos[0] + side * 1.15,
+              endY: 3.1,
+              endZ: tPos[2] + 0.44,
+              delay: 0.08 + tIdx * 0.04 + k * 0.07,
+              duration: 0.56,
+              baseScaleX: 1.25 * scaleBoost,
+              baseScaleY: 1.25 * scaleBoost,
+              rotZ: 0,
+              phase: k + tIdx,
+            });
+          }
+        });
+        return;
+      }
+      if (skId === 'mass_heal') {
+        // Radiant Holy Light Pillars + lush spiraling emerald Heal Sparkles around every hero!
+        targets.forEach((tPos, tIdx) => {
+          pushSlot({
+            style: 'holy',
+            startX: tPos[0],
+            startY: 4.1,
+            startZ: tPos[2] + 0.3,
+            endX: tPos[0],
+            endY: 3.0,
+            endZ: tPos[2] + 0.3,
+            delay: tIdx * 0.04,
+            duration: 0.58,
+            baseScaleX: 1.9 * scaleBoost,
+            baseScaleY: 6.2 * scaleBoost,
+            rotZ: 0,
+            phase: tIdx,
+          });
+          for (let k = 0; k < 3; k++) {
+            const ang = (k / 3) * Math.PI * 2 + tIdx * 0.9;
+            pushSlot({
+              style: 'heal',
+              startX: tPos[0] + Math.cos(ang) * 0.7,
+              startY: 0.45 + (k % 2) * 0.3,
+              startZ: tPos[2] + Math.sin(ang) * 0.45 + 0.42,
+              endX: tPos[0] + Math.cos(ang + 1.8) * 1.0,
+              endY: 3.25 + (k % 2) * 0.4,
+              endZ: tPos[2] + Math.sin(ang + 1.8) * 0.45 + 0.42,
+              delay: 0.04 + k * 0.07,
+              duration: 0.62,
+              baseScaleX: 1.25 * scaleBoost,
+              baseScaleY: 1.25 * scaleBoost,
+              rotZ: 0,
+              phase: k * 1.3 + tIdx,
+            });
+          }
+        });
+        return;
+      }
+      if (skId === 'piercing_gale') {
+        // Sweeping emerald-and-frost arrow barrage + plunging ice crystal shards across all foes!
+        targets.forEach((tPos, tIdx) => {
+          for (let k = 0; k < 2; k++) {
+            pushSlot({
+              style: 'arrow',
+              startX: actorSlot[0] + 1.4,
+              startY: 1.35 + (k - 0.5) * 0.55,
+              startZ: actorSlot[2] + 0.32,
+              endX: tPos[0],
+              endY: 1.3 + (k - 0.5) * 0.45,
+              endZ: tPos[2] + 0.38,
+              delay: 0.02 + tIdx * 0.045 + k * 0.07,
+              duration: 0.22,
+              baseScaleX: 2.55 * scaleBoost,
+              baseScaleY: 0.82 * scaleBoost,
+              rotZ: 0,
+              phase: k + tIdx,
+            });
+          }
+          for (let k = 0; k < 3; k++) {
+            const spreadX = (k - 1) * 0.65;
+            pushSlot({
+              style: 'ice',
+              startX: tPos[0] + spreadX - 0.75,
+              startY: 6.4 + k * 0.7,
+              startZ: tPos[2] + 0.35,
+              endX: tPos[0] + spreadX,
+              endY: 0.65 + (k % 2) * 0.25,
+              endZ: tPos[2] + 0.35,
+              delay: 0.1 + tIdx * 0.045 + k * 0.055,
+              duration: 0.36,
+              baseScaleX: 1.15 * scaleBoost,
+              baseScaleY: 2.0 * scaleBoost,
+              rotZ: 0.14,
+              phase: k + tIdx,
+            });
+          }
+        });
+        return;
+      }
+      if (skId === 'whirlwind') {
+        // High-speed sweeping cyclone of wide crescent slashes ripping across every enemy!
+        targets.forEach((tPos, tIdx) => {
+          for (let k = 0; k < 3; k++) {
+            pushSlot({
+              style: 'slash',
+              startX: tPos[0] - 0.75 + k * 0.3,
+              startY: 1.9 - k * 0.25,
+              startZ: tPos[2] + 0.44,
+              endX: tPos[0] + 0.75 - k * 0.2,
+              endY: 1.0 + k * 0.2,
+              endZ: tPos[2] + 0.44,
+              delay: 0.04 + tIdx * 0.05 + k * 0.095,
+              duration: 0.32,
+              baseScaleX: 2.75 * scaleBoost,
+              baseScaleY: 2.6 * scaleBoost,
+              rotZ: (k - 1) * 1.05,
+              phase: k + tIdx,
+            });
+          }
+        });
+        return;
+      }
+      if (skId === 'eviscerate') {
+        // Blistering 4-beat criss-crossing shadow-crimson X-slash flurry on the single target!
+        const tPos = targets[0];
+        const angles = [0.22, -1.45, 0.55, -1.15];
+        angles.forEach((ang, k) => {
+          pushSlot({
+            style: 'slash',
+            startX: tPos[0] + (k % 2 === 0 ? -0.55 : 0.55),
+            startY: 1.95 - (k % 2) * 0.35,
+            startZ: tPos[2] + 0.45,
+            endX: tPos[0] + (k % 2 === 0 ? 0.55 : -0.55),
+            endY: 1.05 + (k % 2) * 0.35,
+            endZ: tPos[2] + 0.45,
+            delay: 0.02 + k * 0.085,
+            duration: 0.28,
+            baseScaleX: 2.85 * scaleBoost,
+            baseScaleY: 2.85 * scaleBoost,
+            rotZ: ang,
+            phase: k,
+          });
+        });
+        return;
+      }
+    }
 
     if (style === 'fire') {
       // Fiery explosive pixel bursts erupting around each target!
@@ -557,8 +822,21 @@ function ElementalSpellVfx({
     if (paused) return;
     const vfx = battle.vfx;
     const hitStopMs = vfx?.hitStopMs ?? 0;
+    const speedScale = battleSpeed === 2 ? 1.65 : 1.0;
+    const castLeadMs =
+      vfx?.isUltimate && vfx.cutInDurationMs ? vfx.cutInDurationMs * 0.36 : 0;
     const rawAgeMs = vfx ? performance.now() - vfxStartMsRef.current : 99000;
-    const ageSec = Math.max(0, rawAgeMs - hitStopMs * 0.4) / 1000;
+    if (rawAgeMs < castLeadMs) {
+      if (haloRef.current) haloRef.current.visible = false;
+      for (let i = 0; i < SPELL_POOL_SIZE; i++) {
+        const m = meshRefs.current[i];
+        if (m) m.visible = false;
+      }
+      return;
+    }
+    const postLeadMs = rawAgeMs - castLeadMs;
+    const ageSec =
+      (Math.max(0, postLeadMs - hitStopMs * 0.4) / 1000) * speedScale;
 
     // Ground glowing ring pulse
     const halo = haloRef.current;
@@ -646,11 +924,25 @@ function ElementalSpellVfx({
         mat.needsUpdate = true;
       }
       // Subtle HDR lift on magic spells so Fire, Ice, Holy, Poison & Heal VFX catch selective bloom
-      mat.color.set(sl.style === 'slash' ? vfxTintRef.current : '#ffffff');
+      const isEmeraldGale =
+        sl.style === 'arrow' && vfx?.skillId === 'piercing_gale';
+      const isShadowEvisc =
+        sl.style === 'slash' && vfx?.skillId === 'eviscerate';
+      mat.color.set(
+        isEmeraldGale
+          ? '#6ee7b7'
+          : isShadowEvisc
+            ? '#f0abfc'
+            : sl.style === 'slash'
+              ? vfxTintRef.current
+              : '#ffffff',
+      );
       if (sl.style !== 'slash') {
-        mat.color.multiplyScalar(sl.style === 'holy' || sl.style === 'fire' ? 1.75 : 1.55);
+        mat.color.multiplyScalar(
+          sl.style === 'holy' || sl.style === 'fire' || isEmeraldGale ? 1.85 : 1.6,
+        );
       } else {
-        mat.color.multiplyScalar(1.35);
+        mat.color.multiplyScalar(isShadowEvisc ? 1.75 : 1.4);
       }
 
       // Shape scale & opacity curves per element
@@ -762,10 +1054,12 @@ interface BurstParticle {
 
 function BattleVfxBurst({
   battle,
+  battleSpeed = 1,
   isPortrait,
   paused,
 }: {
   battle: BattleState;
+  battleSpeed?: 1 | 2;
   isPortrait: boolean;
   paused: boolean;
 }) {
@@ -862,11 +1156,23 @@ function BattleVfxBurst({
     if (paused || !meshRef.current) return;
     const vfx = battle.vfx;
     const hitStopMs = vfx?.hitStopMs ?? 0;
-    if (vfx && hitStopMs > 0) {
+    const castLeadMs =
+      vfx?.isUltimate && vfx.cutInDurationMs ? vfx.cutInDurationMs * 0.42 : 0;
+    if (vfx) {
       const ageMs = performance.now() - vfx.timestamp;
-      if (ageMs < hitStopMs) return;
+      if (ageMs < castLeadMs) {
+        for (let i = 0; i < BURST_COUNT; i++) {
+          burstDummy.position.set(ARENA_X, -20, 0);
+          burstDummy.scale.setScalar(0.001);
+          burstDummy.updateMatrix();
+          meshRef.current.setMatrixAt(i, burstDummy.matrix);
+        }
+        meshRef.current.instanceMatrix.needsUpdate = true;
+        return;
+      }
+      if (hitStopMs > 0 && ageMs < castLeadMs + hitStopMs) return;
     }
-    const dt = Math.min(delta, 0.05);
+    const dt = Math.min(delta, 0.05) * (battleSpeed === 2 ? 1.6 : 1.0);
     const arr = particlesRef.current;
     for (let i = 0; i < BURST_COUNT; i++) {
       const p = arr[i];
@@ -898,10 +1204,462 @@ function BattleVfxBurst({
   );
 }
 
+// ============================================================================
+// LEVEL-4 SIGNATURE SKILL PIXEL PARTICLE BURSTS (Zero-GC 72-Particle InstancedMesh)
+// Falling Meteor Embers · Radial Holy Pillars · Emerald Arrow Trails
+// Steel Cyclone Vortex · Shadow-Crimson Flurry · Emerald-Gold Heal Ribbons
+// ============================================================================
+
+const ULT_PARTICLE_COUNT = 72;
+const ultDummy = new THREE.Object3D();
+const ultColorTmp = new THREE.Color();
+const backdropTintTmp = new THREE.Color();
+const backdropDimColor = new THREE.Color('#2c3a6b');
+const backdropWhiteColor = new THREE.Color('#ffffff');
+
+interface UltParticle {
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vy: number;
+  vz: number;
+  sx: number;
+  sy: number;
+  sz: number;
+  rotY: number;
+  rotZ: number;
+  delay: number;
+  life: number;
+  maxLife: number;
+  gravity: number;
+  orbitRadius: number;
+  orbitAngle: number;
+  orbitSpeed: number;
+  anchorX: number;
+  anchorZ: number;
+  mode: 'ballistic' | 'vortex' | 'pillar' | 'streak';
+}
+
+function UltimateSkillParticles({
+  battle,
+  party,
+  battleSpeed = 1,
+  isPortrait,
+  paused,
+}: {
+  battle: BattleState;
+  party: HeroMember[];
+  battleSpeed?: 1 | 2;
+  isPortrait: boolean;
+  paused: boolean;
+}) {
+  const meshRef = useRef<THREE.InstancedMesh>(null);
+  const lastVfxIdRef = useRef(0);
+  const startMsRef = useRef(0);
+  const activeRef = useRef(false);
+  const particlesRef = useRef<UltParticle[]>(
+    Array.from({length: ULT_PARTICLE_COUNT}, () => ({
+      x: ARENA_X,
+      y: -25,
+      z: 0,
+      vx: 0,
+      vy: 0,
+      vz: 0,
+      sx: 0.25,
+      sy: 0.25,
+      sz: 0.25,
+      rotY: 0,
+      rotZ: 0,
+      delay: 0,
+      life: 0,
+      maxLife: 0.8,
+      gravity: 0,
+      orbitRadius: 1,
+      orbitAngle: 0,
+      orbitSpeed: 6,
+      anchorX: ARENA_X,
+      anchorZ: 0,
+      mode: 'ballistic',
+    })),
+  );
+
+  useEffect(() => {
+    const mesh = meshRef.current;
+    const vfx = battle.vfx;
+    if (!mesh || !vfx || vfx.id === lastVfxIdRef.current) return;
+    lastVfxIdRef.current = vfx.id;
+
+    if (!vfx.isUltimate || !vfx.skillId) {
+      activeRef.current = false;
+      for (let i = 0; i < ULT_PARTICLE_COUNT; i++) {
+        ultDummy.position.set(ARENA_X, -25, 0);
+        ultDummy.scale.setScalar(0.001);
+        ultDummy.updateMatrix();
+        mesh.setMatrixAt(i, ultDummy.matrix);
+      }
+      mesh.instanceMatrix.needsUpdate = true;
+      return;
+    }
+
+    activeRef.current = true;
+    startMsRef.current = vfx.timestamp;
+    const skId = vfx.skillId;
+    const actorSlot = getHeroSlot(vfx.actorIndex, isPortrait);
+    const enemyCenterX = ARENA_X + (isPortrait ? 1.75 : 2.95);
+    const heroCenterX = ARENA_X - (isPortrait ? 2.35 : 3.85);
+    const singleEnemySlot =
+      typeof vfx.targetIndex === 'number' && vfx.targetSide === 'enemy'
+        ? getEnemySlot(vfx.targetIndex, battle.enemies.length, isPortrait)
+        : [enemyCenterX, 0, 0];
+
+    const livingHeroSlots = party
+      .map((h, i) => (h.hp > 0 ? getHeroSlot(i, isPortrait) : null))
+      .filter(Boolean) as Array<[number, number, number]>;
+    const enemySlots = battle.enemies.map((_, i) =>
+      getEnemySlot(i, battle.enemies.length, isPortrait),
+    );
+
+    const arr = particlesRef.current;
+    for (let i = 0; i < ULT_PARTICLE_COUNT; i++) {
+      const p = arr[i];
+      const u = i / ULT_PARTICLE_COUNT;
+
+      if (skId === 'meteor_storm') {
+        // FALLING METEOR EMBERS: diagonal blazing streaks + bouncing molten embers!
+        const target = enemySlots[i % Math.max(1, enemySlots.length)] ?? [
+          enemyCenterX,
+          0,
+          0,
+        ];
+        const isBoulder = i < 24;
+        const spreadX = (Math.random() - 0.5) * 3.8;
+        const spreadZ = (Math.random() - 0.5) * 4.4;
+        p.mode = 'ballistic';
+        p.x = target[0] - 4.6 + spreadX;
+        p.y = (isBoulder ? 8.2 : 6.2) + Math.random() * 4.6;
+        p.z = target[2] + spreadZ;
+        p.vx = 5.4 + Math.random() * 2.8;
+        p.vy = -(9.5 + Math.random() * 4.5);
+        p.vz = (Math.random() - 0.5) * 1.4;
+        p.sx = isBoulder ? 0.36 : 0.18;
+        p.sy = isBoulder ? 0.44 : 0.24;
+        p.sz = isBoulder ? 0.36 : 0.18;
+        p.rotY = Math.random() * Math.PI;
+        p.rotZ = -0.52;
+        p.delay = (i % 12) * 0.028;
+        p.maxLife = 0.85 + Math.random() * 0.35;
+        p.life = p.maxLife;
+        p.gravity = 5.2;
+        const col =
+          i % 4 === 0
+            ? '#ffffff'
+            : i % 4 === 1
+              ? '#fde047'
+              : i % 4 === 2
+                ? '#fb923c'
+                : '#ef4444';
+        ultColorTmp.set(col).multiplyScalar(1.7);
+      } else if (skId === 'divine_bastion') {
+        // RADIAL HOLY PILLARS: golden/ivory/sky-blue light motes spiraling up around the party!
+        const slot =
+          livingHeroSlots[i % Math.max(1, livingHeroSlots.length)] ?? [
+            heroCenterX,
+            0,
+            0,
+          ];
+        const isBeam = i < 28;
+        p.mode = 'pillar';
+        p.anchorX = slot[0];
+        p.anchorZ = slot[2];
+        p.orbitRadius = isBeam ? 0.45 + (i % 3) * 0.35 : 1.15 + Math.random() * 1.4;
+        p.orbitAngle = u * Math.PI * 10;
+        p.orbitSpeed = isBeam ? 4.2 : -3.2;
+        p.x = p.anchorX + Math.cos(p.orbitAngle) * p.orbitRadius;
+        p.y = isBeam ? 0.2 + (i % 7) * 0.65 : 0.15 + Math.random() * 0.6;
+        p.z = p.anchorZ + Math.sin(p.orbitAngle) * p.orbitRadius * 0.8;
+        p.vx = 0;
+        p.vy = isBeam ? 4.4 + Math.random() * 2.4 : 2.8 + Math.random() * 2.2;
+        p.vz = 0;
+        p.sx = isBeam ? 0.14 : 0.22;
+        p.sy = isBeam ? 0.72 : 0.22;
+        p.sz = isBeam ? 0.14 : 0.22;
+        p.rotY = 0;
+        p.rotZ = 0;
+        p.delay = (i % 10) * 0.025;
+        p.maxLife = 0.85 + Math.random() * 0.3;
+        p.life = p.maxLife;
+        p.gravity = 0;
+        const col =
+          i % 3 === 0 ? '#ffffff' : i % 3 === 1 ? '#fde047' : '#60a5fa';
+        ultColorTmp.set(col).multiplyScalar(1.75);
+      } else if (skId === 'mass_heal') {
+        // MASS HEAL: twin ascending emerald-and-gold pixel blessing ribbons around all allies!
+        const slot =
+          livingHeroSlots[i % Math.max(1, livingHeroSlots.length)] ?? [
+            heroCenterX,
+            0,
+            0,
+          ];
+        p.mode = 'pillar';
+        p.anchorX = slot[0];
+        p.anchorZ = slot[2];
+        p.orbitRadius = 0.55 + (i % 5) * 0.24;
+        p.orbitAngle = u * Math.PI * 12;
+        p.orbitSpeed = i % 2 === 0 ? 5.2 : -4.4;
+        p.x = p.anchorX + Math.cos(p.orbitAngle) * p.orbitRadius;
+        p.y = 0.15 + (i % 6) * 0.28;
+        p.z = p.anchorZ + Math.sin(p.orbitAngle) * p.orbitRadius * 0.75;
+        p.vx = 0;
+        p.vy = 3.2 + Math.random() * 2.6;
+        p.vz = 0;
+        p.sx = 0.2;
+        p.sy = 0.2;
+        p.sz = 0.2;
+        p.rotY = 0;
+        p.rotZ = Math.PI / 4;
+        p.delay = (i % 12) * 0.025;
+        p.maxLife = 0.88 + Math.random() * 0.25;
+        p.life = p.maxLife;
+        p.gravity = 0;
+        const col =
+          i % 3 === 0 ? '#4ade80' : i % 3 === 1 ? '#bbf7d0' : '#fde047';
+        ultColorTmp.set(col).multiplyScalar(1.7);
+      } else if (skId === 'piercing_gale') {
+        // EMERALD ARROW TRAILS & FROST SHARDS: zipping emerald streaks from Ranger to every foe!
+        const target = enemySlots[i % Math.max(1, enemySlots.length)] ?? [
+          enemyCenterX,
+          0,
+          0,
+        ];
+        const isArrowTrail = i < 42;
+        p.mode = isArrowTrail ? 'streak' : 'ballistic';
+        if (isArrowTrail) {
+          const laneY = 1.05 + (i % 7) * 0.28;
+          p.x = actorSlot[0] + 0.8 + (i % 4) * 0.45;
+          p.y = laneY;
+          p.z = actorSlot[2] + (Math.random() - 0.5) * 1.1;
+          const dx = target[0] - p.x;
+          const dz = target[2] - p.z;
+          const dist = Math.max(1, Math.hypot(dx, dz));
+          const spd = 17.5 + Math.random() * 6.5;
+          p.vx = (dx / dist) * spd;
+          p.vy = (Math.random() - 0.5) * 1.1;
+          p.vz = (dz / dist) * spd;
+          p.sx = 0.78;
+          p.sy = 0.13;
+          p.sz = 0.13;
+          p.rotY = -Math.atan2(dz, dx);
+          p.rotZ = 0;
+          p.delay = (i % 14) * 0.022;
+          p.maxLife = 0.44 + Math.random() * 0.16;
+          p.gravity = 0;
+        } else {
+          // Crystalline emerald/cyan impact shatter sparks around enemies
+          const ang = Math.random() * Math.PI * 2;
+          const spd = 3.2 + Math.random() * 4.4;
+          p.x = target[0] + (Math.random() - 0.5) * 0.9;
+          p.y = 1.3 + Math.random() * 1.6;
+          p.z = target[2] + (Math.random() - 0.5) * 0.9;
+          p.vx = Math.cos(ang) * spd;
+          p.vy = 2.0 + Math.random() * 3.4;
+          p.vz = Math.sin(ang) * spd;
+          p.sx = 0.22;
+          p.sy = 0.3;
+          p.sz = 0.22;
+          p.rotY = Math.random() * Math.PI;
+          p.rotZ = Math.random() * Math.PI;
+          p.delay = 0.18 + (i % 8) * 0.024;
+          p.maxLife = 0.65 + Math.random() * 0.22;
+          p.gravity = 5.4;
+        }
+        p.life = p.maxLife;
+        const col =
+          i % 3 === 0 ? '#34d399' : i % 3 === 1 ? '#a7f3d0' : '#38bdf8';
+        ultColorTmp.set(col).multiplyScalar(1.7);
+      } else if (skId === 'whirlwind') {
+        // WHIRLWIND: expanding steel-and-amber cyclone vortex tearing across all enemies!
+        p.mode = 'vortex';
+        p.anchorX = enemyCenterX;
+        p.anchorZ = 0;
+        p.orbitRadius = 0.9 + (i % 9) * 0.44;
+        p.orbitAngle = u * Math.PI * 10;
+        p.orbitSpeed = 12.5 + (i % 4) * 2.2;
+        p.x = p.anchorX + Math.cos(p.orbitAngle) * p.orbitRadius;
+        p.y = 0.35 + (i % 10) * 0.34;
+        p.z = p.anchorZ + Math.sin(p.orbitAngle) * p.orbitRadius;
+        p.vx = 0;
+        p.vy = 1.6 + Math.random() * 1.9;
+        p.vz = 0;
+        p.sx = 0.56;
+        p.sy = 0.14;
+        p.sz = 0.18;
+        p.rotY = -p.orbitAngle;
+        p.rotZ = 0.18;
+        p.delay = (i % 10) * 0.022;
+        p.maxLife = 0.78 + Math.random() * 0.22;
+        p.life = p.maxLife;
+        p.gravity = 0;
+        const col =
+          i % 3 === 0 ? '#ffffff' : i % 3 === 1 ? '#fb923c' : '#93c5fd';
+        ultColorTmp.set(col).multiplyScalar(1.7);
+      } else {
+        // EVISCERATE: criss-crossing crimson & violet shadow slash streaks bursting through target!
+        const diagSign = i % 2 === 0 ? 1 : -1;
+        const isSlash = i < 40;
+        p.mode = isSlash ? 'streak' : 'ballistic';
+        if (isSlash) {
+          p.x = singleEnemySlot[0] - diagSign * 2.6;
+          p.y = 1.45 + (i % 5 - 2) * 0.35 - diagSign * 1.1;
+          p.z = singleEnemySlot[2] + (Math.random() - 0.5) * 0.65;
+          p.vx = diagSign * (14.5 + Math.random() * 5.0);
+          p.vy = diagSign * (5.6 + Math.random() * 2.4);
+          p.vz = (Math.random() - 0.5) * 1.2;
+          p.sx = 0.82;
+          p.sy = 0.12;
+          p.sz = 0.14;
+          p.rotY = 0;
+          p.rotZ = diagSign * 0.42;
+          p.delay = (i % 8) * 0.036;
+          p.maxLife = 0.34 + Math.random() * 0.12;
+          p.gravity = 0;
+        } else {
+          const ang = Math.random() * Math.PI * 2;
+          const spd = 3.8 + Math.random() * 5.2;
+          p.x = singleEnemySlot[0] + (Math.random() - 0.5) * 0.5;
+          p.y = 1.45 + (Math.random() - 0.5) * 0.9;
+          p.z = singleEnemySlot[2] + (Math.random() - 0.5) * 0.5;
+          p.vx = Math.cos(ang) * spd;
+          p.vy = 1.8 + Math.random() * 3.8;
+          p.vz = Math.sin(ang) * spd;
+          p.sx = 0.22;
+          p.sy = 0.22;
+          p.sz = 0.22;
+          p.rotY = Math.random() * Math.PI;
+          p.rotZ = Math.random() * Math.PI;
+          p.delay = 0.12 + (i % 6) * 0.03;
+          p.maxLife = 0.62 + Math.random() * 0.22;
+          p.gravity = 5.2;
+        }
+        p.life = p.maxLife;
+        const col =
+          i % 3 === 0 ? '#e879f9' : i % 3 === 1 ? '#f43f5e' : '#ffffff';
+        ultColorTmp.set(col).multiplyScalar(1.75);
+      }
+
+      mesh.setColorAt(i, ultColorTmp);
+    }
+    if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+  }, [battle.vfx, battle.enemies, party, isPortrait]);
+
+  useFrame((_, delta) => {
+    const mesh = meshRef.current;
+    if (paused || !mesh || !activeRef.current) return;
+    const vfx = battle.vfx;
+    const speedScale = battleSpeed === 2 ? 1.65 : 1.0;
+    const cutInMs = vfx?.cutInDurationMs ?? 0;
+    const castLeadMs = cutInMs * 0.34;
+    const rawAgeMs = vfx ? performance.now() - startMsRef.current : 99000;
+
+    if (rawAgeMs < castLeadMs) {
+      for (let i = 0; i < ULT_PARTICLE_COUNT; i++) {
+        ultDummy.position.set(ARENA_X, -25, 0);
+        ultDummy.scale.setScalar(0.001);
+        ultDummy.updateMatrix();
+        mesh.setMatrixAt(i, ultDummy.matrix);
+      }
+      mesh.instanceMatrix.needsUpdate = true;
+      return;
+    }
+
+    const hitStopMs = vfx?.hitStopMs ?? 0;
+    const impactStopAt = cutInMs * 0.52;
+    if (
+      hitStopMs > 0 &&
+      rawAgeMs >= impactStopAt &&
+      rawAgeMs < impactStopAt + hitStopMs
+    ) {
+      return;
+    }
+
+    const dt = Math.min(delta, 0.05) * speedScale;
+    const arr = particlesRef.current;
+    let anyAlive = false;
+
+    for (let i = 0; i < ULT_PARTICLE_COUNT; i++) {
+      const p = arr[i];
+      if (p.delay > 0) {
+        p.delay = Math.max(0, p.delay - dt);
+        ultDummy.position.set(ARENA_X, -25, 0);
+        ultDummy.scale.setScalar(0.001);
+        ultDummy.updateMatrix();
+        mesh.setMatrixAt(i, ultDummy.matrix);
+        anyAlive = true;
+        continue;
+      }
+      if (p.life > 0) {
+        anyAlive = true;
+        p.life = Math.max(0, p.life - dt);
+        const ratio = p.life / Math.max(0.01, p.maxLife);
+
+        if (p.mode === 'vortex' || p.mode === 'pillar') {
+          p.orbitAngle += p.orbitSpeed * dt;
+          if (p.mode === 'vortex') {
+            p.orbitRadius += dt * 1.45;
+          }
+          p.x = p.anchorX + Math.cos(p.orbitAngle) * p.orbitRadius;
+          p.z =
+            p.anchorZ +
+            Math.sin(p.orbitAngle) *
+              p.orbitRadius *
+              (p.mode === 'pillar' ? 0.8 : 1.0);
+          p.y += p.vy * dt;
+          p.rotY = -p.orbitAngle;
+        } else {
+          p.x += p.vx * dt;
+          p.y += p.vy * dt;
+          p.z += p.vz * dt;
+          p.vy -= p.gravity * dt;
+          // Bounce falling meteor embers briskly off the stone battle platform!
+          if (p.mode === 'ballistic' && p.y < 0.14 && p.vy < 0) {
+            p.y = 0.14;
+            p.vy = -p.vy * 0.42;
+            p.vx *= 0.65;
+            p.vz *= 0.65;
+          }
+        }
+
+        const fadeScale =
+          ratio < 0.25 ? ratio / 0.25 : ratio > 0.88 ? (1 - ratio) / 0.12 : 1.0;
+        const sc = Math.max(0.001, fadeScale);
+        ultDummy.position.set(p.x, Math.max(0.08, p.y), p.z);
+        ultDummy.rotation.set(0, p.rotY, p.rotZ);
+        ultDummy.scale.set(p.sx * sc, p.sy * sc, p.sz * sc);
+      } else {
+        ultDummy.position.set(ARENA_X, -25, 0);
+        ultDummy.scale.setScalar(0.001);
+      }
+      ultDummy.updateMatrix();
+      mesh.setMatrixAt(i, ultDummy.matrix);
+    }
+
+    mesh.instanceMatrix.needsUpdate = true;
+    if (!anyAlive) activeRef.current = false;
+  });
+
+  return (
+    <instancedMesh ref={meshRef} args={[undefined, undefined, ULT_PARTICLE_COUNT]}>
+      <boxGeometry args={[1, 1, 1]} />
+      <meshBasicMaterial color="#ffffff" toneMapped={false} />
+    </instancedMesh>
+  );
+}
+
 /**
  * Region-Matched Layered Pixel-Art Parallax Backdrop behind the 3D Battle Arena.
  * Fills the entire portrait & landscape skyline with crisp NearestFilter pixel-art skies,
- * drifting clouds/moonlit fog/glowing ash haze, distant silhouettes, and mid-ground ridges.
+ * drifting clouds/moonlit fog/glowing ash haze, distant silhouettes, and mid-ground ridges,
+ * and smoothly dims during Level-4 Signature Skill cut-ins.
  */
 function BattleParallaxBackdrop({
   battle,
@@ -917,10 +1675,26 @@ function BattleParallaxBackdrop({
     battle.isOcean,
   );
   const backdrop = useMemo(() => getBattleBackdropSet(theme), [theme]);
+  const backdropGroupRef = useRef<THREE.Group>(null);
+
+  // Dispose transient battle parallax backdrop CanvasTextures, geometries & materials on unmount or biome switch
+  useEffect(() => {
+    const grp = backdropGroupRef.current;
+    return () => {
+      disposeBattleBackdropSet(theme);
+      disposeTransientObjectTree(grp);
+    };
+  }, [theme]);
+
   const cloudMeshRef = useRef<THREE.Mesh>(null);
   const farMeshRef = useRef<THREE.Mesh>(null);
   const midMeshRef = useRef<THREE.Mesh>(null);
   const mistMeshRef = useRef<THREE.Mesh>(null);
+  const skyMatRef = useRef<THREE.MeshBasicMaterial>(null);
+  const cloudMatRef = useRef<THREE.MeshBasicMaterial>(null);
+  const farMatRef = useRef<THREE.MeshBasicMaterial>(null);
+  const midMatRef = useRef<THREE.MeshBasicMaterial>(null);
+  const mistMatRef = useRef<THREE.MeshBasicMaterial>(null);
 
   useFrame(({clock, camera}, delta) => {
     if (paused) return;
@@ -948,24 +1722,36 @@ function BattleParallaxBackdrop({
     if (mistMeshRef.current) {
       mistMeshRef.current.position.x = (camDx + idleSway) * 0.56;
     }
+
+    // Dim the parallax sky & silhouettes dramatically during Level-4 Signature Skill cut-ins
+    const dim = computeUltimateDimFactor(battle.vfx);
+    backdropTintTmp.copy(backdropWhiteColor).lerp(backdropDimColor, dim * 0.85);
+    const tintBlend = Math.min(1, dt * 14);
+    if (skyMatRef.current) skyMatRef.current.color.lerp(backdropTintTmp, tintBlend);
+    if (cloudMatRef.current) cloudMatRef.current.color.lerp(backdropTintTmp, tintBlend);
+    if (farMatRef.current) farMatRef.current.color.lerp(backdropTintTmp, tintBlend);
+    if (midMatRef.current) midMatRef.current.color.lerp(backdropTintTmp, tintBlend);
+    if (mistMatRef.current) mistMatRef.current.color.lerp(backdropTintTmp, tintBlend);
   });
 
   return (
-    <group position={[0, 0, 0]}>
-      {/* Layer 0: Far 16-bit Dithered Sky Curtain (tall enough to cover top third on 9:20 portrait screens!) */}
-      <mesh position={[0, 25, -56]}>
-        <planeGeometry args={[156, 62]} />
+    <group ref={backdropGroupRef} position={[0, 0, 0]}>
+      {/* Layer 0: Ultrawide-Seamless 16-bit Dithered Sky Curtain (extends past 32:9 frustum with zero left/right edges) */}
+      <mesh position={BATTLE_BACKDROP_LAYOUT.sky.position}>
+        <planeGeometry args={BATTLE_BACKDROP_LAYOUT.sky.size} />
         <meshBasicMaterial
+          ref={skyMatRef}
           map={backdrop.skyTex}
           fog={false}
           depthWrite={false}
         />
       </mesh>
 
-      {/* Layer 1: Soft Drifting Pixel Clouds / Moonlit Fog Ribbons / Glowing Volcanic Ash Plumes */}
-      <mesh ref={cloudMeshRef} position={[0, 21.5, -44]}>
-        <planeGeometry args={[126, 36]} />
+      {/* Layer 1: Ultrawide Drifting Pixel Clouds / Moonlit Fog Ribbons / Glowing Volcanic Ash Plumes */}
+      <mesh ref={cloudMeshRef} position={BATTLE_BACKDROP_LAYOUT.clouds.position}>
+        <planeGeometry args={BATTLE_BACKDROP_LAYOUT.clouds.size} />
         <meshBasicMaterial
+          ref={cloudMatRef}
           map={backdrop.cloudTex}
           transparent
           opacity={backdrop.cloudOpacity}
@@ -974,10 +1760,11 @@ function BattleParallaxBackdrop({
         />
       </mesh>
 
-      {/* Layer 2: Distant Misty Pine Ridges / Ruined Stone Arches / Jagged Volcanic Peaks */}
-      <mesh ref={farMeshRef} position={[0, 12.2, -32]}>
-        <planeGeometry args={[98, 28]} />
+      {/* Layer 2: Ultrawide Distant Misty Pine Ridges / Ruined Stone Arches / Jagged Volcanic Peaks */}
+      <mesh ref={farMeshRef} position={BATTLE_BACKDROP_LAYOUT.farRidge.position}>
+        <planeGeometry args={BATTLE_BACKDROP_LAYOUT.farRidge.size} />
         <meshBasicMaterial
+          ref={farMatRef}
           map={backdrop.farRidgeTex}
           alphaTest={0.08}
           transparent
@@ -986,10 +1773,11 @@ function BattleParallaxBackdrop({
         />
       </mesh>
 
-      {/* Layer 3: Mid-Ground Scenic Silhouette Ridge bridging into 3D Arena Props */}
-      <mesh ref={midMeshRef} position={[0, 7.2, -20.5]}>
-        <planeGeometry args={[68, 19]} />
+      {/* Layer 3: Ultrawide Mid-Ground Scenic Silhouette Ridge matching foreground tree pixel density */}
+      <mesh ref={midMeshRef} position={BATTLE_BACKDROP_LAYOUT.midRidge.position}>
+        <planeGeometry args={BATTLE_BACKDROP_LAYOUT.midRidge.size} />
         <meshBasicMaterial
+          ref={midMatRef}
           map={backdrop.midRidgeTex}
           alphaTest={0.08}
           transparent
@@ -998,10 +1786,11 @@ function BattleParallaxBackdrop({
         />
       </mesh>
 
-      {/* Layer 4: Low Drifting Ground Mist / Moonlit Fog / Glowing Amber Ash Haze */}
-      <mesh ref={mistMeshRef} position={[0, 3.0, -15.2]}>
-        <planeGeometry args={[54, 9.5]} />
+      {/* Layer 4: Ultrawide Low Drifting Ground Mist / Moonlit Fog / Glowing Amber Ash Haze */}
+      <mesh ref={mistMeshRef} position={BATTLE_BACKDROP_LAYOUT.mist.position}>
+        <planeGeometry args={BATTLE_BACKDROP_LAYOUT.mist.size} />
         <meshBasicMaterial
+          ref={mistMatRef}
           map={backdrop.mistTex}
           transparent
           opacity={backdrop.mistOpacity}
@@ -1013,28 +1802,160 @@ function BattleParallaxBackdrop({
   );
 }
 
+/**
+ * Pulsing crimson/amber Boss Charge Telegraph aura around a Shrine Boss charging
+ * its party-wide special attack. Immediately disappears when Shield Break disrupts
+ * the charge (`enemy.chargingSpecial` becomes false).
+ */
+function BossChargeTelegraphAura({
+  scale,
+  paused,
+}: {
+  scale: number;
+  paused: boolean;
+}) {
+  const ringRef = useRef<THREE.Mesh>(null);
+  const outerRingRef = useRef<THREE.Mesh>(null);
+  const shellRef = useRef<THREE.Mesh>(null);
+
+  useFrame(({clock}) => {
+    if (paused) return;
+    const t = clock.getElapsedTime();
+    const pulse = 1 + Math.sin(t * 7.5) * 0.1;
+    if (ringRef.current) {
+      ringRef.current.scale.set(pulse, pulse, 1);
+      ringRef.current.rotation.z = t * 1.8;
+    }
+    if (outerRingRef.current) {
+      const wave = (t * 1.65) % 1;
+      const sc = 0.92 + wave * 0.68;
+      outerRingRef.current.scale.set(sc, sc, 1);
+      outerRingRef.current.rotation.z = -t * 1.4;
+    }
+    if (shellRef.current) {
+      shellRef.current.rotation.y = t * 2.1;
+      shellRef.current.rotation.x = Math.sin(t * 3.0) * 0.22;
+      const s = 0.96 + Math.sin(t * 8.5) * 0.08;
+      shellRef.current.scale.setScalar(s);
+    }
+  });
+
+  return (
+    <group>
+      <mesh
+        ref={ringRef}
+        position={[0, 0.08, 0]}
+        rotation={[-Math.PI / 2, 0, 0]}>
+        <ringGeometry args={[1.15 * scale, 1.54 * scale, 24]} />
+        <meshBasicMaterial
+          color="#f97316"
+          toneMapped={false}
+          side={THREE.DoubleSide}
+        />
+      </mesh>
+      <mesh
+        ref={outerRingRef}
+        position={[0, 0.07, 0]}
+        rotation={[-Math.PI / 2, 0, 0]}>
+        <ringGeometry args={[1.45 * scale, 1.66 * scale, 24]} />
+        <meshBasicMaterial
+          color="#fde047"
+          toneMapped={false}
+          transparent
+          opacity={0.72}
+          side={THREE.DoubleSide}
+          depthWrite={false}
+        />
+      </mesh>
+      <mesh ref={shellRef} position={[0, 1.35 * scale, 0]}>
+        <icosahedronGeometry args={[1.05 * scale, 1]} />
+        <meshStandardMaterial
+          color="#ef4444"
+          emissive="#f97316"
+          emissiveIntensity={1.95}
+          toneMapped={false}
+          transparent
+          opacity={0.34}
+          wireframe
+        />
+      </mesh>
+    </group>
+  );
+}
+
+/**
+ * Crisp amber-gold ground vulnerability ring beneath a Shield Broken enemy
+ * signaling its active 1.35x damage & 1-turn stun tactical window.
+ */
+function BrokenVulnerabilityRing({
+  scale,
+  paused,
+}: {
+  scale: number;
+  paused: boolean;
+}) {
+  const ringRef = useRef<THREE.Mesh>(null);
+  useFrame(({clock}) => {
+    if (paused || !ringRef.current) return;
+    const t = clock.getElapsedTime();
+    const s = 0.96 + Math.sin(t * 6.5) * 0.07;
+    ringRef.current.scale.set(s, s, 1);
+    ringRef.current.rotation.z = -t * 1.4;
+  });
+
+  return (
+    <mesh
+      ref={ringRef}
+      position={[0, 0.07, 0]}
+      rotation={[-Math.PI / 2, 0, 0]}>
+      <ringGeometry args={[0.92 * scale, 1.24 * scale, 16]} />
+      <meshBasicMaterial
+        color="#fde047"
+        toneMapped={false}
+        transparent
+        opacity={0.82}
+        side={THREE.DoubleSide}
+        depthWrite={false}
+      />
+    </mesh>
+  );
+}
+
 export function BattleArena3D({
   party,
   battle,
   battleSpeed = 1,
+  highlightedEnemyIdx = null,
   showLabels,
   paused,
   enemyPlateElsRef,
   vfxFloatElRef,
   onSelectEnemy,
+  onHoverEnemy,
 }: {
   party: HeroMember[];
   battle: BattleState;
   battleSpeed?: 1 | 2;
+  highlightedEnemyIdx?: number | null;
   showLabels: boolean;
   paused: boolean;
   enemyPlateElsRef: MutableRefObject<Array<HTMLButtonElement | null>>;
   vfxFloatElRef: MutableRefObject<HTMLDivElement | null>;
   onSelectEnemy: (index: number) => void;
+  onHoverEnemy?: (index: number | null) => void;
 }) {
+  const arenaRootRef = useRef<THREE.Group>(null);
   const size = useThree((s) => s.size);
   const isPortrait = size.width < size.height;
   const heroRefs = useRef<Array<THREE.Group | null>>([null, null, null, null]);
+
+  // Explicitly dispose all transient battle stage geometries, materials & transient textures on unmount
+  useEffect(() => {
+    const root = arenaRootRef.current;
+    return () => {
+      disposeTransientObjectTree(root);
+    };
+  }, []);
   const enemyRefs = useRef<Array<THREE.Group | null>>([null, null, null]);
   const [hitFlashOn, setHitFlashOn] = useState(false);
   const [swingActive, setSwingActive] = useState(false);
@@ -1042,6 +1963,7 @@ export function BattleArena3D({
 
   // Crisp timed step-forward/weapon-swing, hit-flash & fading floating numbers at 1x and 2x speed
   const vfxId = battle.vfx?.id ?? 0;
+  const vfxCutInMs = battle.vfx?.isUltimate ? (battle.vfx.cutInDurationMs ?? 0) : 0;
   useEffect(() => {
     if (!vfxId) {
       setHitFlashOn(false);
@@ -1050,25 +1972,36 @@ export function BattleArena3D({
       return;
     }
     setSwingActive(true);
-    setHitFlashOn(true);
-    setFloatStage('show');
     const stopPad = battle.vfx?.hitStopMs ?? 0;
-    const flashMs = (battleSpeed === 2 ? 170 : 280) + stopPad;
-    const swingMs = (battleSpeed === 2 ? 320 : 540) + stopPad;
-    const fadeStartMs = (battleSpeed === 2 ? 270 : 520) + stopPad;
-    const endMs = (battleSpeed === 2 ? 410 : 800) + stopPad;
+    const impactLeadMs = vfxCutInMs > 0 ? Math.round(vfxCutInMs * 0.48) : 0;
+    const flashMs = impactLeadMs + (battleSpeed === 2 ? 170 : 280) + stopPad;
+    const swingMs = impactLeadMs + (battleSpeed === 2 ? 340 : 580) + stopPad;
+    const fadeStartMs = impactLeadMs + (battleSpeed === 2 ? 290 : 540) + stopPad;
+    const endMs = impactLeadMs + (battleSpeed === 2 ? 430 : 820) + stopPad;
 
-    const t1 = window.setTimeout(() => setHitFlashOn(false), flashMs);
-    const tSwing = window.setTimeout(() => setSwingActive(false), swingMs);
-    const t2 = window.setTimeout(() => setFloatStage('fade'), fadeStartMs);
-    const t3 = window.setTimeout(() => setFloatStage('idle'), endMs);
+    const timers: number[] = [];
+    if (impactLeadMs > 0) {
+      setHitFlashOn(false);
+      setFloatStage('idle');
+      timers.push(
+        window.setTimeout(() => {
+          setHitFlashOn(true);
+          setFloatStage('show');
+        }, impactLeadMs),
+      );
+    } else {
+      setHitFlashOn(true);
+      setFloatStage('show');
+    }
+
+    timers.push(window.setTimeout(() => setHitFlashOn(false), flashMs));
+    timers.push(window.setTimeout(() => setSwingActive(false), swingMs));
+    timers.push(window.setTimeout(() => setFloatStage('fade'), fadeStartMs));
+    timers.push(window.setTimeout(() => setFloatStage('idle'), endMs));
     return () => {
-      window.clearTimeout(t1);
-      window.clearTimeout(tSwing);
-      window.clearTimeout(t2);
-      window.clearTimeout(t3);
+      timers.forEach((id) => window.clearTimeout(id));
     };
-  }, [vfxId, battleSpeed, battle.vfx?.hitStopMs]);
+  }, [vfxId, battleSpeed, battle.vfx?.hitStopMs, vfxCutInMs]);
 
   const currentActor = battle.turnOrder[battle.turnCursor];
   const activeHeroId =
@@ -1093,30 +2026,50 @@ export function BattleArena3D({
     const hitStopMs = vfx?.hitStopMs ?? 0;
     const inHitStop = Boolean(vfx && hitStopMs > 0 && rawAgeMs < hitStopMs);
 
-    if (!paused && !inHitStop) {
-      const speedFactor = battleSpeed === 2 ? 1.55 : 1.0;
-      const elapsed =
-        vfx ? (Math.max(0, rawAgeMs - hitStopMs) / 1000) * speedFactor : 99;
+    const cutInMs = vfx?.isUltimate ? (vfx.cutInDurationMs ?? 0) : 0;
+    const impactLeadMs = cutInMs > 0 ? cutInMs * 0.48 : 0;
+    const inUltHitStop = Boolean(
+      vfx &&
+        hitStopMs > 0 &&
+        rawAgeMs >= impactLeadMs &&
+        rawAgeMs < impactLeadMs + hitStopMs,
+    );
 
-      // 3-beat trapezoid step curve:
-      // 0.00..0.13s = brisk step forward, 0.13..0.44s = hold forward while swinging weapon / casting, 0.44..0.64s = step back
+    if (!paused && !(cutInMs > 0 ? inUltHitStop : inHitStop)) {
+      const speedFactor = battleSpeed === 2 ? 1.55 : 1.0;
+      const elapsed = vfx
+        ? (Math.max(0, rawAgeMs - (rawAgeMs >= impactLeadMs ? hitStopMs : 0)) /
+            1000) *
+          speedFactor
+        : 99;
+      const holdExtraSec = (cutInMs / 1000) * speedFactor * 0.68;
+      const holdEnd = 0.44 + holdExtraSec;
+      const stepTotal = 0.64 + holdExtraSec;
+
+      // 3-beat trapezoid step curve (extended seamlessly during Level-4 Signature Cut-In):
+      // 0.00..0.13s = brisk step forward, 0.13..holdEnd = dramatic cut-in & swing hold, holdEnd..stepTotal = step back
       let heroStepForward = 0;
       let heroStepHop = 0;
       if (elapsed < 0.13) {
         const u = elapsed / 0.13;
         heroStepForward = u;
         heroStepHop = Math.sin(u * Math.PI) * 0.24;
-      } else if (elapsed < 0.44) {
+      } else if (elapsed < holdEnd) {
         heroStepForward = 1;
         heroStepHop = 0;
-      } else if (elapsed < 0.64) {
-        const u = (elapsed - 0.44) / 0.2;
+      } else if (elapsed < stepTotal) {
+        const u = (elapsed - holdEnd) / 0.2;
         heroStepForward = 1 - u;
         heroStepHop = Math.sin(u * Math.PI) * 0.2;
       }
 
+      const postImpactSec =
+        vfx && rawAgeMs >= impactLeadMs
+          ? (Math.max(0, rawAgeMs - impactLeadMs - hitStopMs) / 1000) *
+            speedFactor
+          : 99;
       const recoilPulse =
-        elapsed < 0.36 ? Math.sin((elapsed / 0.36) * Math.PI) : 0;
+        postImpactSec < 0.36 ? Math.sin((postImpactSec / 0.36) * Math.PI) : 0;
 
       party.forEach((hero, i) => {
         const grp = heroRefs.current[i];
@@ -1124,20 +2077,22 @@ export function BattleArena3D({
         const base = getHeroSlot(i, portraitNow);
         const isTurn = hero.id === activeHeroId && hero.hp > 0;
         const isActing =
-          vfx?.actorSide === 'hero' && vfx.actorIndex === i && elapsed < 0.64;
+          vfx?.actorSide === 'hero' &&
+          vfx.actorIndex === i &&
+          elapsed < stepTotal;
         const isHit =
           vfx?.targetSide === 'hero' &&
           (vfx.targetIndex === i || vfx.targetIndex === 'all') &&
           vfx.kind !== 'heal' &&
           vfx.kind !== 'buff' &&
-          elapsed < 0.36;
+          postImpactSec < 0.36;
 
         const stepDist = portraitNow
           ? vfx?.kind === 'melee'
-            ? 1.45
+            ? 1.65
             : 0.95
           : vfx?.kind === 'melee'
-            ? 2.15
+            ? 2.45
             : 1.45;
         const targetX =
           base[0] +
@@ -1159,7 +2114,7 @@ export function BattleArena3D({
         const isHit =
           vfx?.targetSide === 'enemy' &&
           (vfx.targetIndex === i || vfx.targetIndex === 'all') &&
-          elapsed < 0.36;
+          postImpactSec < 0.36;
 
         const enemyLunge =
           elapsed < 0.48 ? Math.sin((elapsed / 0.48) * Math.PI) : 0;
@@ -1397,16 +2352,87 @@ export function BattleArena3D({
   const isOceanBattle = Boolean(battle.isOcean || battle.battleBiome === 'ocean');
   const isFrostBattle = battle.battleBiome === 'frostpeak';
   const isAtollBattle = battle.battleBiome === 'atoll';
+
+  // Proportional low-frequency flagstone repeat (3x3) on the ~20-31m dungeon battle platform
+  // (shared base dungeon textures are 1x1 for 6m cells in DungeonEnvironment)
+  const dungeonArenaFloor = useMemo(() => {
+    if (!battle.dungeonId) return null;
+    const baseTex =
+      battle.dungeonId === 'mossback_hollow'
+        ? worldTex.dungeonMossTex
+        : battle.dungeonId === 'sunken_crypt'
+          ? worldTex.dungeonCryptTex
+          : worldTex.dungeonCalderaTex;
+    const baseBump =
+      battle.dungeonId === 'mossback_hollow'
+        ? worldTex.dungeonMossBump
+        : battle.dungeonId === 'sunken_crypt'
+          ? worldTex.dungeonCryptBump
+          : worldTex.dungeonCalderaBump;
+    const tex = baseTex.clone();
+    tex.wrapS = THREE.RepeatWrapping;
+    tex.wrapT = THREE.RepeatWrapping;
+    tex.repeat.set(3, 3);
+    tex.magFilter = THREE.NearestFilter;
+    tex.minFilter = THREE.NearestFilter;
+    tex.generateMipmaps = false;
+    tex.anisotropy = 1;
+    tex.userData.__transient = true;
+    tex.needsUpdate = true;
+
+    const bump = baseBump.clone();
+    bump.wrapS = THREE.RepeatWrapping;
+    bump.wrapT = THREE.RepeatWrapping;
+    bump.repeat.set(3, 3);
+    bump.magFilter = THREE.NearestFilter;
+    bump.minFilter = THREE.NearestFilter;
+    bump.generateMipmaps = false;
+    bump.anisotropy = 1;
+    bump.userData.__transient = true;
+    bump.needsUpdate = true;
+
+    return {tex, bump};
+  }, [battle.dungeonId, worldTex]);
+
+  useEffect(() => {
+    return () => {
+      dungeonArenaFloor?.tex.dispose();
+      dungeonArenaFloor?.bump.dispose();
+    };
+  }, [dungeonArenaFloor]);
   const arenaTorchLRef = useRef<THREE.PointLight>(null);
   const arenaTorchRRef = useRef<THREE.PointLight>(null);
+  const casterSpotRef = useRef<THREE.PointLight>(null);
 
   useFrame(({clock}) => {
     if (paused) return;
     const t = clock.getElapsedTime();
+    const dim = computeUltimateDimFactor(battle.vfx);
+    const torchMult = 1 - dim * 0.58;
     const fL = 1 + Math.sin(t * 9.5) * 0.16 + Math.cos(t * 15.2) * 0.08;
     const fR = 1 + Math.sin(t * 10.3 + 2.1) * 0.16 + Math.cos(t * 14.1 + 1.1) * 0.08;
-    if (arenaTorchLRef.current) arenaTorchLRef.current.intensity = 22 * fL;
-    if (arenaTorchRRef.current) arenaTorchRRef.current.intensity = 22 * fR;
+    if (arenaTorchLRef.current) {
+      arenaTorchLRef.current.intensity = 22 * fL * torchMult;
+    }
+    if (arenaTorchRRef.current) {
+      arenaTorchRRef.current.intensity = 22 * fR * torchMult;
+    }
+
+    // Dramatic Caster Spotlight illuminating the hero during Level-4 Signature Cut-Ins
+    const spot = casterSpotRef.current;
+    if (spot) {
+      if (dim > 0.01 && battle.vfx?.actorSide === 'hero') {
+        const hGrp = heroRefs.current[battle.vfx.actorIndex];
+        const slot = getHeroSlot(battle.vfx.actorIndex, isPortrait);
+        const hx = (hGrp ? hGrp.position.x : slot[0]) - ARENA_X;
+        const hz = hGrp ? hGrp.position.z : slot[2];
+        spot.position.set(hx + 0.6, 3.3, hz + 1.4);
+        spot.color.set(battle.vfx.color || '#fde047');
+        spot.intensity = dim * 36;
+      } else {
+        spot.intensity = 0;
+      }
+    }
   });
 
   const arenaLightColor =
@@ -1419,7 +2445,7 @@ export function BattleArena3D({
           : '#ffae4d';
 
   return (
-    <group>
+    <group ref={arenaRootRef}>
       {/* Dedicated Region / Ocean / Island / Indoor-Dungeon 3D Battle Diorama Platform */}
       <group position={[ARENA_X, 0, 0]}>
         {/* Region-Matched Layered Pixel-Art Parallax Horizon Backdrop */}
@@ -1442,6 +2468,16 @@ export function BattleArena3D({
           intensity={22}
           distance={16}
           decay={1.45}
+          castShadow={false}
+        />
+        {/* Dramatic Hero Spotlight during Level-4 Signature Cut-In while arena ambient dims */}
+        <pointLight
+          ref={casterSpotRef}
+          position={[-3.2, 3.3, 1.2]}
+          color="#fde047"
+          intensity={0}
+          distance={12}
+          decay={1.4}
           castShadow={false}
         />
 
@@ -1475,23 +2511,11 @@ export function BattleArena3D({
               bumpScale={0.28}
               roughness={0.9}
             />
-          ) : isDungeonBattle ? (
+          ) : isDungeonBattle && dungeonArenaFloor ? (
             <meshStandardMaterial
-              map={
-                battle.dungeonId === 'mossback_hollow'
-                  ? worldTex.dungeonMossTex
-                  : battle.dungeonId === 'sunken_crypt'
-                    ? worldTex.dungeonCryptTex
-                    : worldTex.dungeonCalderaTex
-              }
-              bumpMap={
-                battle.dungeonId === 'mossback_hollow'
-                  ? worldTex.dungeonMossBump
-                  : battle.dungeonId === 'sunken_crypt'
-                    ? worldTex.dungeonCryptBump
-                    : worldTex.dungeonCalderaBump
-              }
-              bumpScale={0.32}
+              map={dungeonArenaFloor.tex}
+              bumpMap={dungeonArenaFloor.bump}
+              bumpScale={0.16}
               roughness={0.92}
             />
           ) : battleRegion === 1 ? (
@@ -1536,12 +2560,8 @@ export function BattleArena3D({
                     ? worldTex.cobbleTex
                     : battleRegion === 4
                       ? worldTex.citadelFloorTex
-                      : isDungeonBattle
-                        ? battle.dungeonId === 'mossback_hollow'
-                          ? worldTex.dungeonMossTex
-                          : battle.dungeonId === 'sunken_crypt'
-                            ? worldTex.dungeonCryptTex
-                            : worldTex.dungeonCalderaTex
+                      : isDungeonBattle && dungeonArenaFloor
+                        ? dungeonArenaFloor.tex
                         : worldTex.ridgeFloorTex
             }
             bumpMap={
@@ -1553,15 +2573,11 @@ export function BattleArena3D({
                     ? worldTex.cobbleBump
                     : battleRegion === 4
                       ? worldTex.citadelBump
-                      : isDungeonBattle
-                        ? battle.dungeonId === 'mossback_hollow'
-                          ? worldTex.dungeonMossBump
-                          : battle.dungeonId === 'sunken_crypt'
-                            ? worldTex.dungeonCryptBump
-                            : worldTex.dungeonCalderaBump
+                      : isDungeonBattle && dungeonArenaFloor
+                        ? dungeonArenaFloor.bump
                         : worldTex.ridgeBump
             }
-            bumpScale={0.32}
+            bumpScale={isDungeonBattle ? 0.16 : 0.32}
             color={
               isOceanBattle
                 ? '#9e7c58'
@@ -1633,11 +2649,13 @@ export function BattleArena3D({
         )}
 
         {[
+          [-15.5, -10.5],
           [-10, -8],
           [-6, -11],
           [0, -12],
           [6, -11],
           [10, -8],
+          [15.5, -10.5],
           [-11, 2],
           [11, 2],
         ].map(([bx, bz], i) => {
@@ -1875,9 +2893,16 @@ export function BattleArena3D({
               swingColor={battle.vfx?.color ?? '#fde047'}
               swingHitStopMs={battle.vfx?.hitStopMs ?? 0}
               swingIsUltimate={Boolean(battle.vfx?.isUltimate)}
+              swingCutInMs={
+                battle.vfx?.isUltimate ? (battle.vfx.cutInDurationMs ?? 0) : 0
+              }
+              battleSpeed={battleSpeed}
               isKnockedOut={visuallyKO}
               isActiveTurn={hero.id === activeHeroId}
               isDefending={hero.defending}
+              hasAegis={hero.defBuffTurns > 0}
+              isLowHp={hero.hp > 0 && hero.hp / Math.max(1, hero.maxHp) < 0.25}
+              inBattle
             />
           </group>
         );
@@ -1907,29 +2932,25 @@ export function BattleArena3D({
               enemyRefs.current[i] = el;
             }}
             position={slot}
+            onPointerOver={(e) => {
+              e.stopPropagation();
+              onHoverEnemy?.(i);
+            }}
+            onPointerOut={(e) => {
+              e.stopPropagation();
+              onHoverEnemy?.(null);
+            }}
             onClick={(e) => {
               e.stopPropagation();
               if (isSelectingEnemy) onSelectEnemy(i);
             }}>
-            {/* Boss Charge Telegraph Crimson/Amber Aura */}
-            {enemy.chargingSpecial && (
-              <group>
-                <mesh position={[0, 0.08, 0]} rotation={[-Math.PI / 2, 0, 0]}>
-                  <ringGeometry args={[1.15 * enemy.scale, 1.5 * enemy.scale, 24]} />
-                  <meshBasicMaterial color="#f97316" side={THREE.DoubleSide} />
-                </mesh>
-                <mesh position={[0, 1.35 * enemy.scale, 0]}>
-                  <icosahedronGeometry args={[1.05 * enemy.scale, 1]} />
-                  <meshStandardMaterial
-                    color="#ef4444"
-                    emissive="#f97316"
-                    emissiveIntensity={1.6}
-                    transparent
-                    opacity={0.28}
-                    wireframe
-                  />
-                </mesh>
-              </group>
+            {/* Boss Charge Telegraph Crimson/Amber Aura (instantly cancels on Shield Break!) */}
+            {enemy.chargingSpecial && enemy.brokenTurns <= 0 && (
+              <BossChargeTelegraphAura scale={enemy.scale} paused={paused} />
+            )}
+            {/* Shield Broken 1.35x Tactical Window Vulnerability Ring */}
+            {enemy.brokenTurns > 0 && (
+              <BrokenVulnerabilityRing scale={enemy.scale} paused={paused} />
             )}
             <MonsterVisual
               archetype={enemy.templateId}
@@ -1940,6 +2961,8 @@ export function BattleArena3D({
               isHit={isHit}
               isAttacking={isAttacking}
               isTargeted={isSelectingEnemy}
+              isHighlighted={highlightedEnemyIdx === i}
+              isBroken={enemy.brokenTurns > 0}
             />
           </group>
         );
@@ -1948,11 +2971,20 @@ export function BattleArena3D({
       <ElementalSpellVfx
         battle={battle}
         party={party}
+        battleSpeed={battleSpeed}
         isPortrait={isPortrait}
         paused={paused}
       />
       <BattleVfxBurst
         battle={battle}
+        battleSpeed={battleSpeed}
+        isPortrait={isPortrait}
+        paused={paused}
+      />
+      <UltimateSkillParticles
+        battle={battle}
+        party={party}
+        battleSpeed={battleSpeed}
         isPortrait={isPortrait}
         paused={paused}
       />

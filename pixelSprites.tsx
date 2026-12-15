@@ -175,6 +175,7 @@ export function getSoftOvalShadowTexture(): THREE.CanvasTexture {
   ctx.restore();
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
+  tex.userData.__allowLinear = true;
   tex.needsUpdate = true;
   cachedOvalShadowTex = tex;
   return tex;
@@ -378,7 +379,11 @@ export interface PixelAnimSet {
   walkA: THREE.CanvasTexture;
   walkB: THREE.CanvasTexture;
   action: THREE.CanvasTexture;
+  kneelA: THREE.CanvasTexture;
+  kneelB: THREE.CanvasTexture;
+  guard: THREE.CanvasTexture;
   portraitUrl: string;
+  actionPortraitUrl: string;
 }
 
 const heroCache = new Map<string, PixelAnimSet>();
@@ -394,7 +399,15 @@ function drawHeroFrame(
     weaponId: string | null;
     armorId: string | null;
     promoted: boolean;
-    frame: 'idleA' | 'idleB' | 'walkA' | 'walkB' | 'action';
+    frame:
+      | 'idleA'
+      | 'idleB'
+      | 'walkA'
+      | 'walkB'
+      | 'action'
+      | 'kneelA'
+      | 'kneelB'
+      | 'guard';
   },
 ) {
   const {classId, skin, tunic, pants, weaponId, armorId, promoted, frame} = opts;
@@ -410,9 +423,18 @@ function drawHeroFrame(
   const hairSh = shadeHex(hair, 0.68);
   const eye = PIXEL_EYE_COLORS[classId];
 
-  // Subtle breathing bob & dynamic stride/lunge offsets inside 28x32 canvas
-  const bob = frame === 'idleB' ? 1 : 0;
-  const ox = frame === 'action' ? 2 : 1;
+  // Subtle breathing bob, low-HP kneeling crouch, braced guard stance, & lunge offsets inside 28x32 canvas
+  const isKneel = frame === 'kneelA' || frame === 'kneelB';
+  const isGuard = frame === 'guard';
+  const bob =
+    frame === 'kneelB'
+      ? 5
+      : frame === 'kneelA'
+        ? 4
+        : frame === 'idleB' || isGuard
+          ? 1
+          : 0;
+  const ox = frame === 'action' ? 2 : isKneel || isGuard ? 0 : 1;
   const oy = bob;
   const sway = frame === 'walkA' || frame === 'action' ? -1 : 0;
   const isAct = frame === 'action';
@@ -480,50 +502,71 @@ function drawHeroFrame(
       B: bootHi,
       v: bootSh,
     };
-    const rows =
-      frame === 'walkA'
+    const rows = isKneel
+      ? [
+          '...................',
+          '...................',
+          '....kLLkk..kLLk....',
+          '...kllLLk..kLLk....',
+          '..kBbkllk..kBbbk...',
+          '..kbbvkkk..kbbvk...',
+          '..kkkkkkk..kkkkk...',
+          '...................',
+        ]
+      : isGuard
         ? [
-            '.....kLLk..kLLk....',
-            '....kLLk....kLLk...',
-            '...kllk......kLLk..',
-            '...kBbk......kBbk..',
-            '..kBbbk......kBbbk.',
-            '..kbbvk.......kbbvk',
-            '..kkkk........kkkkk',
+            '....kLLk...kLLk....',
+            '....kllk...kLLk....',
+            '...kllk.....kLLk...',
+            '...kBbk.....kBbk...',
+            '..kBbbk.....kBbbk..',
+            '..kbbvk.....kbbvk..',
+            '..kkkkk.....kkkkk..',
             '...................',
           ]
-        : frame === 'walkB'
+        : frame === 'walkA'
           ? [
-              '......kLLkkLLk.....',
-              '......kllkkLLk.....',
-              '.......kllkLLk.....',
-              '......kBbk.kBbk....',
-              '......kBbbkkBbbk...',
-              '......kbbvk.kbbvk..',
-              '......kkkk..kkkk...',
+              '.....kLLk..kLLk....',
+              '....kLLk....kLLk...',
+              '...kllk......kLLk..',
+              '...kBbk......kBbk..',
+              '..kBbbk......kBbbk.',
+              '..kbbvk.......kbbvk',
+              '..kkkk........kkkkk',
               '...................',
             ]
-          : frame === 'action'
+          : frame === 'walkB'
             ? [
-                '....kLLk...kLLk....',
-                '...kLLk.....kLLk...',
-                '..kllk.......kLLk..',
-                '..kBbk.......kBbk..',
-                '.kBbbk.......kBbbk.',
-                '.kbbvk........kbbvk',
-                '.kkkk.........kkkkk',
+                '......kLLkkLLk.....',
+                '......kllkkLLk.....',
+                '.......kllkLLk.....',
+                '......kBbk.kBbk....',
+                '......kBbbkkBbbk...',
+                '......kbbvk.kbbvk..',
+                '......kkkk..kkkk...',
                 '...................',
               ]
-            : [
-                '.....kLLk.kLLk.....',
-                '.....kllk.kLLk.....',
-                '.....kllk.kLLk.....',
-                '.....kBbk.kBbk.....',
-                '....kBbbk.kBbbk....',
-                '....kbbvk.kbbvk....',
-                '....kkkk..kkkkk....',
-                '...................',
-              ];
+            : frame === 'action'
+              ? [
+                  '....kLLk...kLLk....',
+                  '...kLLk.....kLLk...',
+                  '..kllk.......kLLk..',
+                  '..kBbk.......kBbk..',
+                  '.kBbbk.......kBbbk.',
+                  '.kbbvk........kbbvk',
+                  '.kkkk.........kkkkk',
+                  '...................',
+                ]
+              : [
+                  '.....kLLk.kLLk.....',
+                  '.....kllk.kLLk.....',
+                  '.....kllk.kLLk.....',
+                  '.....kBbk.kBbk.....',
+                  '....kBbbk.kBbbk....',
+                  '....kbbvk.kbbvk....',
+                  '....kkkk..kkkkk....',
+                  '...................',
+                ];
     stampArt(px, 2 + ox, 24, rows, lp);
   };
 
@@ -546,8 +589,40 @@ function drawHeroFrame(
       b: '#5c3618',
     };
     const stride = frame === 'walkA' ? 1 : frame === 'walkB' ? -1 : 0;
-    const rows =
-      trimStyle === 'triangles'
+    const rows = isKneel
+      ? trimStyle === 'triangles'
+        ? [
+            '...................',
+            '...................',
+            '....kRRRRrrsssk....',
+            '...kRRtrrrtrsssk...',
+            '..kRtttrrtttrsssk..',
+            '..ktttrrtttrttssk..',
+            '..kkkkkkkkkkkkkkk..',
+            '...................',
+          ]
+        : trimStyle === 'gold'
+          ? [
+              '...................',
+              '...................',
+              '....kRRRggrsssk....',
+              '...kRRrrGgrrsssk...',
+              '..kRRrrrGgrrrsssk..',
+              '..kGGGGgGggGGGGsk..',
+              '..kkkkkkkkkkkkkkk..',
+              '...................',
+            ]
+          : [
+              '...................',
+              '...................',
+              '....kRRRRrrsssk....',
+              '...kRRrrrrrrsssk...',
+              '..kRRrrrrrrrrsssk..',
+              '..kttttttttttttsk..',
+              '..kkkkkkkkkkkkkkk..',
+              '...................',
+            ]
+      : trimStyle === 'triangles'
         ? [
             '.....kRRRRrrssk....',
             '....kRRRrrrrsssk...',
@@ -579,7 +654,13 @@ function drawHeroFrame(
               '....kbbk....kbbk...',
               '....kkkk....kkkk...',
             ];
-    stampArt(px, 1 + ox + (stride === 1 ? -1 : 0), 23 + (oy && frame === 'idleB' ? 0 : 0), rows, rp);
+    stampArt(
+      px,
+      1 + ox + (stride === 1 ? -1 : 0),
+      23,
+      rows,
+      rp,
+    );
   };
 
   // Helper for crisp rounded 16-bit side-profile face (non-Mage classes)
@@ -1815,11 +1896,21 @@ export function getHeroPixelSprites(
   armorId: string | null = null,
   promoted = false,
 ): PixelAnimSet {
-  const key = `v3|${classId}|${skinColor}|${tunicColor}|${pantsColor}|${weaponId ?? ''}|${armorId ?? ''}|${promoted ? 'P' : 'B'}`;
+  const key = `v4|${classId}|${skinColor}|${tunicColor}|${pantsColor}|${weaponId ?? ''}|${armorId ?? ''}|${promoted ? 'P' : 'B'}`;
   const cached = heroCache.get(key);
   if (cached) return cached;
 
-  const make = (frame: 'idleA' | 'idleB' | 'walkA' | 'walkB' | 'action') =>
+  const make = (
+    frame:
+      | 'idleA'
+      | 'idleB'
+      | 'walkA'
+      | 'walkB'
+      | 'action'
+      | 'kneelA'
+      | 'kneelB'
+      | 'guard',
+  ) =>
     makeCharacterPixelTexture(28, 32, (px, rect) =>
       drawHeroFrame(px, rect, {
         classId,
@@ -1834,6 +1925,7 @@ export function getHeroPixelSprites(
     );
 
   const idleA = make('idleA');
+  const actionFrame = make('action');
 
   // Create a crisp 20x20 close-up bust portrait directly from the 28x32 sprite
   const portraitCanvas = document.createElement('canvas');
@@ -1844,13 +1936,26 @@ export function getHeroPixelSprites(
   const srcImg = idleA.texture.image as HTMLCanvasElement;
   pCtx.drawImage(srcImg, 2, 0, 20, 20, 0, 0, 20, 20);
 
+  // Create a crisp 28x22 upper-body action-pose crop for dramatic Level-4 Cut-In banners
+  const actionCropCanvas = document.createElement('canvas');
+  actionCropCanvas.width = 28;
+  actionCropCanvas.height = 22;
+  const aCtx = actionCropCanvas.getContext('2d')!;
+  aCtx.imageSmoothingEnabled = false;
+  const actImg = actionFrame.texture.image as HTMLCanvasElement;
+  aCtx.drawImage(actImg, 0, 0, 28, 22, 0, 0, 28, 22);
+
   const set: PixelAnimSet = {
     idleA: idleA.texture,
     idleB: make('idleB').texture,
     walkA: make('walkA').texture,
     walkB: make('walkB').texture,
-    action: make('action').texture,
+    action: actionFrame.texture,
+    kneelA: make('kneelA').texture,
+    kneelB: make('kneelB').texture,
+    guard: make('guard').texture,
     portraitUrl: portraitCanvas.toDataURL(),
+    actionPortraitUrl: actionCropCanvas.toDataURL(),
   };
   heroCache.set(key, set);
   return set;
@@ -3439,95 +3544,227 @@ export function getPixelWorldAssets(): PixelWorldAssets {
     16,
   ).texture;
 
-  // 9. CARVED DUNGEON STONE FLOORS + BUMP RELIEF
-  const makeDungeonTileBump = (seed: number, staggered: boolean) =>
-    makePixelBumpTexture(
-      32,
-      32,
-      (px, rect) => {
-        rect(0, 0, 32, 32, 24);
-        const rng = createSeededRandom(seed);
-        for (let row = 0; row < 4; row++) {
-          const off = staggered ? (row % 2) * 4 : 0;
-          for (let col = -1; col <= 4; col++) {
-            const x = col * 8 + off;
-            const y = row * 8;
-            const h = 165 + Math.floor(rng() * 55);
-            rect(x + 1, y + 1, 6, 6, h);
-            rect(x + 2, y + 2, 4, 4, Math.min(242, h + 22));
-            if (rng() < 0.35) px(x + 3, y + 4, 96);
+  // 9. LOW-FREQUENCY 64x64 16-BIT DUNGEON STONE FLAGSTONES + MATCHING BUMP RELIEF
+  // Large staggered flagstones (4 slabs per 6m cell) with broad 4px recessed grout channels
+  // and subtle painterly mossy/mineral variation — stays razor-sharp with zero moiré shimmer at oblique angles.
+  interface DungeonFlagstonePalette {
+    seed: number;
+    groutDeep: string;
+    groutEdge: string;
+    slabs: readonly [string, string, string, string];
+    accentA: string;
+    accentB: string;
+    patchDark: string;
+    patchLight: string;
+  }
+
+  // 4 large staggered flagstones spanning 64x64 with seamless edge wrapping & 4px broad grout seams
+  const FLAGSTONE_SLABS: ReadonlyArray<{
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+    idx: number;
+  }> = [
+    // Upper course (y = 2..29, 28px tall; 2px top + 2px bottom = 4px horizontal grout)
+    {x: 2, y: 2, w: 30, h: 28, idx: 0},
+    {x: 36, y: 2, w: 26, h: 28, idx: 1},
+    // Lower course staggered by 16px (y = 34..61, 28px tall; wraps seamlessly at x = 0/64)
+    {x: 18, y: 34, w: 28, h: 28, idx: 2},
+    {x: 50, y: 34, w: 28, h: 28, idx: 3},
+  ];
+
+  const drawWrappedRect = (
+    rectFn: (x: number, y: number, w: number, h: number, val: any) => void,
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    val: any,
+  ) => {
+    const drawSeg = (sx: number, sw: number) => {
+      if (sw <= 0 || h <= 0) return;
+      rectFn(sx, y, sw, h, val);
+    };
+    const rx = ((x % 64) + 64) % 64;
+    if (rx + w <= 64) {
+      drawSeg(rx, w);
+    } else {
+      const firstW = 64 - rx;
+      drawSeg(rx, firstW);
+      drawSeg(0, w - firstW);
+    }
+  };
+
+  const makeDungeonFlagstoneTex = (pal: DungeonFlagstonePalette) => {
+    const res = makePixelTexture(
+      64,
+      64,
+      (_px, rect) => {
+        // Broad dark weathered grout base
+        rect(0, 0, 64, 64, pal.groutDeep);
+        const rng = createSeededRandom(pal.seed);
+
+        // Soft 1px outer mortar lip along horizontal grout seams
+        rect(0, 0, 64, 1, pal.groutEdge);
+        rect(0, 31, 64, 1, pal.groutEdge);
+        rect(0, 32, 64, 1, pal.groutEdge);
+        rect(0, 63, 64, 1, pal.groutEdge);
+
+        // Draw each large beveled 16-bit flagstone slab
+        for (const s of FLAGSTONE_SLABS) {
+          const base = pal.slabs[s.idx];
+          const hi = shadeHex(base, 1.18);
+          const midHi = shadeHex(base, 1.09);
+          const sh = shadeHex(base, 0.8);
+          const deepSh = shadeHex(base, 0.68);
+
+          // Main chamfered stone body (2px inset corners so stones look gently worn)
+          drawWrappedRect(rect, s.x + 2, s.y, s.w - 4, s.h, base);
+          drawWrappedRect(rect, s.x, s.y + 2, s.w, s.h - 4, base);
+          drawWrappedRect(rect, s.x + 1, s.y + 1, s.w - 2, s.h - 2, base);
+
+          // Broad 2px upper-left sunlit stone bevel (low-frequency, zero moiré!)
+          drawWrappedRect(rect, s.x + 2, s.y, s.w - 5, 2, hi);
+          drawWrappedRect(rect, s.x, s.y + 2, 2, s.h - 5, midHi);
+
+          // Broad 2px lower-right shaded undercut
+          drawWrappedRect(rect, s.x + 2, s.y + s.h - 2, s.w - 4, 2, deepSh);
+          drawWrappedRect(rect, s.x + s.w - 2, s.y + 2, 2, s.h - 4, sh);
+
+          // Painterly low-frequency weathered stone patches (4x4 / 6x4 blocks — never 1px speckle!)
+          for (let k = 0; k < 3; k++) {
+            const pw = 4 + Math.floor(rng() * 5);
+            const ph = 3 + Math.floor(rng() * 4);
+            const px0 = s.x + 3 + Math.floor(rng() * Math.max(1, s.w - pw - 6));
+            const py0 = s.y + 3 + Math.floor(rng() * Math.max(1, s.h - ph - 6));
+            drawWrappedRect(
+              rect,
+              px0,
+              py0,
+              pw,
+              ph,
+              rng() < 0.5 ? pal.patchLight : pal.patchDark,
+            );
+          }
+
+          // Subtle mossy / mineral corner accents creeping from grout seams onto stone edges
+          if (rng() < 0.85) {
+            const mw = 4 + Math.floor(rng() * 4);
+            const mh = 2 + Math.floor(rng() * 2);
+            const sideLeft = rng() < 0.5;
+            const sideTop = rng() < 0.5;
+            const mx = sideLeft ? s.x : s.x + s.w - mw;
+            const my = sideTop ? s.y : s.y + s.h - mh;
+            drawWrappedRect(rect, mx, my, mw, mh, pal.accentA);
+            drawWrappedRect(
+              rect,
+              mx + (sideLeft ? 1 : 0),
+              my + (sideTop ? 0 : mh - 1),
+              Math.max(2, mw - 2),
+              1,
+              pal.accentB,
+            );
           }
         }
+
+        // Broad mossy / mineral tufts nestled inside the 4px grout junctions
+        const groutTufts: ReadonlyArray<[number, number, number, number]> = [
+          [32, 0, 4, 3],
+          [0, 30, 5, 4],
+          [46, 31, 6, 3],
+          [14, 61, 5, 3],
+          [33, 14, 3, 5],
+          [15, 44, 3, 5],
+        ];
+        for (let i = 0; i < groutTufts.length; i++) {
+          const [gx, gy, gw, gh] = groutTufts[i];
+          drawWrappedRect(
+            rect,
+            gx,
+            gy,
+            gw,
+            gh,
+            i % 2 === 0 ? pal.accentA : pal.accentB,
+          );
+        }
       },
-      18,
-      16,
+      1,
+      1,
+    ).texture;
+    res.wrapS = THREE.RepeatWrapping;
+    res.wrapT = THREE.RepeatWrapping;
+    res.needsUpdate = true;
+    return res;
+  };
+
+  const makeDungeonFlagstoneBump = (seed: number) => {
+    const tex = makePixelBumpTexture(
+      64,
+      64,
+      (_px, rect) => {
+        // Broad 4px recessed mortar channel
+        rect(0, 0, 64, 64, 28);
+        const rng = createSeededRandom(seed);
+        for (const s of FLAGSTONE_SLABS) {
+          const hBase = 192 + Math.floor(rng() * 24);
+          // Soft bevel step at slab perimeter
+          drawWrappedRect(rect, s.x + 1, s.y, s.w - 2, s.h, 138);
+          drawWrappedRect(rect, s.x, s.y + 1, s.w, s.h - 2, 138);
+          // Smooth flat raised flagstone plateau (zero 1px noise shimmer!)
+          drawWrappedRect(rect, s.x + 2, s.y + 2, s.w - 4, s.h - 4, hBase);
+          // Gentle broad weathered indentation
+          const pw = 5 + Math.floor(rng() * 5);
+          const ph = 4 + Math.floor(rng() * 4);
+          const px0 = s.x + 4 + Math.floor(rng() * Math.max(1, s.w - pw - 8));
+          const py0 = s.y + 4 + Math.floor(rng() * Math.max(1, s.h - ph - 8));
+          drawWrappedRect(rect, px0, py0, pw, ph, hBase - 22);
+        }
+      },
+      1,
+      1,
     );
+    tex.wrapS = THREE.RepeatWrapping;
+    tex.wrapT = THREE.RepeatWrapping;
+    tex.needsUpdate = true;
+    return tex;
+  };
 
-  const dungeonMossTex = makePixelTexture(
-    32,
-    32,
-    (px, rect) => {
-      rect(0, 0, 32, 32, '#1c261f');
-      const rng = createSeededRandom(811);
-      for (let row = 0; row < 4; row++) {
-        for (let col = 0; col < 4; col++) {
-          const x = col * 8;
-          const y = row * 8;
-          rect(x + 1, y + 1, 6, 6, rng() < 0.5 ? '#2f4033' : '#394c3c');
-          rect(x + 1, y + 1, 6, 1, '#4c634d');
-          if (rng() < 0.35) px(x + 2, y + 5, '#597a46');
-          if (rng() < 0.25) px(x + 5, y + 2, '#273828');
-        }
-      }
-    },
-    18,
-    16,
-  ).texture;
-  const dungeonMossBump = makeDungeonTileBump(811, false);
+  const dungeonMossTex = makeDungeonFlagstoneTex({
+    seed: 811,
+    groutDeep: '#1a241c',
+    groutEdge: '#243326',
+    slabs: ['#364839', '#3f5240', '#334538', '#425541'],
+    accentA: '#3d5e35',
+    accentB: '#567a44',
+    patchDark: '#2c3c2f',
+    patchLight: '#495e49',
+  });
+  const dungeonMossBump = makeDungeonFlagstoneBump(811);
 
-  const dungeonCryptTex = makePixelTexture(
-    32,
-    32,
-    (px, rect) => {
-      rect(0, 0, 32, 32, '#181a24');
-      const rng = createSeededRandom(822);
-      for (let row = 0; row < 4; row++) {
-        const off = (row % 2) * 4;
-        for (let col = -1; col <= 4; col++) {
-          const x = col * 8 + off;
-          const y = row * 8;
-          rect(x + 1, y + 1, 6, 6, rng() < 0.5 ? '#313647' : '#3c4154');
-          rect(x + 1, y + 1, 6, 1, '#545b73');
-          if (rng() < 0.18) px(x + 3, y + 3, '#9478bd');
-        }
-      }
-    },
-    18,
-    16,
-  ).texture;
-  const dungeonCryptBump = makeDungeonTileBump(822, true);
+  const dungeonCryptTex = makeDungeonFlagstoneTex({
+    seed: 822,
+    groutDeep: '#161824',
+    groutEdge: '#23273a',
+    slabs: ['#34394d', '#3e4459', '#313648', '#434961'],
+    accentA: '#4e456e',
+    accentB: '#6c5d91',
+    patchDark: '#2a2e40',
+    patchLight: '#4c536e',
+  });
+  const dungeonCryptBump = makeDungeonFlagstoneBump(822);
 
-  const dungeonCalderaTex = makePixelTexture(
-    32,
-    32,
-    (px, rect) => {
-      rect(0, 0, 32, 32, '#1f1614');
-      const rng = createSeededRandom(833);
-      for (let row = 0; row < 4; row++) {
-        for (let col = 0; col < 4; col++) {
-          const x = col * 8;
-          const y = row * 8;
-          rect(x + 1, y + 1, 6, 6, rng() < 0.5 ? '#382a26' : '#45342f');
-          rect(x + 1, y + 1, 6, 1, '#5c463e');
-          if (rng() < 0.2) px(x + 3, y + 6, '#c25725');
-          if (rng() < 0.14) px(x + 5, y + 2, '#d9763b');
-        }
-      }
-    },
-    18,
-    16,
-  ).texture;
-  const dungeonCalderaBump = makeDungeonTileBump(833, false);
+  const dungeonCalderaTex = makeDungeonFlagstoneTex({
+    seed: 833,
+    groutDeep: '#1c1412',
+    groutEdge: '#2b1e1a',
+    slabs: ['#3d2e2a', '#483732', '#382a26', '#4d3a33'],
+    accentA: '#7a3b20',
+    accentB: '#a65326',
+    patchDark: '#2f2320',
+    patchLight: '#57433c',
+  });
+  const dungeonCalderaBump = makeDungeonFlagstoneBump(833);
 
   // 10. AGED TIMBER-FRAMED PLASTER WALLS, WEATHERED SLATE MASONRY & SHINGLES + BUMP MAPS
   const plasterWallTex = makePixelTexture(
@@ -4967,6 +5204,321 @@ export function getBattleVfxSprites(): BattleVfxPixelAssets {
     arrowStreak,
   };
   return cachedBattleVfxAssets;
+}
+
+// ============================================================================
+// COMBAT STATE PIXEL OVERLAYS (Strict NearestFilter, Zero Mipmaps)
+// Raised Guard Shield · Aegis Holy Shield · Low-HP Sweat Drop
+// Broken Cracked-Shield Overlay · Stunned Dizzy Pixel Stars
+// ============================================================================
+
+export interface CombatStateOverlayAssets {
+  guardShield: THREE.CanvasTexture;
+  aegisShield: THREE.CanvasTexture;
+  sweatDrop: THREE.CanvasTexture;
+  crackedShield: THREE.CanvasTexture;
+  dizzyStarsA: THREE.CanvasTexture;
+  dizzyStarsB: THREE.CanvasTexture;
+}
+
+let cachedCombatStateOverlays: CombatStateOverlayAssets | null = null;
+
+export function getCombatStateOverlays(): CombatStateOverlayAssets {
+  if (cachedCombatStateOverlays) return cachedCombatStateOverlays;
+
+  const makeShield = (
+    rimHi: string,
+    rimMid: string,
+    rimDark: string,
+    fieldHi: string,
+    fieldMid: string,
+    fieldDark: string,
+    crossCol: string,
+  ) =>
+    makeCharacterPixelTexture(18, 20, (px, rect) => {
+      // Ornate 16-bit kite shield silhouette with tinted dark outline & 3-tone shading
+      rect(2, 1, 14, 11, INK);
+      rect(3, 12, 12, 3, INK);
+      rect(5, 15, 8, 2, INK);
+      rect(7, 17, 4, 2, INK);
+      // Beveled metallic rim
+      rect(3, 2, 12, 10, rimMid);
+      rect(4, 12, 10, 2, rimMid);
+      rect(6, 14, 6, 2, rimDark);
+      rect(8, 16, 2, 2, rimDark);
+      rect(3, 2, 12, 1, rimHi);
+      rect(3, 2, 1, 9, rimHi);
+      // Inner heraldic field (3-tone shaded)
+      rect(4, 3, 10, 8, fieldMid);
+      rect(4, 3, 5, 4, fieldHi);
+      rect(9, 7, 5, 4, fieldDark);
+      rect(5, 11, 8, 2, fieldDark);
+      rect(7, 13, 4, 2, fieldDark);
+      // Center emblem cross & specular glints
+      rect(8, 4, 2, 9, crossCol);
+      rect(5, 6, 8, 2, crossCol);
+      px(8, 6, '#ffffff');
+      px(4, 3, '#ffffff');
+      px(5, 4, '#ffffff');
+    }).texture;
+
+  const guardShield = makeShield(
+    '#f8fafc',
+    '#cbd5e1',
+    '#64748b',
+    '#60a5fa',
+    '#2563eb',
+    '#1e3a8a',
+    '#fef08a',
+  );
+
+  const aegisShield = makeShield(
+    '#ffffff',
+    '#fde047',
+    '#b45309',
+    '#93c5fd',
+    '#3b82f6',
+    '#1d4ed8',
+    '#ffffff',
+  );
+
+  // Crisp tiny 16-bit cyan sweat-drop pixel beside a kneeling/panting low-HP hero
+  const sweatDrop = makeCharacterPixelTexture(8, 10, (px, rect) => {
+    rect(3, 1, 2, 2, INK);
+    rect(2, 3, 4, 3, INK);
+    rect(1, 5, 6, 3, INK);
+    rect(2, 8, 4, 1, INK);
+    rect(3, 2, 2, 2, '#bae6fd');
+    rect(2, 4, 4, 3, '#38bdf8');
+    rect(3, 7, 2, 1, '#0284c7');
+    px(2, 5, '#ffffff');
+    px(3, 4, '#e0f2fe');
+  }).texture;
+
+  // Cracked / shattered 16-bit shield overlay displayed on BROKEN enemies
+  const crackedShield = makePixelTexture(24, 24, (px, rect) => {
+    // Left fractured half (shifted slightly left-up)
+    rect(2, 3, 9, 10, '#070b1f');
+    rect(3, 13, 7, 4, '#070b1f');
+    rect(5, 17, 5, 3, '#070b1f');
+    rect(3, 4, 7, 9, '#ef4444');
+    rect(3, 4, 4, 5, '#fca5a5');
+    rect(4, 13, 5, 3, '#b91c1c');
+    rect(6, 16, 3, 3, '#991b1b');
+    rect(3, 4, 7, 1, '#fde047');
+
+    // Right fractured half (shifted slightly right-down to show dramatic split!)
+    rect(13, 5, 9, 10, '#070b1f');
+    rect(13, 15, 7, 4, '#070b1f');
+    rect(13, 19, 5, 3, '#070b1f');
+    rect(14, 6, 7, 9, '#dc2626');
+    rect(14, 6, 3, 4, '#f87171');
+    rect(14, 15, 5, 3, '#991b1b');
+    rect(14, 18, 3, 3, '#7f1d1d');
+    rect(14, 6, 7, 1, '#f59e0b');
+
+    // Jagged glowing amber-white lightning fracture zig-zag right down the split!
+    rect(10, 2, 2, 3, '#fef08a');
+    rect(11, 5, 2, 3, '#ffffff');
+    rect(10, 8, 2, 3, '#fde047');
+    rect(12, 11, 2, 3, '#ffffff');
+    rect(10, 14, 2, 3, '#fde047');
+    rect(11, 17, 2, 4, '#fb923c');
+
+    // Flying broken pixel shield splinters around the crack
+    rect(0, 8, 2, 2, '#fca5a5');
+    px(1, 8, '#ffffff');
+    rect(22, 11, 2, 2, '#f87171');
+    px(22, 11, '#fde047');
+    rect(18, 1, 2, 2, '#fde047');
+    rect(4, 21, 2, 2, '#fb923c');
+  }).texture;
+
+  // 2-frame orbiting golden dizzy/stunned pixel stars floating above BROKEN enemies
+  const makeDizzyStars = (phase: 0 | 1) =>
+    makePixelTexture(30, 12, (px, rect) => {
+      const drawStar = (cx: number, cy: number, col: string, hi: string) => {
+        rect(cx - 1, cy - 2, 3, 5, '#070b1f');
+        rect(cx - 2, cy - 1, 5, 3, '#070b1f');
+        rect(cx, cy - 2, 1, 5, col);
+        rect(cx - 2, cy, 5, 1, col);
+        px(cx, cy, hi);
+      };
+      // Faint dotted stun orbit trail
+      for (let x = 4; x <= 25; x += 4) {
+        const oy = 6 + Math.round(Math.sin((x / 26) * Math.PI * 2 + phase * Math.PI) * 2);
+        px(x, oy, 'rgba(254, 240, 138, 0.72)');
+      }
+      if (phase === 0) {
+        drawStar(5, 6, '#fde047', '#ffffff');
+        drawStar(15, 3, '#fb923c', '#fef08a');
+        drawStar(25, 7, '#fde047', '#ffffff');
+      } else {
+        drawStar(9, 8, '#fb923c', '#fef08a');
+        drawStar(19, 4, '#fde047', '#ffffff');
+        drawStar(26, 5, '#38bdf8', '#ffffff');
+      }
+    }).texture;
+
+  cachedCombatStateOverlays = {
+    guardShield,
+    aegisShield,
+    sweatDrop,
+    crackedShield,
+    dizzyStarsA: makeDizzyStars(0),
+    dizzyStarsB: makeDizzyStars(1),
+  };
+  return cachedCombatStateOverlays;
+}
+
+// ============================================================================
+// FLOATING 16-BIT TOWN BUILDING SIGNIFIER ICONS (Strict NearestFilter, 20x20)
+// Sword (Armory) · Potion (Apothecary) · Foaming Mug (Inn) · Scroll (Bounty Board)
+// ============================================================================
+
+export type BuildingSignKind = 'sword' | 'potion' | 'inn' | 'scroll';
+
+export interface BuildingSignAssets {
+  sword: THREE.CanvasTexture;
+  potion: THREE.CanvasTexture;
+  inn: THREE.CanvasTexture;
+  scroll: THREE.CanvasTexture;
+}
+
+let cachedBuildingSigns: BuildingSignAssets | null = null;
+
+export function getBuildingSignSprites(): BuildingSignAssets {
+  if (cachedBuildingSigns) return cachedBuildingSigns;
+
+  const makeMedallion = (
+    bgTop: string,
+    bgBot: string,
+    rimCol: string,
+    drawIcon: (
+      px: (x: number, y: number, color: string) => void,
+      rect: (x: number, y: number, rw: number, rh: number, color: string) => void,
+    ) => void,
+  ) =>
+    makePixelTexture(20, 20, (px, rect) => {
+      // Crisp dark pixel shield/plaque outer outline
+      rect(3, 1, 14, 17, '#060a1f');
+      rect(2, 2, 16, 15, '#060a1f');
+      rect(1, 3, 18, 13, '#060a1f');
+      // Small downward pointer tip so signifiers cleanly point to the landmark below
+      rect(8, 18, 4, 1, '#060a1f');
+      rect(9, 19, 2, 1, '#060a1f');
+      // Gilded / bright pixel frame
+      rect(3, 2, 14, 15, rimCol);
+      rect(2, 3, 16, 13, rimCol);
+      rect(9, 17, 2, 2, rimCol);
+      rect(4, 2, 12, 1, '#fef08a');
+      // Inner plaque background (2-tone retro shading)
+      rect(3, 3, 14, 13, bgBot);
+      rect(3, 3, 14, 6, bgTop);
+      // Corner rivets
+      px(3, 3, '#fef08a');
+      px(16, 3, '#fef08a');
+      px(3, 15, '#b45309');
+      px(16, 15, '#b45309');
+      drawIcon(px, rect);
+    }).texture;
+
+  // 1. SWORD (Iron Anvil Armory & Frontier Smiths)
+  const sword = makeMedallion('#7f1d1d', '#450a0a', '#f5c451', (px, rect) => {
+    // Pommel & leather grip (bottom-left)
+    rect(4, 12, 3, 3, '#060a1f');
+    rect(5, 13, 1, 1, '#fde047');
+    px(6, 12, '#7c4a21');
+    // Golden crossguard
+    rect(5, 9, 6, 3, '#060a1f');
+    rect(6, 9, 2, 4, '#060a1f');
+    rect(6, 10, 4, 1, '#f5c451');
+    rect(7, 9, 1, 3, '#fef08a');
+    // Gleaming diagonal steel broadsword blade pointing up-right
+    for (let i = 0; i < 7; i++) {
+      const bx = 8 + i;
+      const by = 10 - i;
+      rect(bx - 1, by - 1, 3, 3, '#060a1f');
+    }
+    for (let i = 0; i < 6; i++) {
+      const bx = 8 + i;
+      const by = 10 - i;
+      px(bx, by, '#e2e8f0');
+      px(bx, by - 1, '#ffffff');
+      px(bx + 1, by, '#94a3b8');
+    }
+    px(14, 4, '#ffffff');
+    px(13, 4, '#ffffff');
+  });
+
+  // 2. POTION (Moonleaf Apothecary & Frontier Alchemists)
+  const potion = makeMedallion('#14532d', '#052e16', '#4ade80', (px, rect) => {
+    // Cork stopper & narrow glass neck
+    rect(8, 3, 4, 3, '#060a1f');
+    rect(9, 4, 2, 1, '#d97706');
+    rect(7, 5, 6, 2, '#060a1f');
+    rect(8, 5, 4, 1, '#e0f2fe');
+    // Bulbous glass flask filled with glowing ruby-crimson potion
+    rect(6, 7, 8, 8, '#060a1f');
+    rect(5, 8, 10, 6, '#060a1f');
+    rect(7, 7, 6, 7, '#dc2626');
+    rect(6, 8, 8, 5, '#ef4444');
+    rect(6, 11, 8, 2, '#b91c1c');
+    // Liquid meniscus & crisp specular glass gleam
+    rect(7, 8, 6, 1, '#fca5a5');
+    rect(7, 9, 2, 3, '#ffffff');
+    px(8, 9, '#fef08a');
+    px(12, 10, '#fda4af');
+  });
+
+  // 3. FOAMING GOLDEN MUG (Golden Flagon Inn & Frontier Inns)
+  const inn = makeMedallion('#92400e', '#451a03', '#fde047', (px, rect) => {
+    // Curved mug handle (right side)
+    rect(12, 7, 4, 7, '#060a1f');
+    rect(13, 8, 2, 5, '#f5c451');
+    rect(12, 9, 2, 3, '#451a03');
+    // Sturdy golden-oak tankard body
+    rect(5, 6, 8, 9, '#060a1f');
+    rect(6, 7, 6, 7, '#d97706');
+    rect(6, 7, 2, 7, '#f59e0b');
+    rect(10, 7, 2, 7, '#92400e');
+    // Gleaming iron tankard bands
+    rect(6, 9, 6, 1, '#fef08a');
+    rect(6, 12, 6, 1, '#fde047');
+    // Overflowing white tavern foam crown atop the flagon!
+    rect(5, 4, 8, 4, '#060a1f');
+    rect(6, 5, 6, 2, '#ffffff');
+    rect(7, 4, 4, 1, '#ffffff');
+    px(6, 7, '#f1f5f9');
+    px(9, 7, '#f1f5f9');
+    px(11, 7, '#e2e8f0');
+  });
+
+  // 4. PARCHMENT SCROLL (Guild Bounty Board & Frontier Notice Boards)
+  const scroll = makeMedallion('#1d3c99', '#09164a', '#fde047', (px, rect) => {
+    // Top & bottom wooden scroll rollers
+    rect(4, 4, 12, 3, '#060a1f');
+    rect(5, 5, 10, 1, '#b45309');
+    px(5, 5, '#fde047');
+    px(14, 5, '#fde047');
+    rect(4, 13, 12, 3, '#060a1f');
+    rect(5, 14, 10, 1, '#b45309');
+    px(5, 14, '#fde047');
+    px(14, 14, '#fde047');
+    // Unrolled cream parchment body
+    rect(5, 6, 10, 8, '#060a1f');
+    rect(6, 6, 8, 8, '#fef3c7');
+    rect(6, 6, 8, 1, '#ffffff');
+    rect(6, 13, 8, 1, '#d6c39c');
+    // Inked bounty quest lines + crimson wax seal
+    rect(7, 8, 5, 1, '#475569');
+    rect(7, 10, 4, 1, '#475569');
+    rect(11, 10, 3, 3, '#dc2626');
+    px(12, 11, '#fca5a5');
+  });
+
+  cachedBuildingSigns = {sword, potion, inn, scroll};
+  return cachedBuildingSigns;
 }
 
 /**

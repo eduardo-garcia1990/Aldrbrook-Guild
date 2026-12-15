@@ -1,6 +1,8 @@
 // tslint:disable
 /* eslint-disable */
+import * as THREE from 'three';
 import {TOWN_AND_WORLD_INTERACTABLES} from './constants';
+import type {WorldRegionId} from './types';
 
 export interface WarmLightPoint {
   x: number;
@@ -19,7 +21,8 @@ let cachedWarmLights: WarmLightPoint[] | null = null;
 
 /**
  * Shared registry of all warm lanterns, glowing hearth windows, outdoor forges,
- * campfires, shrine braziers, and Cinder Ridge lava fissures.
+ * campfires, shrine braziers, Whispering Ruins violet crystal glow points, and
+ * Cinder Ridge lava fissures.
  * Used both by DynamicWarmPointLights and reactive character sprite highlights.
  */
 export function getWorldWarmLights(): WarmLightPoint[] {
@@ -73,12 +76,14 @@ export function getWorldWarmLights(): WarmLightPoint[] {
   add(-11.2, 2.1, 13, '#ffb254', 26, 13.5, 0.1, 4.4);
   add(11.1, 2.1, 13, '#ffa43d', 28, 14.0, 0.12, 5.2);
 
-  // 3. Briargate Outpost Lanterns & Windows
+  // 3. Briargate Outpost Lanterns & Windows (Traveling Merchant, Ranger Outpost Inn & Bounty Notice Hall)
   add(-129.2, 3.1, -3.4, '#ffae47', 29, 15.5, 0.17, 9.0);
   add(-100.8, 3.1, -3.4, '#ffae47', 29, 15.5, 0.17, 9.5);
+  add(-102.6, 3.1, 6.4, '#ffae47', 28, 15.0, 0.16, 9.1);
   add(-115, 3.1, 6.2, '#ffae47', 31, 16.0, 0.17, 8.8);
-  add(-122.5, 2.0, -4.8, '#ffb357', 24, 13.0, 0.1, 4.5);
-  add(-107.5, 2.0, -4.8, '#ffa43d', 26, 13.5, 0.12, 5.2);
+  add(-123.2, 2.0, -4.8, '#ffb357', 24, 13.0, 0.1, 4.5);
+  add(-106.8, 2.0, -4.8, '#ffa43d', 26, 13.5, 0.12, 5.2);
+  add(-106.6, 2.0, 7.4, '#ffb559', 25, 13.5, 0.11, 4.9);
 
   // 4. Port Mire Misty Harbor Lanterns & Warm Windows
   add(104.5, 3.1, -3.4, '#ffb559', 32, 16.5, 0.16, 8.4);
@@ -87,6 +92,18 @@ export function getWorldWarmLights(): WarmLightPoint[] {
   add(123.0, 3.1, 15.2, '#ffbd66', 34, 17.0, 0.18, 9.1);
   add(110.5, 2.0, -4.8, '#ffaa4a', 25, 13.5, 0.11, 4.8);
   add(125.5, 2.0, -4.8, '#ffaa4a', 26, 14.0, 0.12, 5.0);
+
+  // 4b. Whispering Ruins Violet Crystal Spore Ambient Glow Anchors
+  const ruinsCrystalLights: Array<[number, number]> = [
+    [62, -16],
+    [88, -62],
+    [152, -24],
+    [32, -112],
+    [-38, -114],
+  ];
+  for (const [rx, rz] of ruinsCrystalLights) {
+    add(rx, 2.2, rz, '#b97aff', 18, 17.0, 0.16, 3.6);
+  }
 
   // 5. Ashenwatch Bastion Ember Lanterns & Smithy Forge
   add(-5.2, 3.1, -194.2, '#ff8d36', 32, 16.0, 0.2, 10.2);
@@ -188,4 +205,287 @@ export function sampleSpriteWarmth(
     if (contrib > best) best = contrib;
   }
   return Math.min(1, best);
+}
+
+// ============================================================================
+// POOLED REGIONAL PIXEL-SNAPPED AMBIENT PARTICLE ASSETS (Zero Blur · Mobile 60fps)
+// Single shared PlaneGeometry + strict NearestFilter 8x8 pixel-art quad sprites
+// - Verdant Wilds: drifting leaf motes + golden-lime fireflies
+// - Whispering Ruins: drifting rune crystal dust + floating violet crystal spores
+// - Cinder Ridge: rising dark volcanic ash flakes + rising ember sparks
+// - Frostpeak Isle: drifting crisp snow flecks + ice crystal glints
+// ============================================================================
+
+export type AmbientParticleBiome = 'wilds' | 'ruins' | 'ridge' | 'frost';
+
+export interface AmbientParticleProfile {
+  biome: AmbientParticleBiome;
+  pixelSnapUnits: number; // world-space pixel grid subdivisions per unit (e.g. 16 = 1/16m crisp snap)
+  primaryPalette: readonly string[];
+  accentPalette: readonly string[];
+  primarySize: number;
+  accentSize: number;
+  primaryVy: number; // negative = gentle fall, positive = thermal rise
+  accentVy: number;
+  primaryDriftX: number;
+  accentDriftX: number;
+  primarySwayAmp: number;
+  accentSwayAmp: number;
+  accentBlinkSpeed: number;
+}
+
+export function resolveAmbientParticleBiome(
+  region: WorldRegionId,
+): AmbientParticleBiome {
+  if (region === 'ridge' || region === 'ashenwatch') return 'ridge';
+  if (region === 'ruins' || region === 'port_mire' || region === 'citadel') {
+    return 'ruins';
+  }
+  if (region === 'frostpeak_isle') return 'frost';
+  return 'wilds';
+}
+
+const REGIONAL_PARTICLE_PROFILES: Record<
+  AmbientParticleBiome,
+  AmbientParticleProfile
+> = {
+  wilds: {
+    biome: 'wilds',
+    pixelSnapUnits: 16,
+    primaryPalette: ['#a7c971', '#d6bf7c', '#7fa858', '#c8a560'],
+    accentPalette: ['#fef08a', '#bef264', '#fde047', '#ecfccb'],
+    primarySize: 0.28,
+    accentSize: 0.24,
+    primaryVy: -0.34, // drifting leaf motes float softly downward
+    accentVy: 0.08, // fireflies bob lazily through meadow air
+    primaryDriftX: 0.68,
+    accentDriftX: 0.22,
+    primarySwayAmp: 1.85,
+    accentSwayAmp: 2.35,
+    accentBlinkSpeed: 3.1,
+  },
+  ruins: {
+    biome: 'ruins',
+    pixelSnapUnits: 16,
+    primaryPalette: ['#a78bfa', '#c4b5fd', '#94a3b8', '#8b5cf6'],
+    accentPalette: ['#e879f9', '#c084fc', '#f0abfc', '#a855f7'],
+    primarySize: 0.22,
+    accentSize: 0.3,
+    primaryVy: 0.24, // arcane dust rises gently from ancient flagstones
+    accentVy: 0.38, // violet crystal spores drift upward & weave softly
+    primaryDriftX: 0.34,
+    accentDriftX: -0.26,
+    primarySwayAmp: 1.5,
+    accentSwayAmp: 2.1,
+    accentBlinkSpeed: 2.4,
+  },
+  ridge: {
+    biome: 'ridge',
+    pixelSnapUnits: 16,
+    primaryPalette: ['#57534e', '#44403c', '#78716c', '#3b3532'],
+    accentPalette: ['#fef08a', '#fb923c', '#f97316', '#fde047'],
+    primarySize: 0.27,
+    accentSize: 0.24,
+    primaryVy: 0.92, // volcanic ash rises steadily on hot updrafts
+    accentVy: 1.72, // bright ember sparks shoot upward with lively flicker
+    primaryDriftX: 0.56,
+    accentDriftX: 0.48,
+    primarySwayAmp: 1.35,
+    accentSwayAmp: 1.7,
+    accentBlinkSpeed: 7.4,
+  },
+  frost: {
+    biome: 'frost',
+    pixelSnapUnits: 16,
+    primaryPalette: ['#f1f5f9', '#e2e8f0', '#cbd5e1', '#ffffff'],
+    accentPalette: ['#bae6fd', '#7dd3fc', '#e0f2fe', '#ffffff'],
+    primarySize: 0.24,
+    accentSize: 0.24,
+    primaryVy: -0.62, // crisp snow flecks descend cleanly
+    accentVy: -0.24, // frost crystal glints twinkle in alpine drafts
+    primaryDriftX: 0.52,
+    accentDriftX: 0.28,
+    primarySwayAmp: 1.6,
+    accentSwayAmp: 1.4,
+    accentBlinkSpeed: 4.2,
+  },
+};
+
+export function getRegionalParticleProfile(
+  biome: AmbientParticleBiome,
+): AmbientParticleProfile {
+  return REGIONAL_PARTICLE_PROFILES[biome];
+}
+
+// Single pooled 1x1 quad geometry shared by all ambient particle InstancedMeshes
+// (prevents geometry allocation/GC churn across region transitions & keeps mobile FPS locked)
+let sharedAmbientQuadGeo: THREE.PlaneGeometry | null = null;
+
+export function getSharedAmbientQuadGeometry(): THREE.PlaneGeometry {
+  if (!sharedAmbientQuadGeo) {
+    sharedAmbientQuadGeo = new THREE.PlaneGeometry(1, 1);
+    sharedAmbientQuadGeo.userData.__sharedPooled = true;
+  }
+  return sharedAmbientQuadGeo;
+}
+
+export interface AmbientQuadTexturePair {
+  primary: THREE.CanvasTexture;
+  accent: THREE.CanvasTexture;
+}
+
+let cachedAmbientQuadTextures: Record<
+  AmbientParticleBiome,
+  AmbientQuadTexturePair
+> | null = null;
+
+function makeNearestPixelQuadTexture(
+  draw: (
+    px: (x: number, y: number, color: string) => void,
+    rect: (x: number, y: number, w: number, h: number, color: string) => void,
+  ) => void,
+): THREE.CanvasTexture {
+  const size = 8;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+  ctx.imageSmoothingEnabled = false;
+  ctx.clearRect(0, 0, size, size);
+
+  const px = (x: number, y: number, color: string) => {
+    ctx.fillStyle = color;
+    ctx.fillRect(x, y, 1, 1);
+  };
+  const rect = (x: number, y: number, w: number, h: number, color: string) => {
+    ctx.fillStyle = color;
+    ctx.fillRect(x, y, w, h);
+  };
+
+  draw(px, rect);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.magFilter = THREE.NearestFilter;
+  tex.minFilter = THREE.NearestFilter;
+  tex.generateMipmaps = false;
+  tex.anisotropy = 1;
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+/**
+ * Generates and caches crisp 8x8 NearestFilter pixel-art particle quad textures
+ * (hard pixel silhouettes, zero soft gradients, zero mipmaps, zero blur).
+ */
+export function getAmbientPixelQuadTextures(): Record<
+  AmbientParticleBiome,
+  AmbientQuadTexturePair
+> {
+  if (cachedAmbientQuadTextures) return cachedAmbientQuadTextures;
+
+  // 1. VERDANT WILDS — Drifting Leaf Mote + Crisp Pixel Firefly
+  const leafMote = makeNearestPixelQuadTexture((px, rect) => {
+    // Diagonal 16-bit woodland leaf silhouette with tinted dark outline & center vein
+    px(5, 1, '#2c3d22');
+    px(6, 1, '#2c3d22');
+    rect(3, 2, 4, 1, '#2c3d22');
+    rect(2, 3, 5, 2, '#2c3d22');
+    rect(1, 5, 4, 2, '#2c3d22');
+    px(1, 7, '#2c3d22');
+    // 3-tone leaf body (white/light grayscale-tinted so instanceColor tints cleanly!)
+    px(5, 2, '#ffffff');
+    rect(3, 3, 3, 1, '#f0f7e6');
+    rect(2, 4, 3, 1, '#d8e8c8');
+    rect(2, 5, 2, 1, '#b8d1a3');
+    px(4, 3, '#ffffff'); // bright leaf vein pixel
+  });
+
+  const firefly = makeNearestPixelQuadTexture((px, rect) => {
+    // Crisp 16-bit golden-lime firefly pixel diamond (hard edges, zero blur)
+    px(3, 1, '#9ab842');
+    px(4, 1, '#9ab842');
+    rect(2, 2, 4, 4, '#d9f99d');
+    px(1, 3, '#9ab842');
+    px(1, 4, '#9ab842');
+    px(6, 3, '#9ab842');
+    px(6, 4, '#9ab842');
+    px(3, 6, '#9ab842');
+    px(4, 6, '#9ab842');
+    rect(3, 3, 2, 2, '#ffffff');
+  });
+
+  // 2. WHISPERING RUINS — Crystal Dust Speck + Floating Violet Crystal Spore
+  const crystalDust = makeNearestPixelQuadTexture((px, rect) => {
+    rect(3, 1, 2, 6, '#3b2459');
+    rect(1, 3, 6, 2, '#3b2459');
+    rect(3, 2, 2, 4, '#e9d5ff');
+    rect(2, 3, 4, 2, '#d8b4fe');
+    px(3, 3, '#ffffff');
+  });
+
+  const violetSpore = makeNearestPixelQuadTexture((px, rect) => {
+    // Faceted 16-bit floating violet crystal spore diamond with dark plum outline
+    px(3, 0, '#2e104d');
+    px(4, 0, '#2e104d');
+    rect(2, 1, 4, 1, '#2e104d');
+    rect(1, 2, 6, 4, '#2e104d');
+    rect(2, 6, 4, 1, '#2e104d');
+    px(3, 7, '#2e104d');
+    px(4, 7, '#2e104d');
+    // 3-tone crystal facets
+    rect(3, 1, 2, 6, '#c084fc');
+    rect(2, 2, 4, 4, '#d8b4fe');
+    rect(2, 2, 2, 2, '#f5d0fe');
+    rect(4, 4, 2, 2, '#9333ea');
+    px(3, 3, '#ffffff');
+  });
+
+  // 3. CINDER RIDGE — Rising Volcanic Ash Flake + Crisp Glowing Ember Spark
+  const volcanicAsh = makeNearestPixelQuadTexture((px, rect) => {
+    // Jagged charred ash flake with crisp stepped pixel edges
+    rect(2, 2, 4, 4, '#1c1917');
+    px(1, 3, '#1c1917');
+    px(6, 4, '#1c1917');
+    px(3, 1, '#1c1917');
+    rect(3, 2, 2, 3, '#a8a29e');
+    px(2, 3, '#d6d3d1');
+    px(5, 4, '#78716c');
+  });
+
+  const emberSpark = makeNearestPixelQuadTexture((px, rect) => {
+    // Crisp rising pixel ember spark with fiery tail pixel
+    px(3, 1, '#9a3412');
+    px(4, 1, '#9a3412');
+    rect(2, 2, 4, 3, '#fb923c');
+    rect(3, 2, 2, 2, '#ffffff');
+    px(3, 5, '#ea580c');
+    px(4, 5, '#f97316');
+    px(3, 6, '#9a3412');
+  });
+
+  // 4. FROSTPEAK ISLE — Crisp Pixel Snow Fleck + Ice Crystal Glint
+  const snowFlake = makeNearestPixelQuadTexture((px, rect) => {
+    rect(3, 1, 2, 6, '#94a3b8');
+    rect(1, 3, 6, 2, '#94a3b8');
+    rect(2, 2, 4, 4, '#f8fafc');
+    rect(3, 3, 2, 2, '#ffffff');
+  });
+
+  const frostGlint = makeNearestPixelQuadTexture((px, rect) => {
+    px(3, 0, '#0284c7');
+    px(4, 0, '#0284c7');
+    rect(2, 2, 4, 4, '#7dd3fc');
+    rect(3, 1, 2, 6, '#e0f2fe');
+    rect(1, 3, 6, 2, '#e0f2fe');
+    rect(3, 3, 2, 2, '#ffffff');
+  });
+
+  cachedAmbientQuadTextures = {
+    wilds: {primary: leafMote, accent: firefly},
+    ruins: {primary: crystalDust, accent: violetSpore},
+    ridge: {primary: volcanicAsh, accent: emberSpark},
+    frost: {primary: snowFlake, accent: frostGlint},
+  };
+  return cachedAmbientQuadTextures;
 }

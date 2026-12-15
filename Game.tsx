@@ -1,7 +1,7 @@
 // tslint:disable
 /* eslint-disable */
 import {Canvas, useFrame, useThree} from '@react-three/fiber';
-import {Bloom, EffectComposer, Vignette} from '@react-three/postprocessing';
+import {Bloom, EffectComposer} from '@react-three/postprocessing';
 import {
   CapsuleCollider,
   Physics,
@@ -18,14 +18,28 @@ import React, {
   useState,
 } from 'react';
 import * as THREE from 'three';
-import {BattleArena3D} from './BattleArena3D';
+import {
+  BattleArena3D,
+  computeUltimateDimFactor,
+  getBattleHeroSlot,
+} from './BattleArena3D';
 import {
   getConfig,
   SETTLEMENTS,
   TOWN_AND_WORLD_INTERACTABLES,
 } from './constants';
 import {DungeonEnvironment} from './DungeonEnvironment';
-import {DUNGEONS, getBossSealProgress, isDungeonTileSafe} from './dungeons';
+import {
+  DUNGEONS,
+  getBossSealProgress,
+  getDungeonMiniBossPos,
+  getDungeonRoomAt,
+  getSafeDungeonSpawn,
+  isDungeonTileSafe,
+  isDungeonTileWalkable,
+  isWithinDungeonBounds,
+  type DungeonRoomDef,
+} from './dungeons';
 import {HeroVisual} from './HeroVisual';
 import {InputSnapshot, useInput} from './input';
 import {
@@ -36,31 +50,51 @@ import {
 import {approach, shapeStick, type TouchState} from './TouchControls';
 import type {
   BattleState,
+  DungeonGateFocusEvent,
   DungeonId,
   HeroMember,
   InteractableDef,
   PlayerMapPos,
   RpgMode,
+  SceneSpawn,
   SecretBossId,
   SideQuestId,
   TeleportRequest,
   VehicleId,
   WorldRegionId,
 } from './types';
-import {isBodyAlive, toVec3} from './utils';
+import {disposeAllBattleBackdrops} from './battleBackdrops';
+import {
+  checkFinalBossGate,
+  disposeTransientObjectTree,
+  ENCOUNTER_GRACE_SEC,
+  enforceNearestFilterOnScene,
+  isApproachingDarkCitadel,
+  isBodyAlive,
+  toVec3,
+  type DangerResetRequest,
+} from './utils';
 import {GameState, usePageVisibility} from './utils/helper';
 import {WorldEnvironment} from './WorldEnvironment';
 import {
   BATTLE_ARENA_X,
   canAirshipLand,
   canSailAt,
-  canWalkOnFoot,
+  canWalkInDungeonWithRadius,
+  canWalkOnFootWithRadius,
+  clampFollowerToWalkableTerrain,
   findDockBeachPoint,
+  findNearestDryPoint,
+  findNearestSafeDungeonPoint,
   getOverworldRegion,
+  getWalkSurfaceY,
+  resolveDungeonWallPillarSlide,
+  resolveOnFootWaterSlide,
   WORLD_MAX_X,
   WORLD_MAX_Z,
   WORLD_MIN_X,
   WORLD_MIN_Z,
+  type DungeonCollisionContext,
 } from './worldTerrain';
 
 declare interface PlaygroundWindow extends Window {
@@ -79,11 +113,24 @@ const PLAYER_SPAWN_POS: [number, number, number] = [0, 0, 9.5];
 const CAMERA_LERP_RATE = 5.5;
 const SUN_FOCUS_DISTANCE = 9;
 const SUN_SHADOW_EXTENT = 30;
-const BREADCRUMB_SIZE = 72;
+const BREADCRUMB_SIZE = 180;
+const BREADCRUMB_STEP = 0.12;
+const FOLLOWER_SPACING = [1.15, 2.3, 3.45] as const;
 const tempColorTarget = new THREE.Color();
 const tempVecTarget = new THREE.Vector3();
+const tempTrailSample = {x: 0, y: 0, z: 0, rotY: 0};
+const tempClampedFollower = {x: 0, z: 0};
+const tempMiniBossPos = {x: 0, z: 0, vx: 0, vz: 0};
 const DUST_COUNT = 22;
 const dustDummy = new THREE.Object3D();
+
+interface TrailPoint {
+  x: number;
+  y: number;
+  z: number;
+  rotY: number;
+  dist: number;
+}
 
 interface DustPuff {
   x: number;
@@ -103,6 +150,7 @@ export interface GameProps {
   gameStateRef: MutableRefObject<GameState>;
   externalInputRef?: MutableRefObject<InputSnapshot>;
   touchRef: MutableRefObject<TouchState>;
+  showTouchControls: boolean;
   isGameMenuOpen: boolean;
   isHowToPlayOpen: boolean;
   assistOnRef: MutableRefObject<boolean>;
@@ -118,6 +166,7 @@ export interface GameProps {
   party: HeroMember[];
   battle: BattleState | null;
   battleSpeed: 1 | 2;
+  highlightedBattleEnemyIdx: number | null;
   defeatedBosses: number[];
   isPartyPromoted: boolean;
   canPromote: boolean;
@@ -138,6 +187,8 @@ export interface GameProps {
   nearbyInteractable: InteractableDef | null;
   onNearbyChange: (def: InteractableDef | null) => void;
   onRegionChange: (region: WorldRegionId) => void;
+  onDungeonRoomChange: (room: DungeonRoomDef | null) => void;
+  onApproachingCitadelChange: (near: boolean) => void;
   onDangerChange: (pct: number) => void;
   onInteract: (def: InteractableDef) => void;
   onBoardVehicle: (v: 'ship' | 'airship') => void;
@@ -152,7 +203,11 @@ export interface GameProps {
     biome?: 'standard' | 'ocean' | 'frostpeak' | 'atoll',
   ) => void;
   onSelectBattleEnemy: (enemyIdx: number) => void;
+  onHoverBattleEnemy: (enemyIdx: number | null) => void;
+  sceneSpawn: SceneSpawn;
   teleportRequest: TeleportRequest;
+  dangerResetRequest: DangerResetRequest;
+  dungeonGateFocus: DungeonGateFocusEvent | null;
 }
 
 function isSafeRegion(r: WorldRegionId): boolean {
@@ -193,6 +248,8 @@ interface PartyExplorerRigProps {
   airshipPos: [number, number];
   onNearbyChange: (def: InteractableDef | null) => void;
   onRegionChange: (region: WorldRegionId) => void;
+  onDungeonRoomChange: (room: DungeonRoomDef | null) => void;
+  onApproachingCitadelChange: (near: boolean) => void;
   onDangerChange: (pct: number) => void;
   onInteract: (def: InteractableDef) => void;
   onVehicleAction: () => void;
@@ -205,7 +262,10 @@ interface PartyExplorerRigProps {
     dungeonId?: DungeonId,
     biome?: 'standard' | 'ocean' | 'frostpeak' | 'atoll',
   ) => void;
+  sceneSpawn: SceneSpawn;
   teleportRequest: TeleportRequest;
+  dangerResetRequest: DangerResetRequest;
+  dungeonGateFocus: DungeonGateFocusEvent | null;
 }
 
 const PartyExplorerRig = React.memo(function PartyExplorerRig({
@@ -235,6 +295,8 @@ const PartyExplorerRig = React.memo(function PartyExplorerRig({
   airshipPos,
   onNearbyChange,
   onRegionChange,
+  onDungeonRoomChange,
+  onApproachingCitadelChange,
   onDangerChange,
   onInteract,
   onVehicleAction,
@@ -243,7 +305,10 @@ const PartyExplorerRig = React.memo(function PartyExplorerRig({
   onDiscoverCampfire,
   onDiscoverTown,
   onTriggerEncounter,
+  sceneSpawn,
   teleportRequest,
+  dangerResetRequest,
+  dungeonGateFocus,
 }: PartyExplorerRigProps) {
   const bodyRef = useRef<RapierRigidBody>(null);
   const leaderGroupRef = useRef<THREE.Group>(null);
@@ -255,14 +320,49 @@ const PartyExplorerRig = React.memo(function PartyExplorerRig({
   const vehicleSprites = useRef(getVehiclePixelSprites());
   const {camera, size} = useThree();
 
-  const initialSpawn = useRef<[number, number, number]>([
-    Number.isFinite(playerPosRef.current.x)
-      ? playerPosRef.current.x
-      : PLAYER_SPAWN_POS[0],
-    0,
-    Number.isFinite(playerPosRef.current.z)
-      ? playerPosRef.current.z
-      : PLAYER_SPAWN_POS[2],
+  // Authoritative scene-matched initial spawn: reads immutable `sceneSpawn` React state
+  // (immune to overworld/dungeon `useFrame` race conditions on `playerPosRef`) and validates
+  // every dungeon spawn against the dungeon's walkable 13x13 grid so the party can NEVER
+  // spawn outside the dungeon in an empty void.
+  const initialSpawn = useRef<[number, number, number]>(
+    (() => {
+      const expectedSceneKey = activeDungeon ?? 'overworld';
+      const matchesScene = sceneSpawn.sceneKey === expectedSceneKey;
+      const candX = matchesScene
+        ? sceneSpawn.x
+        : Number.isFinite(playerPosRef.current.x)
+          ? playerPosRef.current.x
+          : PLAYER_SPAWN_POS[0];
+      const candZ = matchesScene
+        ? sceneSpawn.z
+        : Number.isFinite(playerPosRef.current.z)
+          ? playerPosRef.current.z
+          : PLAYER_SPAWN_POS[2];
+      if (activeDungeon) {
+        const [safeX, safeZ] = getSafeDungeonSpawn(
+          DUNGEONS[activeDungeon],
+          candX,
+          candZ,
+        );
+        return [safeX, 0, safeZ];
+      }
+      return [
+        Number.isFinite(candX) ? candX : PLAYER_SPAWN_POS[0],
+        0,
+        Number.isFinite(candZ) ? candZ : PLAYER_SPAWN_POS[2],
+      ];
+    })(),
+  );
+
+  const initialRotY = useRef<number>(
+    sceneSpawn.sceneKey === (activeDungeon ?? 'overworld')
+      ? sceneSpawn.rotY
+      : (playerPosRef.current.rotY ?? 0),
+  );
+
+  const lastValidDungeonPosRef = useRef<[number, number]>([
+    initialSpawn.current[0],
+    initialSpawn.current[2],
   ]);
 
   const player = useRef({
@@ -271,23 +371,159 @@ const PartyExplorerRig = React.memo(function PartyExplorerRig({
       0,
       initialSpawn.current[2],
     ),
-    rotY: playerPosRef.current.rotY ?? 0,
+    rotY: initialRotY.current,
     vx: 0,
     vz: 0,
   });
 
-  // Trail buffer for the 3 party companions walking smoothly behind the leader
-  const trailRef = useRef(
-    Array.from({length: BREADCRUMB_SIZE}, (_, i) => ({
+  // Arc-length-parameterized valid breadcrumb polyline so trailing party companions
+  // trace the leader's exact valid footsteps single-file across bridges & along riverbanks
+  // without ever cutting corners into water!
+  const trailRef = useRef<TrailPoint[]>(
+    Array.from({length: BREADCRUMB_SIZE}, () => ({
       x: initialSpawn.current[0],
-      z: initialSpawn.current[2] + i * 0.08,
+      y: 0,
+      z: initialSpawn.current[2],
       rotY: playerPosRef.current.rotY ?? 0,
+      dist: 0,
     })),
   );
   const trailHeadRef = useRef(0);
+  const trailCountRef = useRef(1);
+  const totalTrailDistRef = useRef(0);
+  const followerDistRef = useRef<[number, number, number]>([0, 0, 0]);
   const lastTrailPosRef = useRef(
     new THREE.Vector3(initialSpawn.current[0], 0, initialSpawn.current[2]),
   );
+
+  // Reset the follower breadcrumb queue and snap all 3 trailing heroes cleanly behind
+  // the Party Leader on validated walkable ground (never clipping riverbanks or walls).
+  const seedValidTrail = useCallback(
+    (originX: number, originZ: number, rotY: number, dungeonId: DungeonId | null) => {
+      const isDungeon = Boolean(dungeonId);
+      const dDef = dungeonId ? DUNGEONS[dungeonId] : null;
+      const [safeX, safeZ] = dDef
+        ? getSafeDungeonSpawn(dDef, originX, originZ)
+        : findNearestDryPoint(originX, originZ, 0.44);
+      const safeY = isDungeon ? 0 : getWalkSurfaceY(safeX, safeZ);
+
+      // Prefer directly behind the leader's current heading (+sin(rotY), +cos(rotY)),
+      // then fall back to cardinal & diagonal directions that stay 100% on valid ground.
+      const backX = Math.sin(rotY);
+      const backZ = Math.cos(rotY);
+      const diag = 0.7071;
+      const dirs: Array<[number, number]> = [
+        [backX, backZ],
+        [0, 1],
+        [0, -1],
+        [1, 0],
+        [-1, 0],
+        [diag, diag],
+        [-diag, diag],
+        [diag, -diag],
+        [-diag, -diag],
+      ];
+
+      let chosenDx = 0;
+      let chosenDz = 0;
+      let bestReachSteps = 0;
+      for (const [dx, dz] of dirs) {
+        let validSteps = 0;
+        for (let step = 1; step <= 32; step++) {
+          const tx = safeX + dx * step * BREADCRUMB_STEP;
+          const tz = safeZ + dz * step * BREADCRUMB_STEP;
+          const ok = dDef
+            ? isDungeonTileWalkable(dDef, tx, tz)
+            : canWalkOnFootWithRadius(tx, tz, 0.44);
+          if (!ok) break;
+          validSteps = step;
+        }
+        if (validSteps > bestReachSteps) {
+          bestReachSteps = validSteps;
+          chosenDx = dx;
+          chosenDz = dz;
+          if (validSteps >= 32) break;
+        }
+      }
+
+      const seedCount = 34; // ~4.08m of validated behind-leader breadcrumbs
+      const maxValidDist = bestReachSteps * BREADCRUMB_STEP;
+      const buf = trailRef.current;
+      for (let i = 0; i < seedCount; i++) {
+        const stepsBack = seedCount - 1 - i;
+        const backDist = Math.min(maxValidDist, stepsBack * BREADCRUMB_STEP);
+        let px = safeX + chosenDx * backDist;
+        let pz = safeZ + chosenDz * backDist;
+        if (!isDungeon) {
+          clampFollowerToWalkableTerrain(
+            px,
+            pz,
+            safeX,
+            safeZ,
+            tempClampedFollower,
+            0.44,
+          );
+          px = tempClampedFollower.x;
+          pz = tempClampedFollower.z;
+        }
+        const py = isDungeon ? 0 : getWalkSurfaceY(px, pz);
+        buf[i] = {
+          x: px,
+          y: py,
+          z: pz,
+          rotY,
+          dist: i * BREADCRUMB_STEP,
+        };
+      }
+      trailHeadRef.current = seedCount - 1;
+      trailCountRef.current = seedCount;
+      totalTrailDistRef.current = (seedCount - 1) * BREADCRUMB_STEP;
+      lastTrailPosRef.current.set(safeX, safeY, safeZ);
+
+      for (let i = 0; i < 3; i++) {
+        const d = Math.max(0, totalTrailDistRef.current - FOLLOWER_SPACING[i]);
+        followerDistRef.current[i] = d;
+        const fGrp = followerRefs.current[i];
+        if (fGrp) {
+          const back = Math.min(maxValidDist, FOLLOWER_SPACING[i]);
+          let fx = safeX + chosenDx * back;
+          let fz = safeZ + chosenDz * back;
+          if (!isDungeon) {
+            clampFollowerToWalkableTerrain(
+              fx,
+              fz,
+              safeX,
+              safeZ,
+              tempClampedFollower,
+              0.44,
+            );
+            fx = tempClampedFollower.x;
+            fz = tempClampedFollower.z;
+          }
+          const fy = isDungeon ? 0 : getWalkSurfaceY(fx, fz);
+          fGrp.position.set(fx, fy, fz);
+          fGrp.rotation.y = rotY;
+        }
+      }
+    },
+    [],
+  );
+
+  // Initialize validated follower breadcrumbs & sync playerPosRef once on mount
+  useEffect(() => {
+    playerPosRef.current = {
+      x: initialSpawn.current[0],
+      z: initialSpawn.current[2],
+      rotY: initialRotY.current,
+    };
+    seedValidTrail(
+      initialSpawn.current[0],
+      initialSpawn.current[2],
+      initialRotY.current,
+      activeDungeon,
+    );
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const nearbyIdRef = useRef<string | null>(null);
   const nearbyDefRef = useRef<InteractableDef | null>(null);
@@ -295,6 +531,37 @@ const PartyExplorerRig = React.memo(function PartyExplorerRig({
     activeDungeon ??
       getOverworldRegion(initialSpawn.current[0], initialSpawn.current[2]),
   );
+  const dungeonRoomIdRef = useRef<string | null>(null);
+  const dungeonColCtxRef = useRef<DungeonCollisionContext>({
+    dungeonId: activeDungeon ?? 'mossback_hollow',
+    activatedSwitches: activatedDungeonSwitches,
+    unlockedDoors: unlockedDungeonDoors,
+    defeatedMiniBosses,
+    openedSecretWalls,
+  });
+  dungeonColCtxRef.current.dungeonId = activeDungeon ?? 'mossback_hollow';
+  dungeonColCtxRef.current.activatedSwitches = activatedDungeonSwitches;
+  dungeonColCtxRef.current.unlockedDoors = unlockedDungeonDoors;
+  dungeonColCtxRef.current.defeatedMiniBosses = defeatedMiniBosses;
+  dungeonColCtxRef.current.openedSecretWalls = openedSecretWalls;
+
+  // Report initial dungeon room immediately on mount / dungeon switch
+  useEffect(() => {
+    if (!activeDungeon) {
+      if (dungeonRoomIdRef.current !== null) {
+        dungeonRoomIdRef.current = null;
+        onDungeonRoomChange(null);
+      }
+      return;
+    }
+    const rm = getDungeonRoomAt(
+      DUNGEONS[activeDungeon],
+      initialSpawn.current[0],
+      initialSpawn.current[2],
+    );
+    dungeonRoomIdRef.current = rm.id;
+    onDungeonRoomChange(rm);
+  }, [activeDungeon, onDungeonRoomChange]);
   const lastVehicleStatusRef = useRef<{canDockBeach: boolean; canLandGrass: boolean}>({
     canDockBeach: false,
     canLandGrass: false,
@@ -315,7 +582,11 @@ const PartyExplorerRig = React.memo(function PartyExplorerRig({
   const wasConfirmRef = useRef(false);
   const encounterCooldownRef = useRef(1.5);
   const prevTeleportRef = useRef(teleportRequest.token);
+  const prevDangerResetRef = useRef(dangerResetRequest.token);
+  const nearCitadelRef = useRef(false);
   const prevModeRef = useRef<RpgMode>(mode);
+  const partyOrderKey = party.map((h) => h.id).join('|');
+  const prevPartyOrderRef = useRef<string>(partyOrderKey);
   const discoveredRef = useRef<Set<string>>(new Set(discoveredCampfires));
   const discoveredTownsRef = useRef<Set<string>>(new Set(discoveredTowns));
 
@@ -352,8 +623,13 @@ const PartyExplorerRig = React.memo(function PartyExplorerRig({
   useEffect(() => {
     if (teleportRequest.token === prevTeleportRef.current) return;
     prevTeleportRef.current = teleportRequest.token;
-    const destX = teleportRequest.x;
-    const destZ = teleportRequest.z;
+    const rawDestX = teleportRequest.x;
+    const rawDestZ = teleportRequest.z;
+    const [destX, destZ] = activeDungeon
+      ? getSafeDungeonSpawn(DUNGEONS[activeDungeon], rawDestX, rawDestZ)
+      : activeVehicle === 'none'
+        ? findNearestDryPoint(rawDestX, rawDestZ, 0.42)
+        : [rawDestX, rawDestZ];
     const body = bodyRef.current;
     if (body && isBodyAlive(body)) {
       body.setTranslation(
@@ -362,33 +638,56 @@ const PartyExplorerRig = React.memo(function PartyExplorerRig({
       );
       body.setLinvel({x: 0, y: 0, z: 0}, true);
     }
+    if (activeDungeon) {
+      lastValidDungeonPosRef.current = [destX, destZ];
+    }
     player.current.pos.set(destX, 0, destZ);
     player.current.rotY = 0;
     player.current.vx = 0;
     player.current.vz = 0;
     playerPosRef.current = {x: destX, z: destZ, rotY: 0};
-    lastTrailPosRef.current.set(destX, 0, destZ);
-    encounterCooldownRef.current = 2.0;
+    encounterCooldownRef.current = Math.max(
+      encounterCooldownRef.current,
+      ENCOUNTER_GRACE_SEC.fastTravel,
+    );
     dangerRef.current = 0;
     lastReportedDangerRef.current = 0;
     onDangerChange(0);
-    for (let i = 0; i < BREADCRUMB_SIZE; i++) {
-      trailRef.current[i] = {x: destX, z: destZ + i * 0.08, rotY: 0};
-    }
-    for (let i = 0; i < 3; i++) {
-      const fGrp = followerRefs.current[i];
-      if (fGrp) fGrp.position.set(destX, 0, destZ + (i + 1) * 1.1);
-    }
-  }, [teleportRequest, activeVehicle, onDangerChange, playerPosRef]);
+    seedValidTrail(destX, destZ, 0, activeDungeon);
+  }, [
+    teleportRequest,
+    activeVehicle,
+    activeDungeon,
+    onDangerChange,
+    playerPosRef,
+    seedValidTrail,
+  ]);
 
-  // Clear residual momentum whenever switching between Overworld & Indoor Dungeons
+  // Explicit Danger Meter Grace Period reset (Battle Win/Flee, Field Campfire Rest, Inn, Fast Travel)
+  useEffect(() => {
+    if (dangerResetRequest.token === prevDangerResetRef.current) return;
+    prevDangerResetRef.current = dangerResetRequest.token;
+    dangerRef.current = 0;
+    lastReportedDangerRef.current = 0;
+    encounterCooldownRef.current = Math.max(
+      encounterCooldownRef.current,
+      dangerResetRequest.graceSec,
+    );
+    onDangerChange(0);
+  }, [dangerResetRequest, onDangerChange]);
+
+  // Clear residual momentum & citadel proximity prompt whenever switching between Overworld & Indoor Dungeons
   useEffect(() => {
     player.current.vx = 0;
     player.current.vz = 0;
     nearbyIdRef.current = null;
     nearbyDefRef.current = null;
     onNearbyChange(null);
-  }, [activeDungeon, onNearbyChange]);
+    if (activeDungeon && nearCitadelRef.current) {
+      nearCitadelRef.current = false;
+      onApproachingCitadelChange(false);
+    }
+  }, [activeDungeon, onNearbyChange, onApproachingCitadelChange]);
 
   // Keep vehicle proximity / landing indicators clean on vehicle mode switch
   useEffect(() => {
@@ -402,16 +701,69 @@ const PartyExplorerRig = React.memo(function PartyExplorerRig({
     }
   }, [activeVehicle, onNearbyChange, onDangerChange]);
 
-  // Brief encounter grace period when returning from battle
+  // Reset follower breadcrumb queue & snap all 3 trailing heroes cleanly behind the Party Leader
+  // whenever switching the Party Leader or reordering formation in Stats & Gear
   useEffect(() => {
-    if (prevModeRef.current === 'BATTLE' && mode === 'EXPLORE') {
-      encounterCooldownRef.current = 2.6;
-      dangerRef.current = 0;
-      lastReportedDangerRef.current = 0;
-      onDangerChange(0);
+    if (partyOrderKey === prevPartyOrderRef.current) return;
+    prevPartyOrderRef.current = partyOrderKey;
+    if (activeVehicle === 'none' || Boolean(activeDungeon)) {
+      seedValidTrail(
+        player.current.pos.x,
+        player.current.pos.z,
+        player.current.rotY,
+        activeDungeon,
+      );
+    }
+  }, [partyOrderKey, activeVehicle, activeDungeon, seedValidTrail]);
+
+  // Immediately kill residual momentum, sprint visuals & pending taps whenever paused or leaving EXPLORE,
+  // and reset/snap all 3 trailing heroes cleanly behind the Party Leader when exiting buildings, shrines, or battles!
+  useEffect(() => {
+    const prevMode = prevModeRef.current;
+    if (!enabled || mode !== 'EXPLORE') {
+      player.current.vx = 0;
+      player.current.vz = 0;
+      wasConfirmRef.current = true;
+      if (touchRef.current.taps.interact) {
+        touchRef.current.taps.interact = 0;
+      }
+      const body = bodyRef.current;
+      if (body && isBodyAlive(body)) {
+        body.setLinvel({x: 0, y: 0, z: 0}, true);
+      }
+      setMoving(false);
+      setSprinting(false);
+    }
+    if (prevMode !== 'EXPLORE' && mode === 'EXPLORE') {
+      if (prevMode === 'BATTLE') {
+        encounterCooldownRef.current = Math.max(
+          encounterCooldownRef.current,
+          ENCOUNTER_GRACE_SEC.battleWin,
+        );
+        dangerRef.current = 0;
+        lastReportedDangerRef.current = 0;
+        onDangerChange(0);
+      }
+      // Snap all 3 trailing heroes cleanly behind leader after exiting Inn, Shops, Guild Hall, Shrines, Dialogue, or Battle
+      if (activeVehicle === 'none' || Boolean(activeDungeon)) {
+        seedValidTrail(
+          player.current.pos.x,
+          player.current.pos.z,
+          player.current.rotY,
+          activeDungeon,
+        );
+      }
     }
     prevModeRef.current = mode;
-  }, [mode, onDangerChange]);
+  }, [
+    enabled,
+    mode,
+    activeVehicle,
+    activeDungeon,
+    touchRef,
+    onDangerChange,
+    seedValidTrail,
+  ]);
 
   // Responsive portrait FOV adjustment
   useEffect(() => {
@@ -456,26 +808,85 @@ const PartyExplorerRig = React.memo(function PartyExplorerRig({
       return;
     }
 
-    // 2. BATTLE CAMERA: Dramatic 3D diorama framing with heavy screen shake & hit-stop
+    // 2. BATTLE CAMERA: Dramatic 3D diorama framing + Level-4 Signature Dynamic Camera Zoom + Shake & Hit-Stop
     if (mode === 'BATTLE') {
+      const bossFrameBoost = battle?.isBoss ? 1.16 : 1.0;
+      const isPortrait = aspect < 1;
+      // Lower heroic diorama camera angle so portrait screens frame heroes/monsters tightly
+      // above the bottom battle UI while filling the upper vista with layered pixel-art parallax scenery
+      const baseCamY = isPortrait
+        ? (battle?.isBoss ? 4.35 : 3.9) * bossFrameBoost
+        : (battle?.isBoss ? 4.05 : 3.65) * bossFrameBoost;
+      const baseCamZ = isPortrait
+        ? (aspect < 0.6 ? 15.6 : 13.4) * bossFrameBoost
+        : 10.6 * bossFrameBoost;
+      const baseLookY = isPortrait
+        ? battle?.isBoss
+          ? 2.45
+          : 1.95
+        : battle?.isBoss
+          ? 2.15
+          : 1.5;
+
       let shakeX = 0;
       let shakeY = 0;
       let punchZ = 0;
+      let zoomEnv = 0;
+      let zoomCamX = BATTLE_ARENA_X;
+      let zoomCamY = baseCamY;
+      let zoomCamZ = baseCamZ;
+      let zoomLookX = BATTLE_ARENA_X + (!isPortrait && battle?.isBoss ? 0.35 : 0);
+      let zoomLookY = baseLookY;
+      let zoomLookZ = -0.5;
+
       if (battle?.vfx) {
         const vfx = battle.vfx;
         const ageMs = performance.now() - vfx.timestamp;
         const hitStopMs = vfx.hitStopMs ?? 0;
         const isHeavy = vfx.impactTier === 'heavy';
+        const cutInMs = vfx.isUltimate ? (vfx.cutInDurationMs ?? 0) : 0;
 
-        // Trigger brief hit-stop & screen shake on all attacks and ALL heavy hits (Crits, Shield Breaks & Level-4 Ultimates including Mass Heal / Divine Bastion)
-        if ((vfx.kind !== 'heal' && vfx.kind !== 'buff') || isHeavy) {
-          if (hitStopMs > 0 && ageMs < hitStopMs) {
+        // Dynamic camera zoom-in toward the casting hero during Level-4 Signature Cut-In (0.8s at 1x / 0.45s at 2x)
+        if (cutInMs > 0 && vfx.actorSide === 'hero') {
+          const zoomEndMs = cutInMs * 1.12;
+          if (ageMs >= 0 && ageMs < zoomEndMs) {
+            const rampIn = cutInMs * 0.22;
+            const holdEnd = cutInMs * 0.68;
+            if (ageMs < rampIn) {
+              const u = ageMs / Math.max(1, rampIn);
+              zoomEnv = 1 - Math.pow(1 - u, 3);
+            } else if (ageMs <= holdEnd) {
+              zoomEnv = 1;
+            } else {
+              const u = (ageMs - holdEnd) / Math.max(1, zoomEndMs - holdEnd);
+              zoomEnv = 1 - u * u;
+            }
+            const slot = getBattleHeroSlot(vfx.actorIndex, isPortrait);
+            const casterX = slot[0] + (isPortrait ? 0.9 : 1.45);
+            const casterZ = slot[2];
+            zoomCamX = casterX + (isPortrait ? 0.65 : 1.15);
+            zoomCamY = isPortrait ? 2.85 : 2.55;
+            zoomCamZ = casterZ + (isPortrait ? 8.6 : 6.4);
+            zoomLookX = casterX + 0.55;
+            zoomLookY = 1.68;
+            zoomLookZ = casterZ;
+          }
+        }
+
+        // Trigger brief hit-stop & screen shake on all attacks and ALL heavy hits (synced to cut-in impact beat!)
+        const impactStartMs = cutInMs > 0 ? cutInMs * 0.48 : 0;
+        const impactAgeMs = ageMs - impactStartMs;
+        if (
+          impactAgeMs >= 0 &&
+          ((vfx.kind !== 'heal' && vfx.kind !== 'buff') || isHeavy)
+        ) {
+          if (hitStopMs > 0 && impactAgeMs < hitStopMs) {
             // Crisp freeze-frame micro-jolt & dramatic punch-in on Crits / Shield Breaks / Level-4 Ultimates
-            shakeX = ((Math.floor(ageMs / 18) % 2) * 2 - 1) * 0.18;
+            shakeX = ((Math.floor(impactAgeMs / 18) % 2) * 2 - 1) * 0.18;
             shakeY = 0.08;
             punchZ = -0.58;
           } else {
-            const postAge = Math.max(0, ageMs - hitStopMs) / 1000;
+            const postAge = Math.max(0, impactAgeMs - hitStopMs) / 1000;
             const dur = isHeavy ? 0.38 : 0.24;
             if (postAge < dur) {
               const decay = 1 - postAge / dur;
@@ -487,43 +898,31 @@ const PartyExplorerRig = React.memo(function PartyExplorerRig({
           }
         }
       }
-      const bossFrameBoost = battle?.isBoss ? 1.16 : 1.0;
-      const isPortrait = aspect < 1;
-      // Lower heroic diorama camera angle so portrait screens frame heroes/monsters tightly
-      // above the bottom battle UI while filling the upper vista with layered pixel-art parallax scenery
-      const camY = isPortrait
-        ? (battle?.isBoss ? 4.35 : 3.9) * bossFrameBoost
-        : (battle?.isBoss ? 4.05 : 3.65) * bossFrameBoost;
-      const camZ = isPortrait
-        ? (aspect < 0.6 ? 15.6 : 13.4) * bossFrameBoost
-        : 10.6 * bossFrameBoost;
-      const lookY = isPortrait
-        ? battle?.isBoss
-          ? 2.45
-          : 1.95
-        : battle?.isBoss
-          ? 2.15
-          : 1.5;
+
+      const targetX = THREE.MathUtils.lerp(BATTLE_ARENA_X, zoomCamX, zoomEnv);
+      const targetY = THREE.MathUtils.lerp(baseCamY, zoomCamY, zoomEnv);
+      const targetZ = THREE.MathUtils.lerp(baseCamZ, zoomCamZ, zoomEnv);
 
       camDesired.set(
-        BATTLE_ARENA_X + shakeX,
-        camY + shakeY,
-        camZ + punchZ,
+        targetX + shakeX,
+        targetY + shakeY,
+        targetZ + punchZ,
       );
       if (Math.abs(camera.position.x - BATTLE_ARENA_X) > 40) {
         camera.position.copy(camDesired);
       } else {
-        camera.position.lerp(
-          camDesired,
-          Math.min(1, (shakeX !== 0 ? 22 : 7) * dt),
-        );
+        const camLerpSpeed = shakeX !== 0 ? 22 : zoomEnv > 0.01 ? 13 : 8;
+        camera.position.lerp(camDesired, Math.min(1, camLerpSpeed * dt));
       }
       camLookAt.set(
-        BATTLE_ARENA_X +
-          (!isPortrait && battle?.isBoss ? 0.35 : 0) +
+        THREE.MathUtils.lerp(
+          BATTLE_ARENA_X + (!isPortrait && battle?.isBoss ? 0.35 : 0),
+          zoomLookX,
+          zoomEnv,
+        ) +
           shakeX * 0.3,
-        lookY + shakeY * 0.25,
-        -0.5,
+        THREE.MathUtils.lerp(baseLookY, zoomLookY, zoomEnv) + shakeY * 0.25,
+        THREE.MathUtils.lerp(-0.5, zoomLookZ, zoomEnv),
       );
       camera.lookAt(camLookAt);
       return;
@@ -563,8 +962,9 @@ const PartyExplorerRig = React.memo(function PartyExplorerRig({
     const lenSq = moveDir.lengthSq();
     if (lenSq > 1) moveDir.normalize();
 
+    const isExploringActive = enabled && mode === 'EXPLORE';
     const wantsSprint =
-      Boolean(actions?.sprint) || sprintToggleRef.current;
+      isExploringActive && (Boolean(actions?.sprint) || sprintToggleRef.current);
     const vehicleSpeedMult =
       activeVehicle === 'airship'
         ? wantsSprint
@@ -578,13 +978,20 @@ const PartyExplorerRig = React.memo(function PartyExplorerRig({
             ? 1.52
             : 1.0;
     const maxSpeed = getConfig('playerSpeed') * vehicleSpeedMult;
-    const targetVx = lenSq > 0.002 ? moveDir.x * maxSpeed : 0;
-    const targetVz = lenSq > 0.002 ? moveDir.z * maxSpeed : 0;
+    const targetVx =
+      isExploringActive && lenSq > 0.002 ? moveDir.x * maxSpeed : 0;
+    const targetVz =
+      isExploringActive && lenSq > 0.002 ? moveDir.z * maxSpeed : 0;
     const accelRate =
       lenSq > 0.002 ? getConfig('steerRate') : getConfig('steerReturnRate');
 
-    p.vx = approach(p.vx, targetVx, accelRate, dt);
-    p.vz = approach(p.vz, targetVz, accelRate, dt);
+    if (isExploringActive) {
+      p.vx = approach(p.vx, targetVx, accelRate, dt);
+      p.vz = approach(p.vz, targetVz, accelRate, dt);
+    } else {
+      p.vx = 0;
+      p.vz = 0;
+    }
 
     const speedSq = p.vx * p.vx + p.vz * p.vz;
     const isMovingNow = enabled && mode === 'EXPLORE' && speedSq > 0.25;
@@ -645,31 +1052,58 @@ const PartyExplorerRig = React.memo(function PartyExplorerRig({
       body.setTranslation({x: nx, y: 0.1, z: nz}, true);
       body.setLinvel({x: 0, y: 0, z: 0}, true);
     } else {
-      // ON FOOT (Overworld + Indoor Dungeons) with Ocean & Mountain Ring boundary guard
+      // ON FOOT (Overworld Water Sliding + Indoor Dungeon Wall/Gate/Pillar Sliding from worldTerrain.ts)
       const curVel = body.linvel();
       let vxOut = enabled && mode === 'EXPLORE' ? p.vx : 0;
       let vzOut = enabled && mode === 'EXPLORE' ? p.vz : 0;
 
-      if (!activeDungeon) {
-        const curT = body.translation();
-        const lookAhead = 0.62;
-        const predX = curT.x + Math.sign(vxOut) * Math.min(lookAhead, Math.abs(vxOut * dt) + 0.38);
-        const predZ = curT.z + Math.sign(vzOut) * Math.min(lookAhead, Math.abs(vzOut * dt) + 0.38);
-        if (vxOut !== 0 && !canWalkOnFoot(predX, curT.z)) {
-          vxOut = 0;
-          p.vx = 0;
-        }
-        if (vzOut !== 0 && !canWalkOnFoot(curT.x, predZ)) {
-          vzOut = 0;
-          p.vz = 0;
-        }
-        if (vxOut !== 0 && vzOut !== 0 && !canWalkOnFoot(predX, predZ)) {
-          // Slide cleanly along whichever axis remains valid instead of freezing diagonally
-          if (Math.abs(vxOut) >= Math.abs(vzOut)) {
-            vzOut = 0;
-          } else {
+      const curT = body.translation();
+      const stepDt = Math.max(dt, 1 / 60);
+      const desiredX = curT.x + vxOut * stepDt;
+      const desiredZ = curT.z + vzOut * stepDt;
+
+      if (activeDungeon) {
+        const dSlide = resolveDungeonWallPillarSlide(
+          curT.x,
+          curT.z,
+          desiredX,
+          desiredZ,
+          dungeonColCtxRef.current,
+          0.44,
+        );
+        if (dSlide.blockedX) {
+          vxOut = (dSlide.x - curT.x) / stepDt;
+          if (Math.abs(vxOut) < 0.08) {
             vxOut = 0;
+            p.vx = 0;
           }
+        }
+        if (dSlide.blockedZ) {
+          vzOut = (dSlide.z - curT.z) / stepDt;
+          if (Math.abs(vzOut) < 0.08) {
+            vzOut = 0;
+            p.vz = 0;
+          }
+        }
+      } else {
+        // Smooth separate X/Z axis sliding against Alderbrook walls, corner bastions,
+        // gatehouse pillars, bridge railings, and recessed PixelWater riverbanks!
+        const slide = resolveOnFootWaterSlide(
+          curT.x,
+          curT.z,
+          desiredX,
+          desiredZ,
+          0.43,
+        );
+        if (slide.blockedX) {
+          const adjVx = (slide.x - curT.x) / stepDt;
+          vxOut = Math.abs(adjVx) < 0.06 ? 0 : adjVx;
+          if (vxOut === 0) p.vx = 0;
+        }
+        if (slide.blockedZ) {
+          const adjVz = (slide.z - curT.z) / stepDt;
+          vzOut = Math.abs(adjVz) < 0.06 ? 0 : adjVz;
+          if (vzOut === 0) p.vz = 0;
         }
       }
 
@@ -683,18 +1117,103 @@ const PartyExplorerRig = React.memo(function PartyExplorerRig({
       );
 
       const t = body.translation();
-      if (t.y > 0.35 || t.y < -0.5) {
-        body.setTranslation({x: t.x, y: 0.05, z: t.z}, true);
-      }
-      if (!activeDungeon && !canWalkOnFoot(t.x, t.z)) {
-        body.setTranslation({x: p.pos.x, y: 0.08, z: p.pos.z}, true);
-        body.setLinvel({x: 0, y: 0, z: 0}, true);
+      if (activeDungeon) {
+        const dDef = DUNGEONS[activeDungeon];
+        const dCtx = dungeonColCtxRef.current;
+        if (!isWithinDungeonBounds(dDef, t.x, t.z) || !Number.isFinite(t.y)) {
+          // Hard safety rescue: never allow physics body to escape into the dungeon void
+          const [safeX, safeZ] = findNearestSafeDungeonPoint(
+            lastValidDungeonPosRef.current[0],
+            lastValidDungeonPosRef.current[1],
+            dCtx,
+            0.44,
+          );
+          body.setTranslation({x: safeX, y: 0.06, z: safeZ}, true);
+          body.setLinvel({x: 0, y: 0, z: 0}, true);
+          p.pos.set(safeX, 0, safeZ);
+          movedDist = 0;
+        } else if (!canWalkInDungeonWithRadius(t.x, t.z, dCtx, 0.4)) {
+          // Enforce worldTerrain.ts wall/gate/pillar boundary cleanly with smooth slide rescue
+          const rescued = resolveDungeonWallPillarSlide(
+            p.pos.x,
+            p.pos.z,
+            t.x,
+            t.z,
+            dCtx,
+            0.42,
+          );
+          const [finalX, finalZ] = canWalkInDungeonWithRadius(
+            rescued.x,
+            rescued.z,
+            dCtx,
+            0.4,
+          )
+            ? [rescued.x, rescued.z]
+            : findNearestSafeDungeonPoint(p.pos.x, p.pos.z, dCtx, 0.44);
+          body.setTranslation({x: finalX, y: 0.06, z: finalZ}, true);
+          body.setLinvel(
+            {
+              x: rescued.blockedX ? 0 : vxOut,
+              y: 0,
+              z: rescued.blockedZ ? 0 : vzOut,
+            },
+            true,
+          );
+          movedDist = Math.hypot(finalX - p.pos.x, finalZ - p.pos.z);
+          p.pos.set(finalX, 0, finalZ);
+        } else {
+          if (t.y > 0.35 || t.y < -0.5) {
+            body.setTranslation({x: t.x, y: 0.05, z: t.z}, true);
+          }
+          if (isDungeonTileWalkable(dDef, t.x, t.z)) {
+            lastValidDungeonPosRef.current[0] = t.x;
+            lastValidDungeonPosRef.current[1] = t.z;
+          }
+          movedDist = Math.hypot(t.x - p.pos.x, t.z - p.pos.z);
+          p.pos.set(t.x, 0, t.z);
+        }
       } else {
-        movedDist = Math.hypot(t.x - p.pos.x, t.z - p.pos.z);
-        p.pos.set(t.x, 0, t.z);
+        if (t.y > 0.35 || t.y < -0.5) {
+          body.setTranslation({x: t.x, y: 0.05, z: t.z}, true);
+        }
+        if (!canWalkOnFootWithRadius(t.x, t.z, 0.4)) {
+          // Resolve smoothly onto dry bank, bridge deck, or clear of Alderbrook walls/pillars
+          const rescued = resolveOnFootWaterSlide(
+            p.pos.x,
+            p.pos.z,
+            t.x,
+            t.z,
+            0.42,
+          );
+          const [finalX, finalZ] = canWalkOnFootWithRadius(
+            rescued.x,
+            rescued.z,
+            0.4,
+          )
+            ? [rescued.x, rescued.z]
+            : findNearestDryPoint(p.pos.x, p.pos.z, 0.44);
+          body.setTranslation({x: finalX, y: 0.06, z: finalZ}, true);
+          body.setLinvel(
+            {
+              x: rescued.blockedX ? 0 : vxOut,
+              y: 0,
+              z: rescued.blockedZ ? 0 : vzOut,
+            },
+            true,
+          );
+          movedDist = Math.hypot(finalX - p.pos.x, finalZ - p.pos.z);
+          p.pos.set(finalX, 0, finalZ);
+        } else {
+          movedDist = Math.hypot(t.x - p.pos.x, t.z - p.pos.z);
+          p.pos.set(t.x, 0, t.z);
+        }
       }
     }
 
+    leaderGroup.position.y =
+      !activeDungeon && activeVehicle === 'none'
+        ? getWalkSurfaceY(p.pos.x, p.pos.z)
+        : 0;
     leaderGroup.rotation.y = p.rotY;
     playerPosRef.current.x = p.pos.x;
     playerPosRef.current.z = p.pos.z;
@@ -790,37 +1309,113 @@ const PartyExplorerRig = React.memo(function PartyExplorerRig({
       dustMesh.instanceMatrix.needsUpdate = true;
     }
 
-    // Record breadcrumb every 0.14m so 3 companions trail gracefully behind leader
-    if (
-      activeVehicle === 'none' &&
-      Math.hypot(
+    // Record validated arc-length breadcrumb every 0.12m along leader's walkable path
+    if (activeVehicle === 'none') {
+      const stepD = Math.hypot(
         p.pos.x - lastTrailPosRef.current.x,
         p.pos.z - lastTrailPosRef.current.z,
-      ) >= 0.14
-    ) {
-      trailHeadRef.current = (trailHeadRef.current + 1) % BREADCRUMB_SIZE;
-      trailRef.current[trailHeadRef.current] = {
-        x: p.pos.x,
-        z: p.pos.z,
-        rotY: p.rotY,
-      };
-      lastTrailPosRef.current.set(p.pos.x, 0, p.pos.z);
-    }
+      );
+      const leaderIsValid = activeDungeon
+        ? canWalkInDungeonWithRadius(
+            p.pos.x,
+            p.pos.z,
+            dungeonColCtxRef.current,
+            0.38,
+          )
+        : canWalkOnFootWithRadius(p.pos.x, p.pos.z, 0.42);
+      if (leaderIsValid && stepD >= BREADCRUMB_STEP) {
+        totalTrailDistRef.current += stepD;
+        trailHeadRef.current = (trailHeadRef.current + 1) % BREADCRUMB_SIZE;
+        const surfY = activeDungeon ? 0 : getWalkSurfaceY(p.pos.x, p.pos.z);
+        const slot = trailRef.current[trailHeadRef.current];
+        slot.x = p.pos.x;
+        slot.y = surfY;
+        slot.z = p.pos.z;
+        slot.rotY = p.rotY;
+        slot.dist = totalTrailDistRef.current;
+        if (trailCountRef.current < BREADCRUMB_SIZE) {
+          trailCountRef.current += 1;
+        }
+        lastTrailPosRef.current.set(p.pos.x, surfY, p.pos.z);
+      }
 
-    // Position trailing companions (slots 1, 2, 3) imperatively via refs
-    if (activeVehicle === 'none') {
-      const offsets = [11, 22, 33];
+      // Constrain trailing companions STRICTLY to the leader's recorded valid breadcrumb polyline
+      // (smoothing only 1D arc-length cursor so followers cross bridges single-file with ZERO corner-cutting into water!)
+      const head = trailHeadRef.current;
+      const count = trailCountRef.current;
+      const buf = trailRef.current;
+      const oldestIdx = (head - (count - 1) + BREADCRUMB_SIZE) % BREADCRUMB_SIZE;
+      const minDist = buf[oldestIdx].dist;
+      const maxDist = buf[head].dist;
+      const distAlpha = 1 - Math.exp(-15 * dt);
+
       for (let i = 0; i < 3; i++) {
         const fGrp = followerRefs.current[i];
         if (!fGrp) continue;
-        const idx =
-          (trailHeadRef.current - offsets[i] + BREADCRUMB_SIZE * 2) %
-          BREADCRUMB_SIZE;
-        const sample = trailRef.current[idx];
-        fGrp.position.x = THREE.MathUtils.lerp(fGrp.position.x, sample.x, 0.22);
-        fGrp.position.y = 0;
-        fGrp.position.z = THREE.MathUtils.lerp(fGrp.position.z, sample.z, 0.22);
-        fGrp.rotation.y = sample.rotY;
+        const targetDist = Math.max(minDist, maxDist - FOLLOWER_SPACING[i]);
+        followerDistRef.current[i] = THREE.MathUtils.lerp(
+          Math.max(minDist, followerDistRef.current[i]),
+          targetDist,
+          distAlpha,
+        );
+        const queryDist = THREE.MathUtils.clamp(
+          followerDistRef.current[i],
+          minDist,
+          maxDist,
+        );
+
+        // Walk backward from head to bracket queryDist between two adjacent valid breadcrumbs (A -> B)
+        let bIdx = head;
+        let aIdx = head;
+        for (let step = 0; step < count - 1; step++) {
+          const curIdx = (head - step + BREADCRUMB_SIZE) % BREADCRUMB_SIZE;
+          const prevIdx = (head - step - 1 + BREADCRUMB_SIZE) % BREADCRUMB_SIZE;
+          if (buf[prevIdx].dist <= queryDist) {
+            aIdx = prevIdx;
+            bIdx = curIdx;
+            break;
+          }
+          aIdx = prevIdx;
+          bIdx = prevIdx;
+        }
+
+        const ptA = buf[aIdx];
+        const ptB = buf[bIdx];
+        const segSpan = ptB.dist - ptA.dist;
+        const frac =
+          segSpan > 1e-5
+            ? THREE.MathUtils.clamp((queryDist - ptA.dist) / segSpan, 0, 1)
+            : 1;
+        tempTrailSample.x = ptA.x + (ptB.x - ptA.x) * frac;
+        tempTrailSample.y = ptA.y + (ptB.y - ptA.y) * frac;
+        tempTrailSample.z = ptA.z + (ptB.z - ptA.z) * frac;
+        tempTrailSample.rotY = ptB.rotY;
+
+        // Strictly clamp each trailing follower onto valid walkable terrain so companions
+        // never clip onto recessed PixelWater riverbanks, harbor quays, or stone walls!
+        if (!activeDungeon) {
+          clampFollowerToWalkableTerrain(
+            tempTrailSample.x,
+            tempTrailSample.z,
+            p.pos.x,
+            p.pos.z,
+            tempClampedFollower,
+            0.44,
+          );
+          tempTrailSample.x = tempClampedFollower.x;
+          tempTrailSample.z = tempClampedFollower.z;
+          tempTrailSample.y = getWalkSurfaceY(
+            tempTrailSample.x,
+            tempTrailSample.z,
+          );
+        }
+
+        fGrp.position.set(
+          tempTrailSample.x,
+          tempTrailSample.y,
+          tempTrailSample.z,
+        );
+        fGrp.rotation.y = tempTrailSample.rotY;
       }
     }
 
@@ -852,7 +1447,14 @@ const PartyExplorerRig = React.memo(function PartyExplorerRig({
         const doorOpen = sealState.isOpen;
         const bossCleared = defeatedBosses.includes(dDef.region);
 
-        // Auto-activate any floor switch / gate lever when stepping directly onto its plate
+        // Track live dungeon room transitions for HUD indicator & Boss Chamber auto-save
+        const curRoom = getDungeonRoomAt(dDef, p.pos.x, p.pos.z);
+        if (curRoom.id !== dungeonRoomIdRef.current) {
+          dungeonRoomIdRef.current = curRoom.id;
+          onDungeonRoomChange(curRoom);
+        }
+
+        // Auto-activate any floor switch / vine-gate switch when stepping directly onto its plate
         for (const sw of dDef.switches) {
           if (!activatedDungeonSwitches.includes(sw.id)) {
             const swDist = Math.hypot(
@@ -898,6 +1500,7 @@ const PartyExplorerRig = React.memo(function PartyExplorerRig({
         let closest: InteractableDef | null = null;
         let bestDist = Infinity;
         const touchBonus = touch.usingTouch ? 0.8 : 0;
+        const nowElapsed = clock.getElapsedTime();
         for (const inter of dDef.interactables) {
           if (inter.kind === 'dungeon_door' && doorOpen) continue;
           if (
@@ -923,10 +1526,28 @@ const PartyExplorerRig = React.memo(function PartyExplorerRig({
           if (inter.kind === 'dungeon_boss' && bossCleared) continue;
           if (inter.kind === 'dungeon_portal' && !bossCleared) continue;
 
-          const d = Math.hypot(
-            p.pos.x - inter.position[0],
-            p.pos.z - inter.position[2],
-          );
+          let ix = inter.position[0];
+          let iz = inter.position[2];
+          if (inter.kind === 'dungeon_miniboss' && dDef.miniBossPatrol) {
+            getDungeonMiniBossPos(dDef, nowElapsed, tempMiniBossPos);
+            ix = tempMiniBossPos.x;
+            iz = tempMiniBossPos.z;
+          }
+
+          const d = Math.hypot(p.pos.x - ix, p.pos.z - iz);
+
+          // Roaming mini-boss actively ambushes the party if they walk right into its patrol!
+          if (
+            inter.kind === 'dungeon_miniboss' &&
+            dDef.miniBossPatrol?.aggroRadius &&
+            encounterCooldownRef.current <= 0 &&
+            d <= dDef.miniBossPatrol.aggroRadius
+          ) {
+            encounterCooldownRef.current = 3.0;
+            onInteract(inter);
+            break;
+          }
+
           if (d <= inter.radius + touchBonus && d < bestDist) {
             bestDist = d;
             closest = inter;
@@ -1014,7 +1635,39 @@ const PartyExplorerRig = React.memo(function PartyExplorerRig({
           }
         }
 
-        if (isSafeRegion(nextRegion)) {
+        // Detect approaching the northern Dark Citadel perimeter for in-world endgame gating prompt
+        const nearCitadel = isApproachingDarkCitadel(p.pos.x, p.pos.z);
+        if (nearCitadel !== nearCitadelRef.current) {
+          nearCitadelRef.current = nearCitadel;
+          onApproachingCitadelChange(nearCitadel);
+        }
+
+        // Campfire Sanctuary Aura: arriving within 7.5m of any Field Campfire clears danger
+        // and grants a brief grace window so players are never ambushed on arrival at a campfire.
+        let nearCampfireSanctuary = false;
+        for (const def of TOWN_AND_WORLD_INTERACTABLES) {
+          if (def.kind !== 'campfire') continue;
+          const dCamp = Math.hypot(
+            p.pos.x - def.position[0],
+            p.pos.z - def.position[2],
+          );
+          if (dCamp <= 7.5) {
+            nearCampfireSanctuary = true;
+            break;
+          }
+        }
+
+        if (nearCampfireSanctuary) {
+          encounterCooldownRef.current = Math.max(
+            encounterCooldownRef.current,
+            ENCOUNTER_GRACE_SEC.campfireArrive,
+          );
+          if (dangerRef.current > 0 || lastReportedDangerRef.current > 0) {
+            dangerRef.current = 0;
+            lastReportedDangerRef.current = 0;
+            onDangerChange(0);
+          }
+        } else if (isSafeRegion(nextRegion)) {
           if (dangerRef.current > 0) {
             dangerRef.current = Math.max(0, dangerRef.current - dt * 28);
             const rounded = Math.round(dangerRef.current);
@@ -1135,10 +1788,13 @@ const PartyExplorerRig = React.memo(function PartyExplorerRig({
       }
       wasConfirmRef.current = confirmPressed;
     } else {
-      wasConfirmRef.current = Boolean(actions?.confirm);
+      // Discard any stray interact taps and require a fresh press after closing modals/dialogue/battle
+      if (touch.taps.interact) touch.taps.interact = 0;
+      wasConfirmRef.current = true;
     }
 
-    // Smooth third-person angled follow camera (zooms out gracefully for Ship & Airship!)
+    // Smooth third-person angled follow camera (zooms out gracefully for Ship & Airship,
+    // and briefly pans to highlight an unlocked dungeon gate when stepping on a glowing floor switch!)
     const camZoom =
       activeDungeon
         ? 1.0
@@ -1148,13 +1804,77 @@ const PartyExplorerRig = React.memo(function PartyExplorerRig({
             ? 1.28
             : 1.0;
     const lookY = activeVehicle === 'airship' && !activeDungeon ? 3.2 : 1.3;
+
+    let focusX = p.pos.x;
+    let focusZ = p.pos.z;
+    let focusLookY = lookY;
+    let panShakeX = 0;
+    let panShakeY = 0;
+    let isGatePanActive = false;
+
+    if (
+      activeDungeon &&
+      dungeonGateFocus &&
+      dungeonGateFocus.dungeonId === activeDungeon
+    ) {
+      const elapsedMs = performance.now() - dungeonGateFocus.timestamp;
+      if (elapsedMs >= 0 && elapsedMs < dungeonGateFocus.durationMs) {
+        isGatePanActive = true;
+        encounterCooldownRef.current = Math.max(
+          encounterCooldownRef.current,
+          0.6,
+        );
+        const u = elapsedMs / Math.max(1, dungeonGateFocus.durationMs);
+        let panWeight = 0;
+        if (u < 0.22) {
+          const t = u / 0.22;
+          panWeight = 1 - Math.pow(1 - t, 3);
+        } else if (u <= 0.72) {
+          panWeight = 1;
+        } else {
+          const t = (u - 0.72) / 0.28;
+          panWeight = 1 - t * t * (3 - 2 * t);
+        }
+        focusX = THREE.MathUtils.lerp(
+          p.pos.x,
+          dungeonGateFocus.targetPos[0],
+          panWeight,
+        );
+        focusZ = THREE.MathUtils.lerp(
+          p.pos.z,
+          dungeonGateFocus.targetPos[1],
+          panWeight,
+        );
+        focusLookY = THREE.MathUtils.lerp(lookY, 1.85, panWeight);
+
+        // Subtle stone-grinding camera tremor synced with the stone-grinding SFX
+        if (elapsedMs < 720) {
+          const decay = 1 - elapsedMs / 720;
+          const amp = decay * 0.12;
+          const sec = elapsedMs * 0.001;
+          panShakeX = Math.sin(sec * 64) * amp;
+          panShakeY = Math.cos(sec * 78) * amp * 0.75;
+        }
+      }
+    }
+
     camDesired.set(
-      p.pos.x + getConfig('cameraX'),
-      getConfig('cameraY') * pullback * camZoom,
-      p.pos.z + getConfig('cameraZ') * pullback * camZoom,
+      focusX + getConfig('cameraX') + panShakeX,
+      getConfig('cameraY') * pullback * camZoom + panShakeY,
+      focusZ + getConfig('cameraZ') * pullback * camZoom,
     );
-    camera.position.lerp(camDesired, Math.min(1, CAMERA_LERP_RATE * dt));
-    camLookAt.set(p.pos.x, lookY, p.pos.z - 0.8);
+    // Snap immediately after long-distance transitions (returning from Battle Arena, dungeon entry/exit, fast travel)
+    if (!isGatePanActive && camera.position.distanceToSquared(camDesired) > 1600) {
+      camera.position.copy(camDesired);
+    } else {
+      const lerpRate = isGatePanActive ? 11.5 : CAMERA_LERP_RATE;
+      camera.position.lerp(camDesired, Math.min(1, lerpRate * dt));
+    }
+    camLookAt.set(
+      focusX + panShakeX * 0.35,
+      focusLookY + panShakeY * 0.25,
+      focusZ - 0.8,
+    );
     camera.lookAt(camLookAt);
   });
 
@@ -1305,9 +2025,9 @@ const PartyExplorerRig = React.memo(function PartyExplorerRig({
                   followerRefs.current[idx] = el;
                 }}
                 position={[
-                  initialSpawn.current[0],
+                  player.current.pos.x,
                   0,
-                  initialSpawn.current[2] + (idx + 1) * 1.15,
+                  player.current.pos.z,
                 ]}>
                 <HeroVisual
                   classId={hero.classId}
@@ -1593,7 +2313,17 @@ const REGION_ATMOSPHERE: Record<WorldRegionId, RegionAtmosphereSpec> = {
  * Smoothly transitions regional sky, low-angle directional sun (with soft real-time shadows),
  * ambient/hemisphere fill, and volcanic lava underlighting as the party crosses frontiers.
  */
-function RegionalLightingRig({atmosphere}: {atmosphere: RegionAtmosphereSpec}) {
+const ultDimBgColor = new THREE.Color('#071133');
+
+function RegionalLightingRig({
+  atmosphere,
+  mode,
+  battle,
+}: {
+  atmosphere: RegionAtmosphereSpec;
+  mode: RpgMode;
+  battle: BattleState | null;
+}) {
   const {scene, camera} = useThree();
   const sunRef = useRef<THREE.DirectionalLight>(null);
   const ambientRef = useRef<THREE.AmbientLight>(null);
@@ -1610,10 +2340,15 @@ function RegionalLightingRig({atmosphere}: {atmosphere: RegionAtmosphereSpec}) {
 
   useFrame(({clock}, delta) => {
     const dt = Math.min(delta, 0.08);
-    const blend = Math.min(1, dt * 3.2);
+    const ultDim =
+      mode === 'BATTLE' ? computeUltimateDimFactor(battle?.vfx) : 0;
+    const blend = Math.min(1, dt * (ultDim > 0.01 ? 14 : 5.2));
 
-    // Smooth sky background blend
+    // Smooth sky background blend (dramatically dims to midnight royal blue during Level-4 Signature Cast)
     tempColorTarget.set(atmosphere.sky);
+    if (ultDim > 0.001) {
+      tempColorTarget.lerp(ultDimBgColor, ultDim * 0.78);
+    }
     bgColorRef.current.lerp(tempColorTarget, blend);
     if (scene.background instanceof THREE.Color) {
       scene.background.copy(bgColorRef.current);
@@ -1621,12 +2356,17 @@ function RegionalLightingRig({atmosphere}: {atmosphere: RegionAtmosphereSpec}) {
       scene.background = bgColorRef.current.clone();
     }
 
-    // Smooth ambient & hemisphere mood blend
+    // Smooth ambient & hemisphere mood blend (dims arena ambient dramatically during Level-4 Cut-In!)
+    const ambDimMult = 1 - ultDim * 0.74;
+    const hemiDimMult = 1 - ultDim * 0.72;
+    const sunDimMult = 1 - ultDim * 0.62;
+
     const amb = ambientRef.current;
     if (amb) {
       tempColorTarget.set(atmosphere.ambient);
       amb.color.lerp(tempColorTarget, blend);
-      const targetAmb = getConfig('ambientIntensity') * atmosphere.ambientMult;
+      const targetAmb =
+        getConfig('ambientIntensity') * atmosphere.ambientMult * ambDimMult;
       amb.intensity = THREE.MathUtils.lerp(amb.intensity, targetAmb, blend);
     }
 
@@ -1636,7 +2376,8 @@ function RegionalLightingRig({atmosphere}: {atmosphere: RegionAtmosphereSpec}) {
       hemi.color.lerp(tempColorTarget, blend);
       tempColorTarget.set(atmosphere.hemiGround);
       hemi.groundColor.lerp(tempColorTarget, blend);
-      const targetHemi = getConfig('hemiIntensity') * atmosphere.hemiMult;
+      const targetHemi =
+        getConfig('hemiIntensity') * atmosphere.hemiMult * hemiDimMult;
       hemi.intensity = THREE.MathUtils.lerp(hemi.intensity, targetHemi, blend);
     }
 
@@ -1645,7 +2386,8 @@ function RegionalLightingRig({atmosphere}: {atmosphere: RegionAtmosphereSpec}) {
     if (sun) {
       tempColorTarget.set(atmosphere.sun);
       sun.color.lerp(tempColorTarget, blend);
-      const targetSun = getConfig('sunIntensity') * atmosphere.sunMult;
+      const targetSun =
+        getConfig('sunIntensity') * atmosphere.sunMult * sunDimMult;
       sun.intensity = THREE.MathUtils.lerp(sun.intensity, targetSun, blend);
 
       tempVecTarget.set(
@@ -1840,17 +2582,137 @@ function SafePostProcessing() {
   return (
     <PostProcessingErrorBoundary>
       <EffectComposer multisampling={0}>
-        {/* Selective HDR Bloom: triggers strictly on torches, glowing windows, magic spells, embers, wisps & water glints (never lit character sprites) */}
+        {/* Selective HDR Bloom only (redundant Vignette pass removed — CSS storybook vignette frames the viewport with zero shader cost) */}
         <Bloom
           luminanceThreshold={1.38}
           luminanceSmoothing={0.22}
           intensity={0.42}
           mipmapBlur
         />
-        <Vignette eskil={false} offset={0.22} darkness={0.44} />
       </EffectComposer>
     </PostProcessingErrorBoundary>
   );
+}
+
+/**
+ * Debounced viewport resize / orientationchange handler & WebGL cleanup controller:
+ * 1. Updates camera aspect ratio, portrait-aware FOV, renderer size, and capped DPR (<= 2).
+ * 2. Re-enforces strict `image-rendering: pixelated` on the WebGL canvas and
+ *    `NearestFilter` (zero mipmaps, anisotropy 1) on every pixel-art texture in the scene.
+ * 3. Flushes `gl.renderLists` whenever unmounting battle stages or switching regions/dungeons,
+ *    and disposes transient scene resources on full teardown.
+ */
+function PixelViewportManager({
+  mode,
+  region,
+  activeDungeon,
+}: {
+  readonly mode: RpgMode;
+  readonly region: WorldRegionId;
+  readonly activeDungeon: DungeonId | null;
+}) {
+  const {gl, camera, scene, setSize, setDpr, invalidate} = useThree();
+  const prevTransitionKeyRef = useRef(
+    `${mode}:${region}:${activeDungeon ?? 'ow'}`,
+  );
+
+  useEffect(() => {
+    let timerId: number | null = null;
+
+    const applyViewportAndPixelCrispness = () => {
+      const canvas = gl?.domElement;
+      if (!canvas) return;
+      const parent = canvas.parentElement;
+      const rect = parent?.getBoundingClientRect();
+      const width = Math.max(
+        1,
+        Math.round(rect?.width || window.innerWidth || 1),
+      );
+      const height = Math.max(
+        1,
+        Math.round(rect?.height || window.innerHeight || 1),
+      );
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+      gl.setPixelRatio(dpr);
+      gl.setSize(width, height, false);
+      setDpr(dpr);
+      setSize(width, height);
+
+      if (camera instanceof THREE.PerspectiveCamera) {
+        const aspect = width / Math.max(1, height);
+        const baseFov = getConfig('fov');
+        camera.aspect = aspect;
+        camera.fov =
+          aspect < 1
+            ? Math.min(80, baseFov / Math.pow(Math.max(aspect, 0.45), 0.45))
+            : baseFov;
+        camera.updateProjectionMatrix();
+      }
+
+      // Re-enforce strict pixelated CSS rendering & NearestFilter on every pixel texture
+      canvas.style.imageRendering = 'pixelated';
+      enforceNearestFilterOnScene(scene);
+      invalidate();
+    };
+
+    const scheduleResize = () => {
+      if (timerId !== null) window.clearTimeout(timerId);
+      timerId = window.setTimeout(() => {
+        timerId = null;
+        applyViewportAndPixelCrispness();
+      }, 120);
+    };
+
+    // Enforce immediately on mount
+    applyViewportAndPixelCrispness();
+
+    window.addEventListener('resize', scheduleResize, {passive: true});
+    window.addEventListener('orientationchange', scheduleResize, {
+      passive: true,
+    });
+    const vv = window.visualViewport;
+    vv?.addEventListener('resize', scheduleResize, {passive: true});
+
+    return () => {
+      if (timerId !== null) window.clearTimeout(timerId);
+      window.removeEventListener('resize', scheduleResize);
+      window.removeEventListener('orientationchange', scheduleResize);
+      vv?.removeEventListener('resize', scheduleResize);
+    };
+  }, [gl, camera, scene, setSize, setDpr, invalidate]);
+
+  // Flush cached WebGLRenderLists & re-verify NearestFilter when unmounting battles or switching regions/dungeons
+  useEffect(() => {
+    const nextKey = `${mode}:${region}:${activeDungeon ?? 'ow'}`;
+    if (nextKey !== prevTransitionKeyRef.current) {
+      prevTransitionKeyRef.current = nextKey;
+      try {
+        gl.renderLists.dispose();
+      } catch {
+        // Ignore if WebGL context is already lost.
+      }
+      if (gl?.domElement) {
+        gl.domElement.style.imageRendering = 'pixelated';
+      }
+      enforceNearestFilterOnScene(scene);
+    }
+  }, [gl, scene, mode, region, activeDungeon]);
+
+  // Full scene teardown cleanup (e.g. when remounting <Game key={gameKey} />)
+  useEffect(() => {
+    return () => {
+      disposeAllBattleBackdrops();
+      disposeTransientObjectTree(scene);
+      try {
+        gl.renderLists.dispose();
+      } catch {
+        // Ignore if renderer already disposed.
+      }
+    };
+  }, [gl, scene]);
+
+  return null;
 }
 
 function CanvasSleepInvalidator({
@@ -1926,6 +2788,7 @@ export function Game({
   gameState,
   externalInputRef,
   touchRef,
+  showTouchControls,
   isGameMenuOpen,
   isHowToPlayOpen,
   assistOnRef,
@@ -1941,6 +2804,7 @@ export function Game({
   party,
   battle,
   battleSpeed,
+  highlightedBattleEnemyIdx,
   defeatedBosses,
   isPartyPromoted,
   canPromote,
@@ -1961,6 +2825,8 @@ export function Game({
   nearbyInteractable,
   onNearbyChange,
   onRegionChange,
+  onDungeonRoomChange,
+  onApproachingCitadelChange,
   onDangerChange,
   onInteract,
   onBoardVehicle,
@@ -1971,7 +2837,11 @@ export function Game({
   onDiscoverTown,
   onTriggerEncounter,
   onSelectBattleEnemy,
+  onHoverBattleEnemy,
+  sceneSpawn,
   teleportRequest,
+  dangerResetRequest,
+  dungeonGateFocus,
 }: GameProps) {
   const atmosphere =
     REGION_ATMOSPHERE[activeDungeon ?? region] ?? REGION_ATMOSPHERE.town;
@@ -1993,6 +2863,11 @@ export function Game({
     pgWindow?.__PLAYGROUND_RENDER_ON_CAPTURE__ === true ||
     typeof pgWindow?.__PLAYGROUND_WRAP_WEBGL_RENDERER__ === 'function';
 
+  const finalBossGateStatus = checkFinalBossGate({
+    defeatedBosses,
+    party,
+    partyPromoted: isPartyPromoted,
+  });
   const isMenuPaused = isGameMenuOpen || isHowToPlayOpen;
   const isPlaying = gameState.status === 'PLAYING' && !isMenuPaused;
   const showWorldLabels =
@@ -2026,10 +2901,12 @@ export function Game({
           powerPreference: 'high-performance',
           preserveDrawingBuffer: false,
         });
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
         renderer.shadowMap.enabled = true;
         renderer.shadowMap.type = THREE.PCFSoftShadowMap;
         renderer.toneMapping = THREE.ACESFilmicToneMapping;
         renderer.toneMappingExposure = 0.94;
+        renderer.domElement.style.imageRendering = 'pixelated';
         return renderer;
       } catch (err) {
         console.error(err);
@@ -2053,7 +2930,7 @@ export function Game({
                   : 'always'
             }
             shadows
-            dpr={[1, 1.5]}
+            dpr={[1, 2]}
             style={{imageRendering: 'pixelated'}}
             camera={STATIC_CAMERA_CONFIG}
             gl={createGlRenderer}
@@ -2062,9 +2939,18 @@ export function Game({
               paused={isMenuPaused}
               visible={isPageVisible}
             />
+            <PixelViewportManager
+              mode={mode}
+              region={region}
+              activeDungeon={activeDungeon}
+            />
             <Suspense fallback={null}>
               {/* Low-Angle Real-Time Shadow Sun + Per-Region Lighting Mood & Lava Underlight */}
-              <RegionalLightingRig atmosphere={atmosphere} />
+              <RegionalLightingRig
+                atmosphere={atmosphere}
+                mode={mode}
+                battle={battle}
+              />
 
               <Physics
                 key={activeDungeon ?? 'overworld'}
@@ -2074,6 +2960,7 @@ export function Game({
                 interpolate={false}>
                 {activeDungeon ? (
                   <DungeonEnvironment
+                    key={activeDungeon}
                     dungeonId={activeDungeon}
                     unlockedDungeonDoors={unlockedDungeonDoors}
                     activatedSwitches={activatedDungeonSwitches}
@@ -2086,6 +2973,10 @@ export function Game({
                     openedChests={openedChests}
                     nearbyId={nearbyInteractable?.id ?? null}
                     showLabels={showWorldLabels && mode === 'EXPLORE'}
+                    showTouchControls={showTouchControls}
+                    paused={!isPlaying || mode !== 'EXPLORE'}
+                    gateUnlockEvent={dungeonGateFocus}
+                    finalBossGateStatus={finalBossGateStatus}
                     onSelectInteractable={(def) => {
                       if (isPlaying && mode === 'EXPLORE') {
                         onInteract(def);
@@ -2115,6 +3006,7 @@ export function Game({
                     fogFar={atmosphere.fogFar}
                     sunColor={atmosphere.sun}
                     showLabels={showWorldLabels && mode === 'EXPLORE'}
+                    showTouchControls={showTouchControls}
                     paused={isMenuPaused}
                     onSelectInteractable={(def) => {
                       if (isPlaying && mode === 'EXPLORE') {
@@ -2155,6 +3047,8 @@ export function Game({
                   airshipPos={airshipPos}
                   onNearbyChange={onNearbyChange}
                   onRegionChange={onRegionChange}
+                  onDungeonRoomChange={onDungeonRoomChange}
+                  onApproachingCitadelChange={onApproachingCitadelChange}
                   onDangerChange={onDangerChange}
                   onInteract={onInteract}
                   onVehicleAction={onVehicleAction}
@@ -2163,7 +3057,10 @@ export function Game({
                   onDiscoverCampfire={onDiscoverCampfire}
                   onDiscoverTown={onDiscoverTown}
                   onTriggerEncounter={onTriggerEncounter}
+                  sceneSpawn={sceneSpawn}
                   teleportRequest={teleportRequest}
+                  dangerResetRequest={dangerResetRequest}
+                  dungeonGateFocus={dungeonGateFocus}
                 />
               </Physics>
 
@@ -2172,11 +3069,13 @@ export function Game({
                   party={party}
                   battle={battle}
                   battleSpeed={battleSpeed}
+                  highlightedEnemyIdx={highlightedBattleEnemyIdx}
                   showLabels={showWorldLabels}
                   paused={!isPlaying}
                   enemyPlateElsRef={enemyPlateElsRef}
                   vfxFloatElRef={vfxFloatElRef}
                   onSelectEnemy={onSelectBattleEnemy}
+                  onHoverEnemy={onHoverBattleEnemy}
                 />
               )}
 
@@ -2196,6 +3095,9 @@ export function Game({
               0,
               Math.min(100, (enemy.hp / Math.max(1, enemy.maxHp)) * 100),
             );
+            const suffixMatch = enemy.name.match(/\s([A-Z])$/);
+            const suffixLetter = suffixMatch ? suffixMatch[1] : null;
+            const isHighlighted = highlightedBattleEnemyIdx === i;
             return (
               <button
                 key={enemy.uid}
@@ -2203,19 +3105,35 @@ export function Game({
                 ref={(el) => {
                   enemyPlateElsRef.current[i] = el;
                 }}
+                onMouseEnter={() => onHoverBattleEnemy(i)}
+                onMouseLeave={() => onHoverBattleEnemy(null)}
                 onClick={() => {
                   if (isSelectingBattleEnemy) onSelectBattleEnemy(i);
                 }}
                 style={{opacity: 0, willChange: 'transform'}}
                 className={`absolute top-0 left-0 flex items-center gap-1 rounded-[3px] bg-gradient-to-b from-[#17368f]/95 to-[#081242]/95 px-1.5 py-0.5 border font-pixel-ui shadow-[2px_2px_0_#070b1f] transition-opacity duration-100 ${
-                  enemy.brokenTurns > 0
-                    ? 'border-red-300'
-                    : enemy.chargingSpecial
-                      ? 'border-amber-300'
-                      : isSelectingBattleEnemy
-                        ? 'border-[#fde047] cursor-pointer'
-                        : 'border-[#dbe7ff]'
+                  isHighlighted
+                    ? 'border-[#fde047] ring-1 ring-[#fde047] from-[#2651cc]/95 to-[#10226b]/95 cursor-pointer'
+                    : enemy.brokenTurns > 0
+                      ? 'border-red-300'
+                      : enemy.chargingSpecial
+                        ? 'border-amber-300'
+                        : isSelectingBattleEnemy
+                          ? 'border-[#fde047] cursor-pointer'
+                          : 'border-[#dbe7ff]'
                 }`}>
+                {/* Enemy Letter Tag (matches ORDER strip Wolf A / Goblin B / Wolf C) */}
+                {suffixLetter && (
+                  <span
+                    className={`px-1 py-0 rounded-[2px] text-[8px] font-bold leading-none shrink-0 ${
+                      isHighlighted
+                        ? 'bg-[#fde047] text-[#07113d]'
+                        : 'bg-[#07113d] text-[#fde047] border border-white/45'
+                    }`}>
+                    {suffixLetter}
+                  </span>
+                )}
+
                 {/* Shield Pip Count */}
                 <span
                   className={`flex items-center gap-0.5 text-[8px] font-bold leading-none shrink-0 ${
@@ -2265,14 +3183,21 @@ export function Game({
             style={{opacity: 0, willChange: 'transform, opacity'}}
             className="pointer-events-none absolute top-0 left-0 flex flex-col items-center whitespace-nowrap transition-opacity duration-200">
             {battle.vfx?.impactTag && (
-              <span className="mb-0.5 px-1.5 py-0.5 rounded-[3px] bg-[#1d3c99] text-[#fde047] border border-white font-pixel-title text-[8px] shadow-[2px_2px_0_#070b1f]">
-                {battle.vfx.impactTag === 'ULTIMATE'
-                  ? 'ULTIMATE!'
-                  : battle.vfx.impactTag === 'BREAK'
-                    ? battle.vfx.text.includes('SHIELD BREAK')
-                      ? 'SHIELD BREAK!'
-                      : 'WEAKNESS!'
-                    : 'CRITICAL!'}
+              <span
+                className={`mb-0.5 px-1.5 py-0.5 rounded-[3px] border font-pixel-title text-[8px] shadow-[2px_2px_0_#070b1f] ${
+                  battle.vfx.text.includes('CHARGE DISRUPTED')
+                    ? 'bg-[#7c1d1d] text-[#fde047] border-[#fde047]'
+                    : 'bg-[#1d3c99] text-[#fde047] border-white'
+                }`}>
+                {battle.vfx.text.includes('CHARGE DISRUPTED')
+                  ? 'CHARGE DISRUPTED!'
+                  : battle.vfx.impactTag === 'ULTIMATE'
+                    ? 'ULTIMATE!'
+                    : battle.vfx.impactTag === 'BREAK'
+                      ? battle.vfx.text.includes('SHIELD BREAK')
+                        ? 'SHIELD BREAK!'
+                        : 'WEAKNESS!'
+                      : 'CRITICAL!'}
               </span>
             )}
             {battle.vfx && (

@@ -17,29 +17,48 @@ import {
   TOWN_AND_WORLD_INTERACTABLES,
 } from './constants';
 import {
+  type BuildingSignKind,
+  getBuildingSignSprites,
   getMonsterPixelSprites,
   getNpcPixelSprites,
   getPixelWorldAssets,
   getSoftOvalShadowTexture,
   getVehiclePixelSprites,
 } from './pixelSprites';
-import {PixelWater} from './PixelWater';
-import {getWorldWarmLights, sampleSpriteWarmth} from './worldLights';
+import {PixelShoreFoamStrip, PixelWater} from './PixelWater';
+import {
+  getAmbientPixelQuadTextures,
+  getRegionalParticleProfile,
+  getSharedAmbientQuadGeometry,
+  getWorldWarmLights,
+  resolveAmbientParticleBiome,
+  sampleSpriteWarmth,
+} from './worldLights';
 import type {
+  FinalBossGateStatus,
   InteractableDef,
   SecretBossId,
   SideQuestId,
   VehicleId,
   WorldRegionId,
 } from './types';
-import {createSeededRandom} from './utils';
 import {
+  checkFinalBossGate,
+  createSeededRandom,
+  disposeTransientObjectTree,
+  getInteractContextPrompt,
+} from './utils';
+import {
+  ALDERBROOK_CREEK,
   CITADEL_MOUNTAIN_OUTER,
   DEFAULT_AIRSHIP_POS,
   FROSTPEAK_ISLE,
   getTerrainKind,
   inRect,
+  isInRiverChannel,
   MAINLAND_BEACHES,
+  OVERWORLD_BRIDGES,
+  OVERWORLD_WATER_COLLIDERS,
   PORT_MIRE_CHANNEL,
   SKYCREST_MOUNTAIN_OUTER,
   SUNKEN_ATOLL,
@@ -124,8 +143,23 @@ function HazeWall({
     gr.addColorStop(1, `rgba(${r}, ${g}, ${b}, 0)`);
     ctx.fillStyle = gr;
     ctx.fillRect(0, 0, 16, 128);
-    return new THREE.CanvasTexture(c);
+    const tex = new THREE.CanvasTexture(c);
+    tex.userData.__transient = true;
+    tex.userData.__allowLinear = true;
+    tex.needsUpdate = true;
+    return tex;
   }, [color]);
+
+  // Explicitly dispose old horizon haze CanvasTexture whenever region sky color changes or unmounts
+  useEffect(() => {
+    return () => {
+      try {
+        texture.dispose();
+      } catch {
+        // Ignore already-disposed texture.
+      }
+    };
+  }, [texture]);
 
   return (
     <mesh position={[0, height * 0.38, -90]}>
@@ -166,6 +200,7 @@ function getWarmLightPoolTexture(): THREE.CanvasTexture {
   ctx.fillRect(0, 0, 64, 64);
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
+  tex.userData.__allowLinear = true;
   tex.needsUpdate = true;
   cachedWarmPoolTex = tex;
   return tex;
@@ -311,8 +346,10 @@ function TerrainVariationPatches() {
     for (let i = 0; i < 190; i++) {
       const x = (rng() - 0.5) * 415;
       const z = -255 + rng() * 336;
-      // Skip Port Mire open ocean channel
-      if (x > 94 && x < 150 && z > 18 && z < 96) continue;
+      // Skip Port Mire open ocean channel (with extra margin so patches never overhang water)
+      if (x > 88 && x < 156 && z > 14 && z < 98) continue;
+      // Skip recessed Alderbrook Creek river channel so patches never float over water
+      if (isInRiverChannel(x, z, 7.2)) continue;
       // Skip inside Alderbrook walls (handled above)
       if (x > -24 && x < 24 && z > -23 && z < 25) continue;
 
@@ -424,6 +461,7 @@ function getGodRayTexture(): THREE.CanvasTexture {
   ctx.fillRect(0, 0, 64, 128);
 
   const tex = new THREE.CanvasTexture(c);
+  tex.userData.__allowLinear = true;
   tex.needsUpdate = true;
   cachedGodRayTex = tex;
   return tex;
@@ -524,15 +562,20 @@ function DiagonalSunbeams({
 }
 
 // ============================================================================
-// REGION-SPECIFIC FLOATING PIXEL PARTICLES (2 Distinct Instanced Layers)
-// Town/Forests: Drifting sunlit dust motes + tumbling petals/leaves
-// Ruins/Port Mire: Faint drifting ground mist + glowing moonlit wisps
-// Cinder Ridge/Ashenwatch: Rising dark volcanic ash + glowing HDR embers
+// LIGHTWEIGHT POOLED PIXEL-SNAPPED REGIONAL AMBIENT PARTICLES (Zero Blur · 60fps)
+// Shares 1 pooled PlaneGeometry across 2 crisp NearestFilter pixel-quad layers:
+// - Verdant Wilds: drifting leaf motes + golden-lime fireflies
+// - Whispering Ruins: arcane crystal flecks + floating violet crystal spores
+// - Cinder Ridge: rising volcanic ash flakes + rising glowing ember sparks
+// - Frostpeak Isle: drifting pixel snow flecks + ice crystal glints
 // ============================================================================
 
-const AMBIENT_COUNT_A = 72; // Primary layer: petals / mist / ash
-const AMBIENT_COUNT_B = 46; // Accent layer: sunlit dust motes / glowing wisps / glowing embers
+const AMBIENT_COUNT_A = 46; // Primary pooled quad layer: leaf motes / crystal dust / volcanic ash
+const AMBIENT_COUNT_B = 40; // Accent pooled quad layer: fireflies / violet crystal spores / ember sparks
 const moteDummy = new THREE.Object3D();
+const moteColor = new THREE.Color();
+const moteRotZQuat = new THREE.Quaternion();
+const moteZAxis = new THREE.Vector3(0, 0, 1);
 
 function RegionalAtmosphericParticles({
   region,
@@ -546,156 +589,188 @@ function RegionalAtmosphericParticles({
   const matARef = useRef<THREE.MeshBasicMaterial>(null);
   const matBRef = useRef<THREE.MeshBasicMaterial>(null);
 
+  // Single pooled quad geometry + cached NearestFilter 8x8 pixel-art quad textures
+  const sharedQuadGeo = useMemo(() => getSharedAmbientQuadGeometry(), []);
+  const quadTextures = useMemo(() => getAmbientPixelQuadTextures(), []);
+
   const seedsA = useMemo(() => {
     const rng = createSeededRandom(9012);
     return Array.from({length: AMBIENT_COUNT_A}, () => ({
-      ox: (rng() - 0.5) * 44,
-      oy: 0.4 + rng() * 6.4,
-      oz: (rng() - 0.5) * 44,
+      ox: (rng() - 0.5) * 38,
+      oy: 0.4 + rng() * 5.8,
+      oz: (rng() - 0.5) * 38,
       phase: rng() * Math.PI * 2,
-      speed: 0.5 + rng() * 0.85,
-      scale: 0.08 + rng() * 0.09,
+      speed: 0.6 + rng() * 0.75,
+      scaleMult: 0.78 + rng() * 0.44,
     }));
   }, []);
 
   const seedsB = useMemo(() => {
     const rng = createSeededRandom(9551);
     return Array.from({length: AMBIENT_COUNT_B}, () => ({
-      ox: (rng() - 0.5) * 40,
-      oy: 0.5 + rng() * 5.6,
-      oz: (rng() - 0.5) * 40,
+      ox: (rng() - 0.5) * 34,
+      oy: 0.5 + rng() * 5.0,
+      oz: (rng() - 0.5) * 34,
       phase: rng() * Math.PI * 2,
-      speed: 0.45 + rng() * 0.9,
-      scale: 0.065 + rng() * 0.075,
+      speed: 0.55 + rng() * 0.85,
+      scaleMult: 0.82 + rng() * 0.4,
     }));
   }, []);
 
-  const mode: 'pastoral' | 'ruins' | 'cinder' | 'frost' =
-    region === 'ridge' || region === 'ashenwatch'
-      ? 'cinder'
-      : region === 'ruins' || region === 'port_mire' || region === 'citadel'
-        ? 'ruins'
-        : region === 'frostpeak_isle'
-          ? 'frost'
-          : 'pastoral';
+  const biome = resolveAmbientParticleBiome(region);
+  const profile = getRegionalParticleProfile(biome);
 
-  // Sync per-region colors & selective HDR bloom glow (only embers & wisps cross bloom threshold!)
+  // Swap NearestFilter pixel quad textures & per-instance palettes cleanly with zero geometry reallocation
   useEffect(() => {
+    const pair = quadTextures[biome];
     const mA = matARef.current;
     const mB = matBRef.current;
     if (mA) {
-      if (mode === 'cinder') {
-        mA.color.set('#38312e'); // rising dark charcoal volcanic ash
-        mA.opacity = 0.72;
-      } else if (mode === 'ruins') {
-        mA.color.set('#b8cde0'); // faint moonlit mist puffs
-        mA.opacity = 0.24;
-      } else if (mode === 'frost') {
-        mA.color.set('#e2eef5'); // drifting snow flecks
-        mA.opacity = 0.78;
-      } else {
-        mA.color.set('#e6d2b3'); // warm tumbling town/forest petals
-        mA.opacity = 0.8;
-      }
+      mA.map = pair.primary;
+      mA.color.set('#ffffff');
       mA.needsUpdate = true;
     }
     if (mB) {
-      if (mode === 'cinder') {
-        // HDR glowing orange-gold embers (triggers selective bloom!)
-        mB.color.setRGB(2.35, 1.05, 0.24);
-        mB.opacity = 0.95;
-      } else if (mode === 'ruins') {
-        // HDR pale moonlit wisps (triggers subtle selective bloom!)
-        mB.color.setRGB(0.85, 1.65, 2.25);
-        mB.opacity = 0.88;
-      } else if (mode === 'frost') {
-        mB.color.setRGB(1.35, 1.75, 2.1);
-        mB.opacity = 0.82;
-      } else {
-        // Soft sunlit dust motes (below heavy bloom, gentle sparkle)
-        mB.color.setRGB(1.25, 1.12, 0.78);
-        mB.opacity = 0.72;
-      }
+      mB.map = pair.accent;
+      mB.color.set('#ffffff');
       mB.needsUpdate = true;
     }
-  }, [mode]);
+
+    const meshA = layerARef.current;
+    if (meshA) {
+      for (let i = 0; i < AMBIENT_COUNT_A; i++) {
+        moteColor.set(profile.primaryPalette[i % profile.primaryPalette.length]);
+        meshA.setColorAt(i, moteColor);
+      }
+      if (meshA.instanceColor) meshA.instanceColor.needsUpdate = true;
+    }
+
+    const meshB = layerBRef.current;
+    if (meshB) {
+      for (let i = 0; i < AMBIENT_COUNT_B; i++) {
+        moteColor.set(profile.accentPalette[i % profile.accentPalette.length]);
+        meshB.setColorAt(i, moteColor);
+      }
+      if (meshB.instanceColor) meshB.instanceColor.needsUpdate = true;
+    }
+  }, [biome, profile, quadTextures]);
 
   useFrame(({clock, camera}) => {
     if (paused) return;
     const t = clock.getElapsedTime();
     const cx = camera.position.x;
     const cz = camera.position.z - 8;
+    const snap = profile.pixelSnapUnits;
+    const invSnap = 1 / snap;
 
+    // Layer A: Leaf motes (Verdant Wilds) / Crystal dust (Whispering Ruins) / Rising ash (Cinder Ridge)
     const meshA = layerARef.current;
     if (meshA) {
       for (let i = 0; i < AMBIENT_COUNT_A; i++) {
         const s = seedsA[i];
-        let wx = cx + ((((s.ox + t * 0.75 * s.speed) % 44) + 66) % 44) - 22;
-        let wz =
+        const rawX =
+          cx +
+          ((((s.ox + t * profile.primaryDriftX * s.speed + Math.sin(t * 1.1 + s.phase) * profile.primarySwayAmp) % 38) + 57) % 38) -
+          19;
+        const rawZ =
           cz +
-          ((((s.oz + Math.sin(t * 0.8 + s.phase) * 2.0) % 44) + 66) % 44) -
-          22;
-        let wy = 0.5 + ((((s.oy - t * 0.34 * s.speed) % 6.2) + 6.2) % 6.2);
+          ((((s.oz + Math.cos(t * 0.85 + s.phase) * profile.primarySwayAmp) % 38) + 57) % 38) -
+          19;
+        const rawY =
+          0.35 +
+          ((((s.oy + t * profile.primaryVy * s.speed) % 6.0) + 6.0) % 6.0);
 
-        if (mode === 'cinder') {
-          // Volcanic ash rises upward on thermal drafts
-          wy = 0.3 + ((((s.oy + t * 0.85 * s.speed) % 6.8) + 6.8) % 6.8);
-          moteDummy.scale.set(s.scale * 1.15, s.scale * 0.45, s.scale * 1.15);
-          moteDummy.rotation.set(t * 1.8 + s.phase, t * 2.2, s.phase);
-        } else if (mode === 'ruins') {
-          // Faint low-lying drifting mist wisps gliding slowly near the ground
-          wx = cx + ((((s.ox + t * 0.42 * s.speed) % 44) + 66) % 44) - 22;
-          wy = 0.38 + (s.oy % 1.4) + Math.sin(t * 0.7 + s.phase) * 0.25;
-          moteDummy.scale.set(s.scale * 7.5, s.scale * 1.4, s.scale * 7.5);
-          moteDummy.rotation.set(0, t * 0.25 + s.phase, 0);
-        } else {
-          // Tumbling petals & snow flecks
-          moteDummy.scale.set(s.scale * 1.35, s.scale * 0.26, s.scale * 1.05);
-          moteDummy.rotation.set(t * 1.5 + s.phase, t * 2.0, s.phase);
-        }
+        // Strict world-space pixel-grid snapping so quads step crisply like 16-bit sprites
+        const wx = Math.round(rawX * snap) * invSnap;
+        const wy = Math.round(rawY * snap) * invSnap;
+        const wz = Math.round(rawZ * snap) * invSnap;
+
+        // Quantize gentle leaf/ash roll to crisp 45-degree pixel steps while facing the camera
+        const stepAngle =
+          biome === 'wilds' || biome === 'ridge'
+            ? (Math.floor(t * 2.2 + s.phase) % 8) * (Math.PI / 4)
+            : 0;
         moteDummy.position.set(wx, wy, wz);
+        moteDummy.quaternion.copy(camera.quaternion);
+        if (stepAngle !== 0) {
+          moteRotZQuat.setFromAxisAngle(moteZAxis, stepAngle);
+          moteDummy.quaternion.multiply(moteRotZQuat);
+        }
+        const sz = profile.primarySize * s.scaleMult;
+        moteDummy.scale.set(sz, sz, 1);
         moteDummy.updateMatrix();
         meshA.setMatrixAt(i, moteDummy.matrix);
       }
       meshA.instanceMatrix.needsUpdate = true;
     }
 
+    // Layer B: Fireflies (Verdant Wilds) / Violet crystal spores (Whispering Ruins) / Ember sparks (Cinder Ridge)
     const meshB = layerBRef.current;
     if (meshB) {
       for (let i = 0; i < AMBIENT_COUNT_B; i++) {
         const s = seedsB[i];
-        let wx =
-          cx +
-          ((((s.ox + Math.sin(t * 0.55 + s.phase) * 2.4) % 40) + 60) % 40) -
-          20;
-        let wz =
-          cz +
-          ((((s.oz + Math.cos(t * 0.48 + s.phase) * 2.2) % 40) + 60) % 40) -
-          20;
-        let wy = 0.8 + (s.oy % 4.8) + Math.sin(t * 1.1 + s.phase) * 0.35;
+        let rawX: number;
+        let rawY: number;
+        let rawZ: number;
+        let stepPulse = 1.0;
 
-        if (mode === 'cinder') {
-          // Glowing embers spiral briskly upward and flicker
-          wx =
+        if (biome === 'ridge') {
+          // Cinder Ridge: rising hot ember sparks spiraling briskly upward with crisp pixel flicker
+          rawX =
             cx +
-            ((((s.ox + Math.sin(t * 2.2 + s.phase) * 1.4 + t * 0.4) % 40) + 60) %
-              40) -
-            20;
-          wy = 0.25 + ((((s.oy + t * 1.65 * s.speed) % 6.4) + 6.4) % 6.4);
-          const flick = 0.65 + 0.55 * Math.sin(t * 9.5 + s.phase);
-          moteDummy.scale.setScalar(s.scale * 1.15 * flick);
-        } else if (mode === 'ruins') {
-          // Faint moonlit spirit wisps bobbing gently among ruins
-          wy = 0.9 + (s.oy % 3.2) + Math.sin(t * 1.6 + s.phase) * 0.45;
-          const pulse = 0.72 + 0.35 * Math.sin(t * 3.8 + s.phase);
-          moteDummy.scale.setScalar(s.scale * 1.35 * pulse);
+            ((((s.ox + t * profile.accentDriftX + Math.sin(t * 2.4 + s.phase) * profile.accentSwayAmp) % 34) + 51) % 34) -
+            17;
+          rawZ =
+            cz +
+            ((((s.oz + Math.cos(t * 1.9 + s.phase) * 1.35) % 34) + 51) % 34) -
+            17;
+          rawY =
+            0.25 +
+            ((((s.oy + t * profile.accentVy * s.speed) % 6.4) + 6.4) % 6.4);
+          const heightFade = rawY > 5.6 ? 0.65 : 1.0;
+          const flick = Math.sin(t * profile.accentBlinkSpeed + s.phase);
+          stepPulse = (flick > 0.25 ? 1.12 : flick > -0.45 ? 0.86 : 0.62) * heightFade;
+        } else if (biome === 'ruins') {
+          // Whispering Ruins: floating violet crystal spores weaving softly upward
+          rawX =
+            cx +
+            ((((s.ox + t * profile.accentDriftX * s.speed + Math.sin(t * 0.9 + s.phase) * profile.accentSwayAmp) % 34) + 51) % 34) -
+            17;
+          rawZ =
+            cz +
+            ((((s.oz + Math.cos(t * 0.75 + s.phase) * profile.accentSwayAmp) % 34) + 51) % 34) -
+            17;
+          rawY =
+            0.55 +
+            ((((s.oy + t * profile.accentVy * s.speed) % 5.4) + 5.4) % 5.4);
+          const pulse = Math.sin(t * profile.accentBlinkSpeed + s.phase);
+          stepPulse = pulse > 0.35 ? 1.14 : pulse > -0.35 ? 0.92 : 0.72;
         } else {
-          // Sunlit floating pixel dust motes suspended in golden rays
-          const twinkle = 0.6 + 0.45 * Math.sin(t * 2.6 + s.phase);
-          moteDummy.scale.setScalar(s.scale * 0.95 * twinkle);
+          // Verdant Wilds (fireflies) & Frostpeak (ice glints): gentle figure-8 meadow drift with quantized blink
+          rawX =
+            cx +
+            ((((s.ox + Math.sin(t * 0.62 * s.speed + s.phase) * profile.accentSwayAmp) % 34) + 51) % 34) -
+            17;
+          rawZ =
+            cz +
+            ((((s.oz + Math.cos(t * 0.52 * s.speed + s.phase * 1.3) * profile.accentSwayAmp) % 34) + 51) % 34) -
+            17;
+          rawY =
+            biome === 'frost'
+              ? 0.4 + ((((s.oy + t * profile.accentVy * s.speed) % 5.6) + 5.6) % 5.6)
+              : 0.75 + (s.oy % 3.6) + Math.sin(t * 1.45 + s.phase) * 0.5;
+          const blink = Math.sin(t * profile.accentBlinkSpeed + s.phase);
+          stepPulse = blink > 0.3 ? 1.15 : blink > -0.35 ? 0.85 : 0.45;
         }
+
+        const wx = Math.round(rawX * snap) * invSnap;
+        const wy = Math.round(rawY * snap) * invSnap;
+        const wz = Math.round(rawZ * snap) * invSnap;
+
         moteDummy.position.set(wx, wy, wz);
-        moteDummy.rotation.set(0, t * 1.2 + s.phase, 0);
+        moteDummy.quaternion.copy(camera.quaternion);
+        const sz = profile.accentSize * s.scaleMult * stepPulse;
+        moteDummy.scale.set(sz, sz, 1);
         moteDummy.updateMatrix();
         meshB.setMatrixAt(i, moteDummy.matrix);
       }
@@ -705,30 +780,31 @@ function RegionalAtmosphericParticles({
 
   return (
     <group>
-      {/* Layer A: Non-blooming petals / faint ruins mist / rising dark ash */}
+      {/* Layer A: Pooled NearestFilter pixel quads (Leaf Motes / Crystal Dust / Volcanic Ash), zero blur */}
       <instancedMesh
         ref={layerARef}
-        args={[undefined, undefined, AMBIENT_COUNT_A]}>
-        <boxGeometry args={[1, 1, 1]} />
+        args={[sharedQuadGeo, undefined, AMBIENT_COUNT_A]}
+        frustumCulled={false}>
         <meshBasicMaterial
           ref={matARef}
-          color="#e6d2b3"
-          transparent
-          opacity={0.8}
+          map={quadTextures[biome].primary}
+          alphaTest={0.5}
+          side={THREE.DoubleSide}
+          toneMapped
           depthWrite={false}
         />
       </instancedMesh>
-      {/* Layer B: Selective-bloom sunlit dust motes / moonlit wisps / glowing embers */}
+      {/* Layer B: Pooled NearestFilter pixel quads (Fireflies / Violet Crystal Spores / Ember Sparks), zero blur */}
       <instancedMesh
         ref={layerBRef}
-        args={[undefined, undefined, AMBIENT_COUNT_B]}>
-        <boxGeometry args={[1, 1, 1]} />
+        args={[sharedQuadGeo, undefined, AMBIENT_COUNT_B]}
+        frustumCulled={false}>
         <meshBasicMaterial
           ref={matBRef}
-          color="#ffe3a8"
-          toneMapped={false}
-          transparent
-          opacity={0.78}
+          map={quadTextures[biome].accent}
+          alphaTest={0.5}
+          side={THREE.DoubleSide}
+          toneMapped
           depthWrite={false}
         />
       </instancedMesh>
@@ -1137,8 +1213,12 @@ function ShrineBrazier({
 }
 
 /**
- * Winding Woodland Brook ("Alderbrook Creek") flowing along Verdant Wilds
- * with a raised stone-and-timber bridge across the West Highway.
+ * HD-2D Recessed Woodland River ("Alderbrook Creek") flowing south from its
+ * mossy stone spring (z = -84) into the Outer Ocean (z = 92). Features a
+ * seamless NearestFilter tiled 16-bit pixel water surface recessed below
+ * terrain elevation, textured stone/dirt riverbank embankments, subtle
+ * animated pixel-art shoreline foam on both banks, and two bridge-only
+ * crossings with solid stone side railings.
  */
 function AlderbrookRiver({
   sunColor,
@@ -1154,75 +1234,360 @@ function AlderbrookRiver({
   paused: boolean;
 }) {
   const worldTex = useMemo(() => getPixelWorldAssets(), []);
+  const creekCenterX = (ALDERBROOK_CREEK.minX + ALDERBROOK_CREEK.maxX) * 0.5;
+  const creekWidth = ALDERBROOK_CREEK.maxX - ALDERBROOK_CREEK.minX;
+  const creekCenterZ = (ALDERBROOK_CREEK.minZ + ALDERBROOK_CREEK.maxZ) * 0.5;
+  const creekLength = ALDERBROOK_CREEK.maxZ - ALDERBROOK_CREEK.minZ;
+
+  // Partition riverbank segments cleanly around bridge decks so dirt/stone banks never block approaches
+  const bankSegments = useMemo(() => {
+    const segs: Array<{minZ: number; maxZ: number}> = [];
+    const sorted = [...OVERWORLD_BRIDGES].sort((a, b) => a.minZ - b.minZ);
+    let cur = ALDERBROOK_CREEK.minZ;
+    for (const br of sorted) {
+      if (br.minZ - 0.1 > cur) {
+        segs.push({minZ: cur, maxZ: br.minZ - 0.1});
+      }
+      cur = br.maxZ + 0.1;
+    }
+    if (ALDERBROOK_CREEK.maxZ > cur) {
+      segs.push({minZ: cur, maxZ: ALDERBROOK_CREEK.maxZ});
+    }
+    return segs;
+  }, []);
+
+  // Deterministic riverbank coping stones & mossy pebbles along both sides
+  const bankStones = useMemo(() => {
+    const rng = createSeededRandom(7331);
+    const stones: Array<{
+      x: number;
+      z: number;
+      sx: number;
+      sy: number;
+      sz: number;
+      rotY: number;
+      tint: string;
+    }> = [];
+    const palette = ['#78746c', '#63615b', '#877d6b', '#545b4a'];
+    for (const seg of bankSegments) {
+      for (let z = seg.minZ + 1.4; z < seg.maxZ - 1.4; z += 3.6 + rng() * 2.8) {
+        for (const side of [-1, 1] as const) {
+          if (rng() < 0.25) continue;
+          const bx =
+            side < 0
+              ? ALDERBROOK_CREEK.minX - 0.35 - rng() * 0.45
+              : ALDERBROOK_CREEK.maxX + 0.35 + rng() * 0.45;
+          stones.push({
+            x: bx,
+            z: z + (rng() - 0.5) * 1.1,
+            sx: 0.48 + rng() * 0.55,
+            sy: 0.22 + rng() * 0.24,
+            sz: 0.55 + rng() * 0.65,
+            rotY: rng() * Math.PI,
+            tint: palette[Math.floor(rng() * palette.length)],
+          });
+        }
+      }
+    }
+    return stones;
+  }, [bankSegments]);
+
   return (
     <group>
-      {/* Winding woodland stream channels with pixel-art ripples & sunlight reflection */}
+      {/* Recessed dark river-slate & silt riverbed floor below water plane */}
+      <mesh
+        position={[creekCenterX, -0.34, creekCenterZ]}
+        rotation={[-Math.PI / 2, 0, 0]}
+        receiveShadow>
+        <planeGeometry args={[creekWidth + 1.2, creekLength + 1.0]} />
+        <meshStandardMaterial
+          map={worldTex.stoneWallTex}
+          color="#24323b"
+          roughness={0.98}
+        />
+      </mesh>
+
+      {/* Recessed Seamless 16-Bit Tiled Pixel-Art River Water (y = -0.20, clearly below y = 0 terrain) */}
       <PixelWater
-        position={[-48, 0.018, 44]}
-        size={[8.2, 82]}
-        deepColor="#1d4457"
-        midColor="#2f667d"
-        foamColor="#90bdcc"
+        position={[creekCenterX, -0.2, creekCenterZ]}
+        size={[creekWidth + 0.4, creekLength]}
+        deepColor="#19445c"
+        midColor="#2c6f8c"
+        foamColor="#9cd0e0"
         reflectColor={sunColor}
         fogColor={fogColor}
         fogNear={fogNear}
         fogFar={fogFar}
-        pixelScale={3.4}
-        speed={1.25}
-        flowDir={[0.15, 1.0]}
+        pixelScale={2.9}
+        speed={1.08}
+        flowDir={[0.04, 1.0]}
+        bankFoamWidth={0.075}
+        opacity={0.98}
         paused={paused}
       />
-      <PixelWater
-        position={[-48, 0.018, -36]}
-        size={[7.4, 78]}
-        deepColor="#1d4457"
-        midColor="#2f667d"
-        foamColor="#90bdcc"
-        reflectColor={sunColor}
-        fogColor={fogColor}
-        fogNear={fogNear}
-        fogFar={fogFar}
-        pixelScale={3.4}
-        speed={1.25}
-        flowDir={[0.15, 1.0]}
+
+      {/* Subtle Animated Pixel-Art Shoreline Foam Strips hugging BOTH riverbanks */}
+      <PixelShoreFoamStrip
+        position={[ALDERBROOK_CREEK.minX + 0.48, -0.184, creekCenterZ]}
+        length={creekLength}
+        width={0.95}
+        rotationY={Math.PI / 2}
+        scrollSpeed={0.24}
+        phase={0.15}
         paused={paused}
       />
-      {/* Aged Timber & Weathered Stone Footbridge spanning the river along West Highway (z = 1) */}
-      <group position={[-48, 0, 1]}>
-        <mesh position={[0, 0.14, 0]} castShadow receiveShadow>
-          <boxGeometry args={[10.4, 0.22, 7.2]} />
+      <PixelShoreFoamStrip
+        position={[ALDERBROOK_CREEK.maxX - 0.48, -0.184, creekCenterZ]}
+        length={creekLength}
+        width={0.95}
+        rotationY={-Math.PI / 2}
+        scrollSpeed={-0.24}
+        phase={0.62}
+        paused={paused}
+      />
+      {/* Northern Spring Headwall Shoreline Foam */}
+      <PixelShoreFoamStrip
+        position={[creekCenterX, -0.184, ALDERBROOK_CREEK.minZ + 0.46]}
+        length={creekWidth}
+        width={0.92}
+        rotationY={0}
+        scrollSpeed={0.16}
+        phase={0.35}
+        paused={paused}
+      />
+
+      {/* Textured Stone & Dirt Vertical Embankments lining BOTH banks & Northern Headwall */}
+      {/* North stone spring headwall (z = -84) */}
+      <mesh
+        position={[creekCenterX, -0.16, ALDERBROOK_CREEK.minZ - 0.25]}
+        receiveShadow
+        castShadow>
+        <boxGeometry args={[creekWidth + 1.2, 0.36, 0.56]} />
+        <meshStandardMaterial
+          map={worldTex.cliffWallTex}
+          bumpMap={worldTex.cliffWallBump}
+          bumpScale={0.28}
+          color="#7d7465"
+          roughness={0.96}
+        />
+      </mesh>
+      <mesh
+        position={[creekCenterX, 0.015, ALDERBROOK_CREEK.minZ - 0.85]}
+        rotation={[-Math.PI / 2, 0, 0]}
+        receiveShadow>
+        <planeGeometry args={[creekWidth + 2.8, 1.5]} />
+        <meshStandardMaterial
+          map={worldTex.roadTex}
+          bumpMap={worldTex.roadBump}
+          bumpScale={0.24}
+          color="#8a7558"
+          roughness={0.96}
+        />
+      </mesh>
+
+      {/* West & East Stone Embankment Walls + Earthy Dirt Shoulder Edges */}
+      {bankSegments.map((seg, idx) => {
+        const segLen = seg.maxZ - seg.minZ;
+        const segZ = (seg.minZ + seg.maxZ) * 0.5;
+        return (
+          <group key={`bank-seg-${idx}`}>
+            {/* West bank stone curb dropping from terrain (y=0.02) into riverbed (y=-0.34) */}
+            <mesh
+              position={[ALDERBROOK_CREEK.minX - 0.22, -0.16, segZ]}
+              receiveShadow>
+              <boxGeometry args={[0.52, 0.36, segLen]} />
+              <meshStandardMaterial
+                map={worldTex.cliffWallTex}
+                bumpMap={worldTex.cliffWallBump}
+                bumpScale={0.28}
+                color="#7d7465"
+                roughness={0.96}
+              />
+            </mesh>
+            {/* East bank stone curb */}
+            <mesh
+              position={[ALDERBROOK_CREEK.maxX + 0.22, -0.16, segZ]}
+              receiveShadow>
+              <boxGeometry args={[0.52, 0.36, segLen]} />
+              <meshStandardMaterial
+                map={worldTex.cliffWallTex}
+                bumpMap={worldTex.cliffWallBump}
+                bumpScale={0.28}
+                color="#7d7465"
+                roughness={0.96}
+              />
+            </mesh>
+            {/* Textured earthy dirt riverbank verge along West bank */}
+            <mesh
+              position={[ALDERBROOK_CREEK.minX - 0.92, 0.014, segZ]}
+              rotation={[-Math.PI / 2, 0, 0]}
+              receiveShadow>
+              <planeGeometry args={[1.45, segLen]} />
+              <meshStandardMaterial
+                map={worldTex.roadTex}
+                bumpMap={worldTex.roadBump}
+                bumpScale={0.24}
+                color="#8c7758"
+                roughness={0.96}
+              />
+            </mesh>
+            {/* Textured earthy dirt riverbank verge along East bank */}
+            <mesh
+              position={[ALDERBROOK_CREEK.maxX + 0.92, 0.014, segZ]}
+              rotation={[-Math.PI / 2, 0, 0]}
+              receiveShadow>
+              <planeGeometry args={[1.45, segLen]} />
+              <meshStandardMaterial
+                map={worldTex.roadTex}
+                bumpMap={worldTex.roadBump}
+                bumpScale={0.24}
+                color="#8c7758"
+                roughness={0.96}
+              />
+            </mesh>
+          </group>
+        );
+      })}
+
+      {/* Weathered Riverbank Coping Stones & Pebbles along both sides */}
+      {bankStones.map((st, idx) => (
+        <mesh
+          key={`bstone-${idx}`}
+          position={[st.x, st.sy * 0.42, st.z]}
+          rotation={[0, st.rotY, 0]}
+          castShadow
+          receiveShadow>
+          <boxGeometry args={[st.sx, st.sy, st.sz]} />
           <meshStandardMaterial
-            map={worldTex.timberTex}
-            bumpMap={worldTex.timberBump}
-            bumpScale={0.22}
-            color="#806145"
-            roughness={0.92}
+            map={worldTex.stoneWallTex}
+            color={st.tint}
+            roughness={0.95}
           />
         </mesh>
-        {/* Low weathered stone bridge railings along north & south edges */}
-        {[-3.45, 3.45].map((rz, idx) => (
-          <group key={`br-${idx}`} position={[0, 0, rz]}>
-            <mesh position={[0, 0.52, 0]} castShadow receiveShadow>
-              <boxGeometry args={[10.4, 0.65, 0.36]} />
+      ))}
+
+      {/* Walkable Stone & Timber Bridges spanning Alderbrook Creek (Bridge-Only Crossing) */}
+      {OVERWORLD_BRIDGES.map((br) => {
+        const bx = (br.minX + br.maxX) * 0.5;
+        const bz = (br.minZ + br.maxZ) * 0.5;
+        const bw = br.maxX - br.minX;
+        const bd = br.maxZ - br.minZ;
+        const halfD = bd * 0.5;
+        const railCenterOffset = halfD + br.railingThickness * 0.5;
+        return (
+          <group key={br.id} position={[bx, 0, bz]}>
+            {/* Stone bridge abutments anchoring cleanly into both riverbanks */}
+            <mesh position={[-bw * 0.48, -0.14, 0]} receiveShadow castShadow>
+              <boxGeometry args={[1.35, 0.42, bd + br.railingThickness * 2.1]} />
               <meshStandardMaterial
                 map={worldTex.stoneWallTex}
                 bumpMap={worldTex.stoneWallBump}
                 bumpScale={0.24}
-                color="#8c8a83"
+                color="#7c7a73"
+                roughness={0.94}
+              />
+            </mesh>
+            <mesh position={[bw * 0.48, -0.14, 0]} receiveShadow castShadow>
+              <boxGeometry args={[1.35, 0.42, bd + br.railingThickness * 2.1]} />
+              <meshStandardMaterial
+                map={worldTex.stoneWallTex}
+                bumpMap={worldTex.stoneWallBump}
+                bumpScale={0.24}
+                color="#7c7a73"
+                roughness={0.94}
+              />
+            </mesh>
+
+            {/* Submerged timber support pilings plunging down into the riverbed */}
+            {[-2.2, 2.2].map((px, i) =>
+              [-halfD + 0.35, halfD - 0.35].map((pz, j) => (
+                <mesh
+                  key={`pile-${i}-${j}`}
+                  position={[px, -0.22, pz]}
+                  castShadow>
+                  <cylinderGeometry args={[0.24, 0.28, 0.52, 6]} />
+                  <meshStandardMaterial
+                    map={worldTex.timberTex}
+                    color="#473322"
+                    roughness={0.95}
+                  />
+                </mesh>
+              )),
+            )}
+
+            {/* Aged Timber Bridge Deck (top surface strictly at y = br.deckY = 0.08, hovering cleanly over recessed water!) */}
+            <mesh position={[0, br.deckY - 0.09, 0]} castShadow receiveShadow>
+              <boxGeometry args={[bw, 0.18, bd + 0.12]} />
+              <meshStandardMaterial
+                map={worldTex.timberTex}
+                bumpMap={worldTex.timberBump}
+                bumpScale={0.24}
+                color="#876649"
+                roughness={0.92}
+              />
+            </mesh>
+
+            {/* Smooth entry plank ramps at West & East bridge approaches */}
+            <mesh
+              position={[-bw * 0.5 - 0.22, 0.03, 0]}
+              rotation={[0, 0, 0.14]}
+              receiveShadow>
+              <boxGeometry args={[0.6, 0.08, bd]} />
+              <meshStandardMaterial
+                map={worldTex.timberTex}
+                color="#75573d"
                 roughness={0.93}
               />
             </mesh>
-            {[-4.8, 0, 4.8].map((px, j) => (
-              <mesh key={`bp-${j}`} position={[px, 0.72, 0]} castShadow>
-                <boxGeometry args={[0.58, 1.05, 0.58]} />
-                <meshStandardMaterial color="#6e6d68" roughness={0.92} />
-              </mesh>
+            <mesh
+              position={[bw * 0.5 + 0.22, 0.03, 0]}
+              rotation={[0, 0, -0.14]}
+              receiveShadow>
+              <boxGeometry args={[0.6, 0.08, bd]} />
+              <meshStandardMaterial
+                map={worldTex.timberTex}
+                color="#75573d"
+                roughness={0.93}
+              />
+            </mesh>
+
+            {/* Solid Weathered Stone Bridge Side Railings (matching side-railing AABB colliders) */}
+            {[-railCenterOffset, railCenterOffset].map((rz, idx) => (
+              <group key={`br-${idx}`} position={[0, 0, rz]}>
+                <mesh position={[0, 0.44, 0]} castShadow receiveShadow>
+                  <boxGeometry args={[bw, 0.72, br.railingThickness]} />
+                  <meshStandardMaterial
+                    map={worldTex.stoneWallTex}
+                    bumpMap={worldTex.stoneWallBump}
+                    bumpScale={0.24}
+                    color="#8c8a83"
+                    roughness={0.93}
+                  />
+                </mesh>
+                {[-bw * 0.46, 0, bw * 0.46].map((px, j) => (
+                  <mesh key={`bp-${j}`} position={[px, 0.64, 0]} castShadow>
+                    <boxGeometry args={[0.62, 1.08, br.railingThickness + 0.18]} />
+                    <meshStandardMaterial color="#6e6d68" roughness={0.92} />
+                  </mesh>
+                ))}
+              </group>
             ))}
+
+            {br.hasLanterns && (
+              <>
+                <LanternPost
+                  position={[-bw * 0.46, 0, -railCenterOffset]}
+                  paused={paused}
+                />
+                <LanternPost
+                  position={[bw * 0.46, 0, railCenterOffset]}
+                  paused={paused}
+                />
+              </>
+            )}
           </group>
-        ))}
-        <LanternPost position={[-4.8, 0, -3.45]} paused={paused} />
-        <LanternPost position={[4.8, 0, 3.45]} paused={paused} />
-      </group>
+        );
+      })}
     </group>
   );
 }
@@ -1394,6 +1759,90 @@ function DynamicWarmPointLights({
 }
 
 // ============================================================================
+// FLOATING 16-BIT TOWN BUILDING SIGNIFIER ICONS (Sword / Potion / Mug / Scroll)
+// ============================================================================
+
+function FloatingBuildingSign({
+  icon,
+  position,
+  size = 1.65,
+  paused = false,
+}: {
+  icon: BuildingSignKind;
+  position: [number, number, number];
+  size?: number;
+  paused?: boolean;
+}) {
+  const signs = useMemo(() => getBuildingSignSprites(), []);
+  const meshRef = useRef<THREE.Mesh>(null);
+  const phase = position[0] * 0.27 + position[2] * 0.41;
+
+  useFrame(({clock, camera}) => {
+    const mesh = meshRef.current;
+    if (!mesh) return;
+    mesh.quaternion.copy(camera.quaternion);
+    if (paused) return;
+    const t = clock.getElapsedTime();
+    mesh.position.y = position[1] + Math.sin(t * 2.5 + phase) * 0.14;
+  });
+
+  return (
+    <mesh ref={meshRef} position={position} renderOrder={4}>
+      <planeGeometry args={[size, size]} />
+      <meshBasicMaterial
+        map={signs[icon]}
+        alphaTest={0.5}
+        transparent
+        side={THREE.DoubleSide}
+      />
+    </mesh>
+  );
+}
+
+/**
+ * Compact royal-blue 16-bit context prompt floating above an in-range interactable
+ * (e.g., "[Space] Talk", "[Space] Open Chest", "[Space] Enter Armory"), adapting
+ * automatically to "Tap Act" on touch devices.
+ */
+function WorldContextPrompt({
+  name,
+  prompt,
+  badgePrefix,
+  variant = 'blue',
+}: {
+  name: string;
+  prompt: {keyTag: string; action: string; full: string; doneTag?: string};
+  badgePrefix?: string | null;
+  variant?: 'blue' | 'boss';
+}) {
+  return (
+    <div
+      className={`pointer-events-none whitespace-nowrap rounded-[4px] border-2 px-2 py-0.5 text-center font-pixel-ui shadow-[2px_2px_0_#070b1f] flex flex-col items-center leading-tight ${
+        variant === 'boss'
+          ? 'bg-gradient-to-b from-[#63192c] to-[#1d060f] border-[#fde047] text-white'
+          : 'bg-gradient-to-b from-[#1d3c99] to-[#081242] border-white text-white'
+      }`}>
+      <span className="text-[9px] font-bold text-sky-100 leading-none">
+        {badgePrefix ? `${badgePrefix} ` : ''}
+        {name}
+      </span>
+      {prompt.doneTag ? (
+        <span className="text-[10px] font-bold text-emerald-300 leading-tight">
+          [{prompt.doneTag.toUpperCase()}]
+        </span>
+      ) : (
+        <span className="mt-0.5 inline-flex items-center gap-1 text-[10px] font-bold leading-none">
+          <span className="rounded-[2px] bg-[#fde047] text-[#07113d] px-1 py-[1px] text-[9px] font-bold [text-shadow:none]">
+            {prompt.keyTag}
+          </span>
+          <span className="text-[#fde047]">{prompt.action}</span>
+        </span>
+      )}
+    </div>
+  );
+}
+
+// ============================================================================
 // INTERACTABLE NPC & BOSS SHRINE VISUALS
 // ============================================================================
 
@@ -1403,6 +1852,7 @@ function NpcFigure({
   highlightPromotion = false,
   questBadge = null,
   showLabels,
+  isTouch,
   onSelect,
 }: {
   def: InteractableDef;
@@ -1410,6 +1860,7 @@ function NpcFigure({
   highlightPromotion?: boolean;
   questBadge?: '!' | '?' | null;
   showLabels: boolean;
+  isTouch: boolean;
   onSelect: (def: InteractableDef) => void;
 }) {
   const beaconRef = useRef<THREE.Mesh>(null);
@@ -1528,28 +1979,17 @@ function NpcFigure({
           flatShading
         />
       </mesh>
-      {(highlightPromotion || Boolean(questBadge)) && !isNearby && (
-        <mesh position={[0, 0.05, 0]} rotation={[-Math.PI / 2, 0, 0]}>
-          <ringGeometry args={[0.75, 1.0, 20]} />
-          <meshBasicMaterial
-            color={questBadge === '?' ? '#38bdf8' : '#fde047'}
-            side={THREE.DoubleSide}
-          />
-        </mesh>
-      )}
-      {isNearby && (
-        <mesh position={[0, 0.05, 0]} rotation={[-Math.PI / 2, 0, 0]}>
-          <ringGeometry args={[0.7, 0.92, 20]} />
-          <meshBasicMaterial color="#fde047" side={THREE.DoubleSide} />
-        </mesh>
-      )}
       {showLabels && (isNearby || Boolean(questBadge)) && (
-        <Html position={[0, 3.35, 0]} center zIndexRange={[10, 0]}>
+        <Html position={[0, 3.45, 0]} center zIndexRange={[10, 0]}>
           {isNearby ? (
-            <div className="pointer-events-none whitespace-nowrap rounded-[4px] bg-gradient-to-b from-[#1d3c99] to-[#081242] border-2 border-white px-2 py-0.5 text-[10px] font-pixel-ui text-white shadow-[2px_2px_0_#070b1f]">
-              {questBadge ? `[${questBadge}] ` : ''}
-              {def.name} · {def.roleLabel}
-            </div>
+            <WorldContextPrompt
+              name={def.name}
+              badgePrefix={questBadge ? `[${questBadge}]` : null}
+              prompt={getInteractContextPrompt(def, {
+                isTouch,
+                canPromote: highlightPromotion,
+              })}
+            />
           ) : (
             <div
               className={`pointer-events-none rounded-[4px] border-2 border-white px-1.5 py-0 text-[11px] font-pixel-title leading-tight shadow-[2px_2px_0_#070b1f] ${
@@ -1566,17 +2006,242 @@ function NpcFigure({
   );
 }
 
+function FinalBossGateProp({
+  def,
+  gateStatus,
+  isNearby,
+  showLabels,
+  isTouch,
+  paused,
+  onSelect,
+}: {
+  def: InteractableDef;
+  gateStatus: FinalBossGateStatus;
+  isNearby: boolean;
+  showLabels: boolean;
+  isTouch: boolean;
+  paused: boolean;
+  onSelect: (def: InteractableDef) => void;
+}) {
+  const worldTex = useMemo(() => getPixelWorldAssets(), []);
+  const shrineCrystalRef = useRef<THREE.Mesh>(null);
+  const promoCrystalRef = useRef<THREE.Mesh>(null);
+  const barrierRef = useRef<THREE.Mesh>(null);
+  const portalRingRef = useRef<THREE.Mesh>(null);
+
+  const isPassGate = def.id === 'final_boss_gate_pass';
+  const unlocked = gateStatus.unlocked;
+  const shrinesColor = gateStatus.allShrinesCleared ? '#34d399' : '#ef4444';
+  const promoColor = gateStatus.classPromotionCompleted ? '#fde047' : '#f97316';
+
+  useFrame(({clock}) => {
+    if (paused) return;
+    const t = clock.getElapsedTime();
+    if (shrineCrystalRef.current) {
+      shrineCrystalRef.current.rotation.y = t * 1.6;
+      shrineCrystalRef.current.position.y = 4.95 + Math.sin(t * 2.8) * 0.14;
+    }
+    if (promoCrystalRef.current) {
+      promoCrystalRef.current.rotation.y = -t * 1.6;
+      promoCrystalRef.current.position.y = 4.95 + Math.cos(t * 2.8) * 0.14;
+    }
+    if (barrierRef.current) {
+      const mat = barrierRef.current.material as THREE.MeshBasicMaterial;
+      mat.opacity = 0.26 + Math.sin(t * 4.2) * 0.08;
+    }
+    if (portalRingRef.current) {
+      portalRingRef.current.rotation.z = t * 1.5;
+    }
+  });
+
+  return (
+    <RigidBody type="fixed" position={def.position} colliders={false}>
+      {/* Solid side pillar colliders always mounted */}
+      <CuboidCollider
+        args={[1.1, 3.0, 1.1]}
+        position={[-4.2, 3.0, 0]}
+        friction={0}
+        restitution={0}
+      />
+      <CuboidCollider
+        args={[1.1, 3.0, 1.1]}
+        position={[4.2, 3.0, 0]}
+        friction={0}
+        restitution={0}
+      />
+      {/* Solid center barrier collider STRICTLY enforced while gate is locked! */}
+      {!unlocked && (
+        <CuboidCollider
+          args={[3.4, 3.0, 0.85]}
+          position={[0, 3.0, 0]}
+          friction={0}
+          restitution={0}
+        />
+      )}
+      <group
+        onClick={(e) => {
+          e.stopPropagation();
+          onSelect(def);
+        }}>
+        {/* Twin Massive Obsidian Archway Pillars */}
+        <mesh position={[-4.2, 2.75, 0]} castShadow receiveShadow>
+          <boxGeometry args={[2.0, 5.5, 2.2]} />
+          <meshStandardMaterial
+            map={worldTex.stoneWallTex}
+            bumpMap={worldTex.stoneWallBump}
+            bumpScale={0.28}
+            color="#2b2442"
+            roughness={0.92}
+          />
+        </mesh>
+        <mesh position={[4.2, 2.75, 0]} castShadow receiveShadow>
+          <boxGeometry args={[2.0, 5.5, 2.2]} />
+          <meshStandardMaterial
+            map={worldTex.stoneWallTex}
+            bumpMap={worldTex.stoneWallBump}
+            bumpScale={0.28}
+            color="#2b2442"
+            roughness={0.92}
+          />
+        </mesh>
+        {/* Grand Carved Arch Lintel */}
+        <mesh position={[0, 5.15, 0]} castShadow receiveShadow>
+          <boxGeometry args={[10.8, 1.35, 2.5]} />
+          <meshStandardMaterial
+            map={worldTex.stoneWallTex}
+            bumpMap={worldTex.stoneWallBump}
+            bumpScale={0.26}
+            color={unlocked ? '#373061' : '#1f1933'}
+            emissive={unlocked ? '#fde047' : '#581c87'}
+            emissiveIntensity={unlocked ? 0.25 : 0.12}
+            roughness={0.88}
+          />
+        </mesh>
+
+        {/* Two Diegetic Seal Crystals: Left = All 3 Regional Shrines, Right = Class Promotion */}
+        <mesh ref={shrineCrystalRef} position={[-1.95, 4.95, 1.35]}>
+          <octahedronGeometry args={[0.56, 0]} />
+          <meshStandardMaterial
+            color={shrinesColor}
+            emissive={shrinesColor}
+            emissiveIntensity={2.1}
+            toneMapped={false}
+            flatShading
+          />
+        </mesh>
+        <mesh ref={promoCrystalRef} position={[1.95, 4.95, 1.35]}>
+          <octahedronGeometry args={[0.56, 0]} />
+          <meshStandardMaterial
+            color={promoColor}
+            emissive={promoColor}
+            emissiveIntensity={2.1}
+            toneMapped={false}
+            flatShading
+          />
+        </mesh>
+
+        {/* Flanking Braziers */}
+        <ShrineBrazier
+          position={[-5.4, 0, 1.5]}
+          color={unlocked ? '#34d399' : '#c084fc'}
+          paused={paused}
+        />
+        <ShrineBrazier
+          position={[5.4, 0, 1.5]}
+          color={unlocked ? '#fde047' : '#f43f5e'}
+          paused={paused}
+        />
+
+        {/* LOCKED STATE: Heavy Obsidian Portcullis Bars + Shimmering Crimson-Violet Seal Field */}
+        {!unlocked ? (
+          <group>
+            {[-2.4, -1.2, 0, 1.2, 2.4].map((bx, i) => (
+              <mesh key={`fbg-bar-${i}`} position={[bx, 2.25, 0]} castShadow>
+                <boxGeometry args={[0.26, 4.5, 0.28]} />
+                <meshStandardMaterial
+                  color="#1e1b2e"
+                  metalness={0.65}
+                  roughness={0.4}
+                />
+              </mesh>
+            ))}
+            <mesh position={[0, 2.25, 0]}>
+              <boxGeometry args={[6.4, 0.34, 0.34]} />
+              <meshStandardMaterial
+                color="#312e81"
+                metalness={0.6}
+                roughness={0.4}
+              />
+            </mesh>
+            <mesh ref={barrierRef} position={[0, 2.25, 0]}>
+              <planeGeometry args={[6.4, 4.4]} />
+              <meshBasicMaterial
+                color="#c026d3"
+                transparent
+                opacity={0.3}
+                side={THREE.DoubleSide}
+                depthWrite={false}
+              />
+            </mesh>
+          </group>
+        ) : (
+          /* UNLOCKED STATE: Open Unsealed Passage + Golden-Emerald Rune Threshold */
+          <group>
+            <mesh
+              ref={portalRingRef}
+              position={[0, 0.08, 0]}
+              rotation={[-Math.PI / 2, 0, 0]}>
+              <ringGeometry args={[1.55, 2.25, 24]} />
+              <meshBasicMaterial
+                color={isPassGate ? '#fde047' : '#34d399'}
+                toneMapped={false}
+                transparent
+                opacity={0.85}
+                side={THREE.DoubleSide}
+                depthWrite={false}
+              />
+            </mesh>
+          </group>
+        )}
+
+        {showLabels && isNearby && (
+          <Html position={[0, 6.4, 0]} center zIndexRange={[10, 0]}>
+            <WorldContextPrompt
+              name={
+                unlocked
+                  ? isPassGate
+                    ? 'Dark Citadel Gate [OPEN]'
+                    : 'Citadel Sanctum [OPEN]'
+                  : `${def.name} [SEALED]`
+              }
+              variant={unlocked ? 'blue' : 'boss'}
+              prompt={getInteractContextPrompt(def, {
+                isTouch,
+                activated: unlocked,
+              })}
+            />
+          </Html>
+        )}
+      </group>
+    </RigidBody>
+  );
+}
+
 function BossShrine({
   def,
   defeated,
+  isLocked = false,
   isNearby,
   showLabels,
+  isTouch,
   onSelect,
 }: {
   def: InteractableDef;
   defeated: boolean;
+  isLocked?: boolean;
   isNearby: boolean;
   showLabels: boolean;
+  isTouch: boolean;
   onSelect: (def: InteractableDef) => void;
 }) {
   const crystalRef = useRef<THREE.Mesh>(null);
@@ -1612,11 +2277,6 @@ function BossShrine({
           <cylinderGeometry args={[1.5, 1.8, 0.55, 8]} />
           <meshStandardMaterial color="#334155" roughness={0.9} flatShading />
         </mesh>
-        {/* Glowing rune ring */}
-        <mesh position={[0, 0.53, 0]} rotation={[-Math.PI / 2, 0, 0]}>
-          <ringGeometry args={[1.9, 2.35, 16]} />
-          <meshBasicMaterial color={crystalColor} side={THREE.DoubleSide} />
-        </mesh>
         {/* Twin flickering Shrine Braziers flanking the altar */}
         <ShrineBrazier
           position={[-2.9, 0, 1.4]}
@@ -1638,10 +2298,19 @@ function BossShrine({
           />
         </mesh>
         {showLabels && isNearby && (
-          <Html position={[0, 4.9, 0]} center zIndexRange={[10, 0]}>
-            <div className="pointer-events-none whitespace-nowrap rounded-[4px] bg-gradient-to-b from-[#1d3c99] to-[#081242] border-2 border-white px-2 py-0.5 text-[10px] font-pixel-ui text-white shadow-[2px_2px_0_#070b1f]">
-              {def.name} {defeated ? '[CLEARED]' : `· ${def.roleLabel}`}
-            </div>
+          <Html position={[0, 4.95, 0]} center zIndexRange={[10, 0]}>
+            <WorldContextPrompt
+              name={isLocked ? `${def.name} [SEALED]` : def.name}
+              variant={defeated ? 'blue' : 'boss'}
+              prompt={
+                isLocked
+                  ? getInteractContextPrompt(
+                      {kind: 'final_boss_gate'},
+                      {isTouch, activated: false},
+                    )
+                  : getInteractContextPrompt(def, {isTouch, defeated})
+              }
+            />
           </Html>
         )}
       </group>
@@ -1654,12 +2323,14 @@ function DungeonEntranceArch({
   defeated,
   isNearby,
   showLabels,
+  isTouch,
   onSelect,
 }: {
   def: InteractableDef;
   defeated: boolean;
   isNearby: boolean;
   showLabels: boolean;
+  isTouch: boolean;
   onSelect: (def: InteractableDef) => void;
 }) {
   const worldTex = useMemo(() => getPixelWorldAssets(), []);
@@ -1729,11 +2400,6 @@ function DungeonEntranceArch({
           <planeGeometry args={[2.9, 3.3]} />
           <meshBasicMaterial color="#070a14" />
         </mesh>
-        {/* Glowing threshold ring */}
-        <mesh position={[0, 0.05, 1.7]} rotation={[-Math.PI / 2, 0, 0]}>
-          <ringGeometry args={[1.25, 1.65, 20]} />
-          <meshBasicMaterial color={beaconColor} side={THREE.DoubleSide} />
-        </mesh>
         {/* Twin flickering Shrine Braziers flanking the Dungeon Entrance */}
         <ShrineBrazier position={[-2.9, 0, 1.4]} color={accent} />
         <ShrineBrazier position={[2.9, 0, 1.4]} color={accent} />
@@ -1748,10 +2414,11 @@ function DungeonEntranceArch({
           />
         </mesh>
         {showLabels && isNearby && (
-          <Html position={[0, 5.65, 0]} center zIndexRange={[10, 0]}>
-            <div className="pointer-events-none whitespace-nowrap rounded-[4px] bg-gradient-to-b from-[#1d3c99] to-[#081242] border-2 border-white px-2.5 py-0.5 text-[10px] font-pixel-ui text-[#fde047] shadow-[2px_2px_0_#070b1f]">
-              {def.name} {defeated ? '[CLEARED] · ENTER' : '· ENTER DUNGEON'}
-            </div>
+          <Html position={[0, 5.75, 0]} center zIndexRange={[10, 0]}>
+            <WorldContextPrompt
+              name={defeated ? `${def.name} [Cleared]` : def.name}
+              prompt={getInteractContextPrompt(def, {isTouch})}
+            />
           </Html>
         )}
       </group>
@@ -1767,76 +2434,72 @@ function BountyBoardProp({
   def,
   isNearby,
   showLabels,
+  isTouch,
+  paused,
   onSelect,
 }: {
   def: InteractableDef;
   isNearby: boolean;
   showLabels: boolean;
+  isTouch: boolean;
+  paused: boolean;
   onSelect: (def: InteractableDef) => void;
 }) {
-  const beaconRef = useRef<THREE.Mesh>(null);
-  useFrame(({clock}) => {
-    if (beaconRef.current) {
-      const t = clock.getElapsedTime();
-      beaconRef.current.position.y = 2.95 + Math.sin(t * 3.2) * 0.14;
-      beaconRef.current.rotation.y = t * 1.6;
-    }
-  });
-
+  const rotY = def.facingY ?? Math.PI / 2;
   return (
     <group
       position={def.position}
-      rotation={[0, Math.PI / 2, 0]}
       onClick={(e) => {
         e.stopPropagation();
         onSelect(def);
       }}>
-      {/* Posts */}
-      <mesh position={[-0.85, 1.1, 0]} castShadow>
-        <boxGeometry args={[0.18, 2.2, 0.18]} />
-        <meshStandardMaterial color="#5c3a21" roughness={0.9} />
-      </mesh>
-      <mesh position={[0.85, 1.1, 0]} castShadow>
-        <boxGeometry args={[0.18, 2.2, 0.18]} />
-        <meshStandardMaterial color="#5c3a21" roughness={0.9} />
-      </mesh>
-      {/* Corkboard */}
-      <mesh position={[0, 1.45, 0]} castShadow>
-        <boxGeometry args={[1.75, 1.15, 0.12]} />
-        <meshStandardMaterial color="#92400e" roughness={0.9} />
-      </mesh>
-      {/* Pinned Quest Parchments */}
-      {[-0.48, 0.02, 0.48].map((px, i) => (
-        <mesh key={i} position={[px, 1.5 - (i % 2) * 0.12, 0.08]}>
-          <boxGeometry args={[0.36, 0.46, 0.03]} />
-          <meshStandardMaterial color="#fef3c7" roughness={0.8} />
+      <group rotation={[0, rotY, 0]}>
+        {/* Posts */}
+        <mesh position={[-0.85, 1.1, 0]} castShadow>
+          <boxGeometry args={[0.18, 2.2, 0.18]} />
+          <meshStandardMaterial color="#5c3a21" roughness={0.9} />
         </mesh>
-      ))}
-      {/* Slanted shingle roof */}
-      <mesh position={[0, 2.2, 0]} rotation={[0.15, 0, 0]} castShadow>
-        <boxGeometry args={[2.15, 0.18, 0.72]} />
-        <meshStandardMaterial color="#1d4ed8" roughness={0.8} flatShading />
-      </mesh>
-      <mesh ref={beaconRef} position={[0, 2.95, 0]}>
-        <octahedronGeometry args={[0.22, 0]} />
-        <meshStandardMaterial
-          color="#fbbf24"
-          emissive="#f59e0b"
-          emissiveIntensity={1.5}
-          flatShading
-        />
-      </mesh>
-      {isNearby && (
-        <mesh position={[0, 0.05, 0]} rotation={[-Math.PI / 2, 0, 0]}>
-          <ringGeometry args={[1.1, 1.35, 20]} />
-          <meshBasicMaterial color="#fde047" side={THREE.DoubleSide} />
+        <mesh position={[0.85, 1.1, 0]} castShadow>
+          <boxGeometry args={[0.18, 2.2, 0.18]} />
+          <meshStandardMaterial color="#5c3a21" roughness={0.9} />
         </mesh>
-      )}
+        {/* Corkboard */}
+        <mesh position={[0, 1.45, 0]} castShadow>
+          <boxGeometry args={[1.75, 1.15, 0.12]} />
+          <meshStandardMaterial color="#92400e" roughness={0.9} />
+        </mesh>
+        {/* Pinned Quest Parchments (visible on both front & rear faces) */}
+        {[-0.48, 0.02, 0.48].map((px, i) => (
+          <React.Fragment key={i}>
+            <mesh position={[px, 1.5 - (i % 2) * 0.12, 0.08]}>
+              <boxGeometry args={[0.36, 0.46, 0.03]} />
+              <meshStandardMaterial color="#fef3c7" roughness={0.8} />
+            </mesh>
+            <mesh position={[px, 1.5 - (i % 2) * 0.12, -0.08]}>
+              <boxGeometry args={[0.36, 0.46, 0.03]} />
+              <meshStandardMaterial color="#fef3c7" roughness={0.8} />
+            </mesh>
+          </React.Fragment>
+        ))}
+        {/* Slanted shingle roof */}
+        <mesh position={[0, 2.2, 0]} rotation={[0.15, 0, 0]} castShadow>
+          <boxGeometry args={[2.15, 0.18, 0.72]} />
+          <meshStandardMaterial color="#1d4ed8" roughness={0.8} flatShading />
+        </mesh>
+      </group>
+      {/* Floating 16-bit Pixel Scroll Signifier directly above the Bounty Board */}
+      <FloatingBuildingSign
+        icon="scroll"
+        position={[0, 3.35, 0]}
+        size={1.45}
+        paused={paused}
+      />
       {showLabels && isNearby && (
-        <Html position={[0, 3.45, 0]} center zIndexRange={[10, 0]}>
-          <div className="pointer-events-none whitespace-nowrap rounded-[4px] bg-gradient-to-b from-[#1d3c99] to-[#081242] border-2 border-white px-2 py-0.5 text-[10px] font-pixel-ui text-white shadow-[2px_2px_0_#070b1f]">
-            {def.name} · {def.roleLabel}
-          </div>
+        <Html position={[0, 4.45, 0]} center zIndexRange={[10, 0]}>
+          <WorldContextPrompt
+            name={def.name}
+            prompt={getInteractContextPrompt(def, {isTouch})}
+          />
         </Html>
       )}
     </group>
@@ -1847,11 +2510,13 @@ function CrossroadsSignpost({
   def,
   isNearby,
   showLabels,
+  isTouch,
   onSelect,
 }: {
   def: InteractableDef;
   isNearby: boolean;
   showLabels: boolean;
+  isTouch: boolean;
   onSelect: (def: InteractableDef) => void;
 }) {
   return (
@@ -1880,17 +2545,12 @@ function CrossroadsSignpost({
         <boxGeometry args={[1.05, 0.28, 0.18]} />
         <meshStandardMaterial color="#7e22ce" roughness={0.85} />
       </mesh>
-      {isNearby && (
-        <mesh position={[0, 0.05, 0]} rotation={[-Math.PI / 2, 0, 0]}>
-          <ringGeometry args={[0.8, 1.02, 20]} />
-          <meshBasicMaterial color="#fde047" side={THREE.DoubleSide} />
-        </mesh>
-      )}
       {showLabels && isNearby && (
-        <Html position={[0, 3.0, 0]} center zIndexRange={[10, 0]}>
-          <div className="pointer-events-none whitespace-nowrap rounded-[4px] bg-gradient-to-b from-[#1d3c99] to-[#081242] border-2 border-white px-2 py-0.5 text-[10px] font-pixel-ui text-white shadow-[2px_2px_0_#070b1f]">
-            {def.name} · N:RIDGE W:WILDS E:RUINS
-          </div>
+        <Html position={[0, 3.1, 0]} center zIndexRange={[10, 0]}>
+          <WorldContextPrompt
+            name={def.name}
+            prompt={getInteractContextPrompt(def, {isTouch})}
+          />
         </Html>
       )}
     </group>
@@ -1902,12 +2562,14 @@ function TreasureChestProp({
   opened,
   isNearby,
   showLabels,
+  isTouch,
   onSelect,
 }: {
   def: InteractableDef;
   opened: boolean;
   isNearby: boolean;
   showLabels: boolean;
+  isTouch: boolean;
   onSelect: (def: InteractableDef) => void;
 }) {
   const glintRef = useRef<THREE.Mesh>(null);
@@ -1961,17 +2623,12 @@ function TreasureChestProp({
           />
         </mesh>
       )}
-      {isNearby && !opened && (
-        <mesh position={[0, 0.05, 0]} rotation={[-Math.PI / 2, 0, 0]}>
-          <ringGeometry args={[0.95, 1.2, 18]} />
-          <meshBasicMaterial color="#fde047" side={THREE.DoubleSide} />
-        </mesh>
-      )}
       {showLabels && isNearby && (
-        <Html position={[0, 2.25, 0]} center zIndexRange={[10, 0]}>
-          <div className="pointer-events-none whitespace-nowrap rounded-[4px] bg-gradient-to-b from-[#1d3c99] to-[#081242] border-2 border-white px-2 py-0.5 text-[10px] font-pixel-ui text-white shadow-[2px_2px_0_#070b1f]">
-            {def.name} {opened ? '[LOOTED]' : '· OPEN CHEST'}
-          </div>
+        <Html position={[0, 2.35, 0]} center zIndexRange={[10, 0]}>
+          <WorldContextPrompt
+            name={def.name}
+            prompt={getInteractContextPrompt(def, {isTouch, opened})}
+          />
         </Html>
       )}
     </group>
@@ -1983,12 +2640,14 @@ function FieldCampfireProp({
   used,
   isNearby,
   showLabels,
+  isTouch,
   onSelect,
 }: {
   def: InteractableDef;
   used: boolean;
   isNearby: boolean;
   showLabels: boolean;
+  isTouch: boolean;
   onSelect: (def: InteractableDef) => void;
 }) {
   const flameRef = useRef<THREE.Mesh>(null);
@@ -2072,20 +2731,12 @@ function FieldCampfireProp({
           />
         </mesh>
       )}
-      {isNearby && (
-        <mesh position={[0, 0.05, 0]} rotation={[-Math.PI / 2, 0, 0]}>
-          <ringGeometry args={[1.1, 1.35, 18]} />
-          <meshBasicMaterial
-            color={used ? '#94a3b8' : '#fb923c'}
-            side={THREE.DoubleSide}
-          />
-        </mesh>
-      )}
       {showLabels && isNearby && (
-        <Html position={[0, 2.0, 0]} center zIndexRange={[10, 0]}>
-          <div className="pointer-events-none whitespace-nowrap rounded-[4px] bg-gradient-to-b from-[#1d3c99] to-[#081242] border-2 border-white px-2 py-0.5 text-[10px] font-pixel-ui text-white shadow-[2px_2px_0_#070b1f]">
-            {def.name} {used ? '[RESTED]' : '· REST & RESTORE'}
-          </div>
+        <Html position={[0, 2.1, 0]} center zIndexRange={[10, 0]}>
+          <WorldContextPrompt
+            name={def.name}
+            prompt={getInteractContextPrompt(def, {isTouch, used})}
+          />
         </Html>
       )}
       </group>
@@ -2253,12 +2904,14 @@ function LoreMonolithProp({
   inspected,
   isNearby,
   showLabels,
+  isTouch,
   onSelect,
 }: {
   def: InteractableDef;
   inspected: boolean;
   isNearby: boolean;
   showLabels: boolean;
+  isTouch: boolean;
   onSelect: (def: InteractableDef) => void;
 }) {
   const worldTex = useMemo(() => getPixelWorldAssets(), []);
@@ -2285,16 +2938,6 @@ function LoreMonolithProp({
           e.stopPropagation();
           onSelect(def);
         }}>
-        {/* Glowing rune circle beneath the obelisk */}
-        <mesh position={[0, 0.05, 0]} rotation={[-Math.PI / 2, 0, 0]}>
-          <ringGeometry args={[1.25, 1.65, 20]} />
-          <meshBasicMaterial
-            color={isNearby ? '#fde047' : glowColor}
-            transparent
-            opacity={0.85}
-            side={THREE.DoubleSide}
-          />
-        </mesh>
         {/* Crisp 16-bit pixel-art glowing Lore Monolith sprite */}
         <mesh position={[0, 2.35, 0]} castShadow receiveShadow>
           <planeGeometry args={[2.75, 4.7]} />
@@ -2326,10 +2969,11 @@ function LoreMonolithProp({
           decay={1.4}
         />
         {showLabels && isNearby && (
-          <Html position={[0, 5.65, 0]} center zIndexRange={[10, 0]}>
-            <div className="pointer-events-none whitespace-nowrap rounded-[4px] bg-gradient-to-b from-[#1d3c99] to-[#081242] border-2 border-white px-2 py-0.5 text-[10px] font-pixel-ui text-[#fde047] shadow-[2px_2px_0_#070b1f]">
-              {def.name} {inspected ? '[READ]' : '· INSPECT LORE'}
-            </div>
+          <Html position={[0, 5.75, 0]} center zIndexRange={[10, 0]}>
+            <WorldContextPrompt
+              name={def.name}
+              prompt={getInteractContextPrompt(def, {isTouch, inspected})}
+            />
           </Html>
         )}
       </group>
@@ -2342,6 +2986,7 @@ function SecretBossAltarProp({
   defeated,
   isNearby,
   showLabels,
+  isTouch,
   paused,
   onSelect,
 }: {
@@ -2349,6 +2994,7 @@ function SecretBossAltarProp({
   defeated: boolean;
   isNearby: boolean;
   showLabels: boolean;
+  isTouch: boolean;
   paused: boolean;
   onSelect: (def: InteractableDef) => void;
 }) {
@@ -2407,13 +3053,6 @@ function SecretBossAltarProp({
             flatShading
           />
         </mesh>
-        <mesh position={[0, 0.65, 0]} rotation={[-Math.PI / 2, 0, 0]}>
-          <ringGeometry args={[2.4, 3.05, 24]} />
-          <meshBasicMaterial
-            color={defeated ? '#34d399' : isNearby ? '#fde047' : accent}
-            side={THREE.DoubleSide}
-          />
-        </mesh>
         {!defeated && sprites ? (
           <>
             {/* Soft grounded oval contact shadow beneath Secret Boss feet */}
@@ -2457,10 +3096,13 @@ function SecretBossAltarProp({
           </mesh>
         )}
         {showLabels && isNearby && (
-          <Html position={[0, 5.5, 0]} center zIndexRange={[10, 0]}>
-            <div className="pointer-events-none whitespace-nowrap rounded-[4px] bg-gradient-to-b from-[#63192c] to-[#1d060f] border-2 border-[#fde047] px-2.5 py-0.5 text-[10px] font-pixel-ui text-[#fde047] shadow-[2px_2px_0_#070b1f]">
-              ★ {def.name} {defeated ? '[VANQUISHED]' : '· SECRET BOSS'}
-            </div>
+          <Html position={[0, 5.6, 0]} center zIndexRange={[10, 0]}>
+            <WorldContextPrompt
+              name={def.name}
+              badgePrefix="★"
+              variant={defeated ? 'blue' : 'boss'}
+              prompt={getInteractContextPrompt(def, {isTouch, defeated})}
+            />
           </Html>
         )}
       </group>
@@ -2472,12 +3114,14 @@ function QuestMonsterProp({
   def,
   isNearby,
   showLabels,
+  isTouch,
   paused,
   onSelect,
 }: {
   def: InteractableDef;
   isNearby: boolean;
   showLabels: boolean;
+  isTouch: boolean;
   paused: boolean;
   onSelect: (def: InteractableDef) => void;
 }) {
@@ -2522,10 +3166,6 @@ function QuestMonsterProp({
           depthWrite={false}
         />
       </mesh>
-      <mesh position={[0, 0.06, 0]} rotation={[-Math.PI / 2, 0, 0]}>
-        <ringGeometry args={[1.5, 2.0, 20]} />
-        <meshBasicMaterial color="#fde047" side={THREE.DoubleSide} />
-      </mesh>
       <mesh ref={meshRef} position={[0, 1.9, 0]} castShadow>
         <planeGeometry args={[3.6, 3.6]} />
         <meshStandardMaterial
@@ -2538,10 +3178,19 @@ function QuestMonsterProp({
         />
       </mesh>
       {showLabels && (
-        <Html position={[0, 4.1, 0]} center zIndexRange={[10, 0]}>
-          <div className="pointer-events-none whitespace-nowrap rounded-[4px] bg-gradient-to-b from-[#1d3c99] to-[#081242] border-2 border-[#fde047] px-2 py-0.5 text-[10px] font-pixel-ui text-[#fde047] shadow-[2px_2px_0_#070b1f]">
-            [!] {def.name} {isNearby ? '· ENGAGE HUNT' : '· RARE TARGET'}
-          </div>
+        <Html position={[0, 4.15, 0]} center zIndexRange={[10, 0]}>
+          {isNearby ? (
+            <WorldContextPrompt
+              name={def.name}
+              badgePrefix="[!]"
+              variant="boss"
+              prompt={getInteractContextPrompt(def, {isTouch})}
+            />
+          ) : (
+            <div className="pointer-events-none whitespace-nowrap rounded-[4px] bg-gradient-to-b from-[#1d3c99] to-[#081242] border-2 border-[#fde047] px-2 py-0.5 text-[10px] font-pixel-ui text-[#fde047] shadow-[2px_2px_0_#070b1f]">
+              [!] {def.name} · RARE TARGET
+            </div>
+          )}
         </Html>
       )}
     </group>
@@ -2553,12 +3202,14 @@ function HiddenShrineProp({
   claimed,
   isNearby,
   showLabels,
+  isTouch,
   onSelect,
 }: {
   def: InteractableDef;
   claimed: boolean;
   isNearby: boolean;
   showLabels: boolean;
+  isTouch: boolean;
   onSelect: (def: InteractableDef) => void;
 }) {
   const crystalRef = useRef<THREE.Mesh>(null);
@@ -2592,10 +3243,6 @@ function HiddenShrineProp({
           <cylinderGeometry args={[1.35, 1.65, 0.5, 8]} />
           <meshStandardMaterial color="#94a3b8" roughness={0.85} flatShading />
         </mesh>
-        <mesh position={[0, 0.58, 0]} rotation={[-Math.PI / 2, 0, 0]}>
-          <ringGeometry args={[1.8, 2.25, 18]} />
-          <meshBasicMaterial color={col} side={THREE.DoubleSide} />
-        </mesh>
         <ShrineBrazier position={[-2.9, 0, 1.4]} color={col} />
         <ShrineBrazier position={[2.9, 0, 1.4]} color={col} />
         <mesh ref={crystalRef} position={[0, 3.0, 0]} castShadow>
@@ -2609,10 +3256,11 @@ function HiddenShrineProp({
           />
         </mesh>
         {showLabels && isNearby && (
-          <Html position={[0, 4.6, 0]} center zIndexRange={[10, 0]}>
-            <div className="pointer-events-none whitespace-nowrap rounded-[4px] bg-gradient-to-b from-[#1d3c99] to-[#081242] border-2 border-white px-2 py-0.5 text-[10px] font-pixel-ui text-[#fde047] shadow-[2px_2px_0_#070b1f]">
-              {def.name} {claimed ? '[BLESSED]' : '· CLAIM SHRINE'}
-            </div>
+          <Html position={[0, 4.7, 0]} center zIndexRange={[10, 0]}>
+            <WorldContextPrompt
+              name={def.name}
+              prompt={getInteractContextPrompt(def, {isTouch, claimed})}
+            />
           </Html>
         )}
       </group>
@@ -2625,6 +3273,7 @@ function ParkedVehicleSprite({
   position,
   isNearby,
   showLabels,
+  isTouch,
   paused,
   onBoard,
 }: {
@@ -2632,6 +3281,7 @@ function ParkedVehicleSprite({
   position: [number, number];
   isNearby: boolean;
   showLabels: boolean;
+  isTouch: boolean;
   paused: boolean;
   onBoard: () => void;
 }) {
@@ -2697,12 +3347,6 @@ function ParkedVehicleSprite({
           />
         </mesh>
       )}
-      {isNearby && (
-        <mesh position={[0, 0.08, 0]} rotation={[-Math.PI / 2, 0, 0]}>
-          <ringGeometry args={[2.0, 2.35, 22]} />
-          <meshBasicMaterial color="#fde047" side={THREE.DoubleSide} />
-        </mesh>
-      )}
       <mesh
         ref={meshRef}
         position={[0, kind === 'airship' ? 2.55 : 1.75, 0]}
@@ -2718,10 +3362,14 @@ function ParkedVehicleSprite({
         />
       </mesh>
       {showLabels && isNearby && (
-        <Html position={[0, kind === 'airship' ? 4.9 : 4.1, 0]} center zIndexRange={[10, 0]}>
-          <div className="pointer-events-none whitespace-nowrap rounded-[4px] bg-gradient-to-b from-[#1d3c99] to-[#081242] border-2 border-white px-2 py-0.5 text-[10px] font-pixel-ui text-[#fde047] shadow-[2px_2px_0_#070b1f]">
-            {kind === 'ship' ? 'Sailing Ship · Board' : 'Guild Airship · Board'}
-          </div>
+        <Html position={[0, kind === 'airship' ? 4.95 : 4.15, 0]} center zIndexRange={[10, 0]}>
+          <WorldContextPrompt
+            name={kind === 'ship' ? 'Sailing Ship' : 'Guild Airship'}
+            prompt={getInteractContextPrompt(
+              {kind: kind === 'ship' ? 'board_ship' : 'board_airship'},
+              {isTouch},
+            )}
+          />
         </Html>
       )}
     </group>
@@ -2844,9 +3492,10 @@ const DIORAMA_CLIFF_TERRACES: CliffTerraceDef[] = [
   {x: -214, z: -120, w: 16, d: 44, h: 3.2, biome: 'moss', tiers: 2},
   {x: -214, z: -60, w: 14, d: 38, h: 2.8, biome: 'moss', tiers: 2},
   {x: -214, z: 24, w: 14, d: 34, h: 2.5, biome: 'moss', tiers: 2},
-  // Far-South mainland bluffs (strictly clear of SW beach [-154..-82] & SE beach [154..210] & Port Mire channel [96..148])
+  // Far-South mainland bluffs (strictly clear of SW beach [-154..-82], Alderbrook Creek mouth [-52..-44], SE beach [154..210] & Port Mire channel [96..148])
   {x: -188, z: 87, w: 46, d: 10, h: 2.6, biome: 'moss', tiers: 2},
-  {x: -34, z: 87, w: 72, d: 10, h: 2.8, biome: 'moss', tiers: 2},
+  {x: -66, z: 87, w: 24, d: 10, h: 2.6, biome: 'moss', tiers: 2},
+  {x: -18, z: 87, w: 46, d: 10, h: 2.8, biome: 'moss', tiers: 2},
   {x: 48, z: 87, w: 70, d: 10, h: 2.6, biome: 'moss', tiers: 2},
   // Far-East Whispering Ruins coastal headlands (clear of East Beaches [-42..28] & [-170..-108])
   {x: 214, z: -76, w: 14, d: 42, h: 3.0, biome: 'moss', tiers: 2},
@@ -2989,8 +3638,10 @@ function WildEnvironmentProps() {
       if (Math.abs(x) < 5.6 && z > -262 && z < 25) return false;
       // Keep West-East Frontier Highway open
       if (Math.abs(z - 1) < 5.6 && Math.abs(x) < 180) return false;
-      // Keep Alderbrook Creek woodland river channel open
-      if (x > -56 && x < -40 && z > -78 && z < 88) return false;
+      // Keep Alderbrook Creek woodland river channel, banks & both bridges open
+      if (isInRiverChannel(x, z, 5.2)) return false;
+      // Keep North Creek Footbridge approach trail open
+      if (Math.abs(z + 48) < 4.4 && x > -72 && x < -26) return false;
       // Keep Cinder Ridge lava fissures clear of trees/rocks
       if (z < -166 && z > -246 && Math.abs(x) > 22 && Math.abs(x) < 96) {
         return false;
@@ -3400,6 +4051,7 @@ export function WorldEnvironment({
   fogFar = 265,
   sunColor = '#ffd48f',
   showLabels,
+  showTouchControls = false,
   paused,
   onSelectInteractable,
   onBoardVehicle,
@@ -3425,12 +4077,30 @@ export function WorldEnvironment({
   fogFar?: number;
   sunColor?: string;
   showLabels: boolean;
+  showTouchControls?: boolean;
   paused: boolean;
   onSelectInteractable: (def: InteractableDef) => void;
   onBoardVehicle: (v: 'ship' | 'airship') => void;
 }) {
+  const worldRootRef = useRef<THREE.Group>(null);
+  useEffect(() => {
+    const root = worldRootRef.current;
+    return () => {
+      disposeTransientObjectTree(root);
+    };
+  }, []);
+
   // Crisp NearestFilter painterly pixel-art textures & matching bump relief maps
   const worldTex = useMemo(() => getPixelWorldAssets(), []);
+  const finalBossGateStatus = useMemo(
+    () =>
+      checkFinalBossGate({
+        defeatedBosses,
+        partyPromoted: isPartyPromoted,
+      }),
+    [defeatedBosses, isPartyPromoted],
+  );
+
   const {
     grassTex,
     grassBump,
@@ -3462,7 +4132,7 @@ export function WorldEnvironment({
   void oceanWaterTex;
 
   return (
-    <group>
+    <group ref={worldRootRef}>
       {/* Horizon Fog & Atmospheric Haze Wall (shifts cleanly by regional mood) */}
       <fog attach="fog" args={[fogColor, fogNear, fogFar]} />
       <HazeWall color={fogColor} />
@@ -3472,50 +4142,84 @@ export function WorldEnvironment({
       <DynamicWarmPointLights usedCampfires={usedCampfires} paused={paused} />
       <WanderingTownsfolk paused={paused} />
 
-      {/* EXPANSIVE PIXEL-ART WATER SHADER OUTER OCEAN (Gentle ripples & sun/moon reflections) */}
+      {/* EXPANSIVE RECESSED HD-2D TILED PIXEL-ART OUTER OCEAN (y = -0.22 below land, seamless NearestFilter tiles) */}
       <PixelWater
-        position={[0, -0.06, -90]}
+        position={[0, -0.22, -90]}
         size={[1020, 860]}
-        deepColor="#15374d"
-        midColor="#24536e"
-        foamColor="#7fa8ba"
+        deepColor="#153c54"
+        midColor="#245d7a"
+        foamColor="#89bdd1"
         reflectColor={sunColor}
         fogColor={fogColor}
         fogNear={fogNear}
         fogFar={fogFar}
-        pixelScale={1.55}
-        speed={0.95}
+        pixelScale={1.75}
+        speed={0.92}
         flowDir={[0.85, 0.32]}
         opacity={1}
         paused={paused}
       />
 
-      {/* MAINLAND CONTINENT BASE (Deep Mossy Greens with 64x64 Painterly Variation & Bump Relief) */}
-      <mesh
-        position={[0, -0.01, -127]}
-        rotation={[-Math.PI / 2, 0, 0]}
-        receiveShadow>
-        <planeGeometry args={[440, 438]} />
-        <meshStandardMaterial
-          map={grassTex}
-          bumpMap={grassBump}
-          bumpScale={0.32}
-          roughness={0.95}
-        />
-      </mesh>
+      {/* MAINLAND CONTINENT BASE (Carved cleanly around recessed Alderbrook Creek & Port Mire Harbor Channel!) */}
+      {[
+        // 1. North of Alderbrook Creek spring (z: -346..-84, x: -220..220)
+        {pos: [0, -0.01, -215] as [number, number, number], size: [440, 262] as [number, number]},
+        // 2. West of Alderbrook Creek (z: -84..92, x: -220..-52)
+        {pos: [-136, -0.01, 4] as [number, number, number], size: [168, 176] as [number, number]},
+        // 3. Center between Creek East bank & Port Mire West quay (z: -84..92, x: -44..96)
+        {pos: [26, -0.01, 4] as [number, number, number], size: [140, 176] as [number, number]},
+        // 4. Port Mire North-of-Harbor strip (z: -84..21, x: 96..148)
+        {pos: [122, -0.01, -31.5] as [number, number, number], size: [52, 105] as [number, number]},
+        // 5. East of Port Mire Harbor (z: -84..92, x: 148..220)
+        {pos: [184, -0.01, 4] as [number, number, number], size: [72, 176] as [number, number]},
+      ].map((seg, idx) => (
+        <mesh
+          key={`mainland-seg-${idx}`}
+          position={seg.pos}
+          rotation={[-Math.PI / 2, 0, 0]}
+          receiveShadow>
+          <planeGeometry args={seg.size} />
+          <meshStandardMaterial
+            map={grassTex}
+            bumpMap={grassBump}
+            bumpScale={0.32}
+            roughness={0.95}
+          />
+        </mesh>
+      ))}
       {/* World-Space Macro Painterly Terrain Variation Patches (Moss Hollows, Ochre Earth & Worn Plaza) */}
       <TerrainVariationPatches />
-      {/* Weathered cliff-skirt coastline rim beneath mainland */}
-      <mesh position={[0, -0.22, -127]} receiveShadow>
+      {/* Submerged deep seabed / foundation plinth strictly below recessed water & riverbeds */}
+      <mesh position={[0, -0.52, -127]} receiveShadow>
         <boxGeometry args={[444, 0.36, 442]} />
         <meshStandardMaterial
           map={cliffWallTex}
           bumpMap={cliffWallBump}
           bumpScale={0.28}
-          color="#8c8374"
+          color="#6e675c"
           roughness={0.95}
         />
       </mesh>
+      {/* Textured coastal embankment walls along Mainland outer shores (carved cleanly at Creek & Harbor mouths) */}
+      {[
+        {pos: [-220.4, -0.17, -127] as [number, number, number], args: [1.0, 0.34, 439] as [number, number, number]},
+        {pos: [220.4, -0.17, -127] as [number, number, number], args: [1.0, 0.34, 439] as [number, number, number]},
+        {pos: [0, -0.17, -346.4] as [number, number, number], args: [441, 0.34, 1.0] as [number, number, number]},
+        {pos: [-136, -0.17, 92.4] as [number, number, number], args: [168, 0.34, 1.0] as [number, number, number]},
+        {pos: [26, -0.17, 92.4] as [number, number, number], args: [140, 0.34, 1.0] as [number, number, number]},
+        {pos: [184, -0.17, 92.4] as [number, number, number], args: [72, 0.34, 1.0] as [number, number, number]},
+      ].map((edge, idx) => (
+        <mesh key={`coast-rim-${idx}`} position={edge.pos} receiveShadow>
+          <boxGeometry args={edge.args} />
+          <meshStandardMaterial
+            map={cliffWallTex}
+            bumpMap={cliffWallBump}
+            bumpScale={0.28}
+            color="#877d6d"
+            roughness={0.96}
+          />
+        </mesh>
+      ))}
 
       {/* Solid Flat Physics Ground Slab covering Outer Ocean + Islands + Mainland */}
       <RigidBody type="fixed" name="world_floor" friction={1}>
@@ -3527,18 +4231,56 @@ export function WorldEnvironment({
         <CuboidCollider args={[1, 12, 310]} position={[362, 6, -90]} />
       </RigidBody>
 
+      {/* Solid Bridge Side-Railing AABB Colliders (always active so characters cannot step off bridge sides) */}
+      <RigidBody type="fixed" name="bridge_railing_colliders" colliders={false}>
+        {OVERWORLD_WATER_COLLIDERS.filter((b) => b.isRailing).map((box) => (
+          <CuboidCollider
+            key={box.id}
+            args={box.halfExtents}
+            position={box.center}
+            friction={0}
+            restitution={0}
+          />
+        ))}
+      </RigidBody>
+
+      {/* Solid On-Foot River & Harbor Water AABB Blockers (mounted on foot; unmounted for Ship/Airship traversal) */}
+      {activeVehicle === 'none' && (
+        <RigidBody type="fixed" name="water_channel_colliders" colliders={false}>
+          {OVERWORLD_WATER_COLLIDERS.filter((b) => !b.isRailing).map((box) => (
+            <CuboidCollider
+              key={box.id}
+              args={box.halfExtents}
+              position={box.center}
+              friction={0}
+              restitution={0}
+            />
+          ))}
+        </RigidBody>
+      )}
+
       {/* Biome Ground Pads with crisp NearestFilter 64x64 painterly tiles & deep bump relief */}
-      {/* Eastern Whispering Ruins */}
-      <mesh position={[122, 0.008, -24]} rotation={[-Math.PI / 2, 0, 0]} receiveShadow>
-        <planeGeometry args={[196, 232]} />
-        <meshStandardMaterial
-          map={ruinsFloorTex}
-          bumpMap={ruinsBump}
-          bumpScale={0.32}
-          roughness={0.95}
-        />
-      </mesh>
-      {/* Mid-North Whispering Ruins Corridor */}
+      {/* Eastern Whispering Ruins (carved cleanly around recessed Port Mire Harbor Channel!) */}
+      {[
+        {pos: [60, 0.008, -24] as [number, number, number], size: [72, 232] as [number, number]},
+        {pos: [122, 0.008, -59.5] as [number, number, number], size: [52, 161] as [number, number]},
+        {pos: [184, 0.008, -24] as [number, number, number], size: [72, 232] as [number, number]},
+      ].map((pad, idx) => (
+        <mesh
+          key={`ruins-pad-${idx}`}
+          position={pad.pos}
+          rotation={[-Math.PI / 2, 0, 0]}
+          receiveShadow>
+          <planeGeometry args={pad.size} />
+          <meshStandardMaterial
+            map={ruinsFloorTex}
+            bumpMap={ruinsBump}
+            bumpScale={0.32}
+            roughness={0.95}
+          />
+        </mesh>
+      ))}
+      {/* Mid-North Whispering Ruins Corridor (strictly north of Alderbrook Creek z = -84) */}
       <mesh position={[0, 0.008, -114]} rotation={[-Math.PI / 2, 0, 0]} receiveShadow>
         <planeGeometry args={[440, 58]} />
         <meshStandardMaterial
@@ -3559,30 +4301,70 @@ export function WorldEnvironment({
         />
       </mesh>
 
-      {/* PORT MIRE HARBOR & MIRE LAKE PIXEL-ART WATER SHADER (Moonlit ripples & reflections) */}
-      <PixelWater
-        position={[
-          (PORT_MIRE_CHANNEL.minX + PORT_MIRE_CHANNEL.maxX) / 2,
-          0.028,
-          (PORT_MIRE_CHANNEL.minZ + PORT_MIRE_CHANNEL.maxZ) / 2,
-        ]}
-        size={[
-          PORT_MIRE_CHANNEL.maxX - PORT_MIRE_CHANNEL.minX,
-          PORT_MIRE_CHANNEL.maxZ - PORT_MIRE_CHANNEL.minZ,
-        ]}
-        deepColor="#16364d"
-        midColor="#275573"
-        foamColor="#8ab3c9"
-        reflectColor={sunColor}
-        fogColor={fogColor}
-        fogNear={fogNear}
-        fogFar={fogFar}
-        pixelScale={2.4}
-        speed={1.0}
-        flowDir={[0.6, 0.45]}
-        opacity={0.98}
-        paused={paused}
-      />
+      {/* PORT MIRE RECESSED HARBOR QUAY WALLS & PIXEL-ART SHORELINE FOAM (Water sits cleanly at y = -0.22!) */}
+      <group>
+        {/* West Harbor Stone Quay Wall */}
+        <mesh position={[PORT_MIRE_CHANNEL.minX - 0.25, -0.17, 56.5]} receiveShadow>
+          <boxGeometry args={[0.6, 0.36, 71]} />
+          <meshStandardMaterial
+            map={stoneWallTex}
+            bumpMap={stoneWallBump}
+            bumpScale={0.28}
+            color="#7b8085"
+            roughness={0.95}
+          />
+        </mesh>
+        {/* East Harbor Stone Quay Wall */}
+        <mesh position={[PORT_MIRE_CHANNEL.maxX + 0.25, -0.17, 56.5]} receiveShadow>
+          <boxGeometry args={[0.6, 0.36, 71]} />
+          <meshStandardMaterial
+            map={stoneWallTex}
+            bumpMap={stoneWallBump}
+            bumpScale={0.28}
+            color="#7b8085"
+            roughness={0.95}
+          />
+        </mesh>
+        {/* North Harbor Beach / Embankment Wall */}
+        <mesh position={[122, -0.17, PORT_MIRE_CHANNEL.minZ - 0.25]} receiveShadow>
+          <boxGeometry args={[52.5, 0.36, 0.6]} />
+          <meshStandardMaterial
+            map={cliffWallTex}
+            bumpMap={cliffWallBump}
+            bumpScale={0.24}
+            color="#9e8e70"
+            roughness={0.95}
+          />
+        </mesh>
+        {/* Animated Pixel Shoreline Foam hugging all three sides of Port Mire Harbor */}
+        <PixelShoreFoamStrip
+          position={[PORT_MIRE_CHANNEL.minX + 0.55, -0.204, 56.5]}
+          length={71}
+          width={1.15}
+          rotationY={Math.PI / 2}
+          scrollSpeed={0.18}
+          phase={0.1}
+          paused={paused}
+        />
+        <PixelShoreFoamStrip
+          position={[PORT_MIRE_CHANNEL.maxX - 0.55, -0.204, 56.5]}
+          length={71}
+          width={1.15}
+          rotationY={-Math.PI / 2}
+          scrollSpeed={-0.18}
+          phase={0.5}
+          paused={paused}
+        />
+        <PixelShoreFoamStrip
+          position={[122, -0.204, PORT_MIRE_CHANNEL.minZ + 0.55]}
+          length={52}
+          width={1.15}
+          rotationY={0}
+          scrollSpeed={0.16}
+          phase={0.3}
+          paused={paused}
+        />
+      </group>
 
       {/* WINDING WOODLAND BROOK & BRIDGE (Alderbrook Creek) */}
       <AlderbrookRiver
@@ -3786,36 +4568,6 @@ export function WorldEnvironment({
         ))}
       </RigidBody>
 
-      {/* Wild Encounter Danger Runes across West Wilds, East Ruins & North Cinder Ridge */}
-      {[
-        [-52, -16, '#f59e0b'],
-        [-84, 24, '#f59e0b'],
-        [-154, -14, '#f59e0b'],
-        [-18, -54, '#f59e0b'],
-        [56, -18, '#a855f7'],
-        [84, 24, '#a855f7'],
-        [156, -16, '#a855f7'],
-        [-36, -110, '#a855f7'],
-        [36, -114, '#a855f7'],
-        [-34, -158, '#ef4444'],
-        [34, -160, '#ef4444'],
-        [-22, -226, '#ef4444'],
-        [22, -230, '#ef4444'],
-      ].map(([rx, rz, col], idx) => (
-        <mesh
-          key={idx}
-          position={[rx as number, 0.03, rz as number]}
-          rotation={[-Math.PI / 2, 0, 0]}>
-          <ringGeometry args={[2.8, 3.3, 18]} />
-          <meshBasicMaterial
-            color={col as string}
-            transparent
-            opacity={0.45}
-            side={THREE.DoubleSide}
-          />
-        </mesh>
-      ))}
-
       {/* ==================================================================== */}
       {/* CONTINENTAL ROAD NETWORK (Connecting All 4 Towns & Regional Shrines) */}
       {/* ==================================================================== */}
@@ -3843,16 +4595,53 @@ export function WorldEnvironment({
         />
       </mesh>
 
-      {/* West Highway: Alderbrook West Gate -> Briargate -> Mossback Spur */}
+      {/* West Highway: Split cleanly on either side of Alderbrook West Bridge (x: -53.2..-42.8) */}
       <mesh
-        position={[-100, 0.025, 1]}
+        position={[-33.4, 0.025, 1]}
         rotation={[-Math.PI / 2, 0, Math.PI / 2]}
         receiveShadow>
-        <planeGeometry args={[6.4, 152]} />
+        <planeGeometry args={[6.4, 18.8]} />
         <meshStandardMaterial
           map={roadTex}
           bumpMap={roadBump}
           bumpScale={0.3}
+          roughness={0.95}
+        />
+      </mesh>
+      <mesh
+        position={[-114.6, 0.025, 1]}
+        rotation={[-Math.PI / 2, 0, Math.PI / 2]}
+        receiveShadow>
+        <planeGeometry args={[6.4, 122.8]} />
+        <meshStandardMaterial
+          map={roadTex}
+          bumpMap={roadBump}
+          bumpScale={0.3}
+          roughness={0.95}
+        />
+      </mesh>
+      {/* Woodland Footpath approaches leading to North Creek Footbridge (z = -48) */}
+      <mesh
+        position={[-34.5, 0.023, -48]}
+        rotation={[-Math.PI / 2, 0, Math.PI / 2]}
+        receiveShadow>
+        <planeGeometry args={[4.4, 16.6]} />
+        <meshStandardMaterial
+          map={roadTex}
+          bumpMap={roadBump}
+          bumpScale={0.22}
+          roughness={0.95}
+        />
+      </mesh>
+      <mesh
+        position={[-60.5, 0.023, -48]}
+        rotation={[-Math.PI / 2, 0, Math.PI / 2]}
+        receiveShadow>
+        <planeGeometry args={[4.4, 14.6]} />
+        <meshStandardMaterial
+          map={roadTex}
+          bumpMap={roadBump}
+          bumpScale={0.22}
           roughness={0.95}
         />
       </mesh>
@@ -3953,25 +4742,56 @@ export function WorldEnvironment({
           />
         </mesh>
 
-        {/* Briar Fletching Shop (North-West of Outpost, facing South +Z) */}
+        {/* Building 1: Traveling Merchant Caravan Pavilion (North-West, facing South +Z) */}
         <FantasyBuilding
-          position={[-7.5, 0, -8.5]}
+          position={[-8.2, 0, -8.5]}
           rotationY={Math.PI}
-          width={6.0}
-          height={3.2}
+          width={6.2}
+          height={3.3}
           depth={4.8}
           wallColor="#d9ccb3"
           roofColor="#38543c"
           trimColor="#47311f"
           signColor="#527d4a"
         />
+        {/* Traveling Merchant Outdoor Gear Crates & Canvas Canopy */}
+        <group position={[-12.6, 0, -6.2]}>
+          <mesh position={[0, 0.42, 0]} castShadow receiveShadow>
+            <boxGeometry args={[1.05, 0.84, 1.05]} />
+            <meshStandardMaterial
+              map={timberTex}
+              bumpMap={timberBump}
+              bumpScale={0.18}
+              color="#855b38"
+              roughness={0.93}
+            />
+          </mesh>
+          <mesh position={[0.92, 0.34, 0.48]} castShadow receiveShadow>
+            <boxGeometry args={[0.78, 0.68, 0.78]} />
+            <meshStandardMaterial
+              map={timberTex}
+              color="#6e4a2c"
+              roughness={0.94}
+            />
+          </mesh>
+          <mesh position={[0.3, 1.85, 0.1]} rotation={[0.18, 0, 0]} castShadow>
+            <boxGeometry args={[2.5, 0.14, 1.7]} />
+            <meshStandardMaterial color="#2f6e49" roughness={0.88} flatShading />
+          </mesh>
+          {[-0.85, 1.42].map((px, i) => (
+            <mesh key={`mc-p-${i}`} position={[px, 0.95, 0.65]} castShadow>
+              <cylinderGeometry args={[0.07, 0.09, 1.9, 5]} />
+              <meshStandardMaterial color="#4a311e" roughness={0.94} />
+            </mesh>
+          ))}
+        </group>
 
-        {/* Pinecone Camp Inn (North-East of Outpost, facing South +Z) */}
+        {/* Building 2: Ranger Outpost Inn (North-East, facing South +Z) */}
         <FantasyBuilding
-          position={[7.5, 0, -8.5]}
+          position={[8.2, 0, -8.5]}
           rotationY={Math.PI}
-          width={6.2}
-          height={3.4}
+          width={6.4}
+          height={3.5}
           depth={4.8}
           wallColor="#e0d3bc"
           roofColor="#7a4c2a"
@@ -3979,10 +4799,37 @@ export function WorldEnvironment({
           signColor="#b88437"
           hasChimney
         />
+        {/* Floating 16-bit Pixel Signifiers above Briargate Merchant & Inn */}
+        <FloatingBuildingSign
+          icon="sword"
+          position={[-8.2, 6.2, -6.4]}
+          size={1.55}
+          paused={paused}
+        />
+        <FloatingBuildingSign
+          icon="inn"
+          position={[8.2, 6.4, -6.4]}
+          size={1.55}
+          paused={paused}
+        />
+
+        {/* Building 3: Briargate Bounty Notice Hall (South-East, facing North -Z into Plaza) */}
+        <FantasyBuilding
+          position={[8.4, 0, 9.6]}
+          rotationY={0}
+          width={5.6}
+          height={3.1}
+          depth={4.2}
+          wallColor="#d7d2c4"
+          roofColor="#334c70"
+          trimColor="#3f2b1c"
+          signColor="#d99b38"
+          hasChimney
+        />
 
         {/* Ranger Archery Target Range (South-West corner) */}
-        {[-11.5, -9.2].map((tx, idx) => (
-          <group key={`tgt-${idx}`} position={[tx, 0, 11.2]}>
+        {[-12.2, -9.8].map((tx, idx) => (
+          <group key={`tgt-${idx}`} position={[tx, 0, 11.4]}>
             <mesh position={[0, 0.75, 0]} castShadow>
               <cylinderGeometry args={[0.08, 0.1, 1.5, 6]} />
               <meshStandardMaterial color="#5c3a21" />
@@ -4097,9 +4944,26 @@ export function WorldEnvironment({
           ))}
         </RigidBody>
 
+        {/* Timber Welcome Banner Arch spanning Briargate's East Entrance (facing road from Alderbrook) */}
+        <mesh position={[16.2, 4.15, 0]} castShadow>
+          <boxGeometry args={[0.55, 0.65, 9.8]} />
+          <meshStandardMaterial
+            map={timberTex}
+            bumpMap={timberBump}
+            bumpScale={0.2}
+            color="#5c3a21"
+            roughness={0.93}
+          />
+        </mesh>
+        <mesh position={[16.52, 4.15, 0]}>
+          <boxGeometry args={[0.08, 0.44, 3.6]} />
+          <meshStandardMaterial color="#38543c" roughness={0.88} />
+        </mesh>
+
         {/* Warm Outpost Lanterns */}
         <LanternPost position={[-14.2, 0, -4.4]} />
         <LanternPost position={[14.2, 0, -4.4]} />
+        <LanternPost position={[12.4, 0, 5.4]} />
         <LanternPost position={[0, 0, 5.2]} />
       </group>
 
@@ -4119,9 +4983,9 @@ export function WorldEnvironment({
           />
         </mesh>
 
-        {/* Aged Timber Dockside Pier jutting directly into Port Mire Ocean Harbor Channel */}
-        <mesh position={[2, 0.16, 17.5]} castShadow receiveShadow>
-          <boxGeometry args={[6.8, 0.26, 9.8]} />
+        {/* Aged Timber Dockside Pier jutting cleanly over recessed Port Mire Harbor Water */}
+        <mesh position={[2, 0.03, 17.25]} castShadow receiveShadow>
+          <boxGeometry args={[6.8, 0.18, 9.5]} />
           <meshStandardMaterial
             map={timberTex}
             bumpMap={timberBump}
@@ -4130,12 +4994,15 @@ export function WorldEnvironment({
             roughness={0.93}
           />
         </mesh>
-        {[-0.8, 4.8].map((px, i) => (
-          <mesh key={`dock-p-${i}`} position={[px, 0.65, 20.8]} castShadow>
-            <cylinderGeometry args={[0.18, 0.2, 1.3, 6]} />
-            <meshStandardMaterial color="#3d2a1c" roughness={0.94} />
-          </mesh>
-        ))}
+        {/* Submerged wooden pier support pilings extending into harbor seabed */}
+        {[-1.1, 5.1].map((px, i) =>
+          [14.2, 17.6, 21.4].map((pz, j) => (
+            <mesh key={`dock-p-${i}-${j}`} position={[px, 0.24, pz]} castShadow>
+              <cylinderGeometry args={[0.2, 0.22, 1.32, 6]} />
+              <meshStandardMaterial color="#3d2a1c" roughness={0.94} />
+            </mesh>
+          )),
+        )}
 
         {/* Mire Relic Emporium (North-West, facing South +Z) */}
         <FantasyBuilding
@@ -4162,6 +5029,19 @@ export function WorldEnvironment({
           trimColor="#39404a"
           signColor="#5c91ab"
           hasChimney
+        />
+        {/* Floating 16-bit Pixel Signifiers above Port Mire Emporium & Inn */}
+        <FloatingBuildingSign
+          icon="sword"
+          position={[-7.5, 6.3, -6.4]}
+          size={1.55}
+          paused={paused}
+        />
+        <FloatingBuildingSign
+          icon="inn"
+          position={[7.5, 6.4, -6.4]}
+          size={1.55}
+          paused={paused}
         />
 
         {/* Decorative Ruin Columns Framing Port Mire */}
@@ -4239,6 +5119,19 @@ export function WorldEnvironment({
           signColor="#5694a3"
           hasChimney
         />
+        {/* Floating 16-bit Pixel Signifiers above Ashenwatch Smithy & Apothecary */}
+        <FloatingBuildingSign
+          icon="sword"
+          position={[-9.6, 6.4, 0]}
+          size={1.55}
+          paused={paused}
+        />
+        <FloatingBuildingSign
+          icon="potion"
+          position={[9.6, 6.3, 0]}
+          size={1.55}
+          paused={paused}
+        />
 
         {/* Fortified Low Mountain Battlements (Open N, S, E, W gateways) */}
         <RigidBody type="fixed" colliders={false}>
@@ -4250,7 +5143,12 @@ export function WorldEnvironment({
             [17.2, 14.2],
           ].map(([bx, bz], i) => (
             <React.Fragment key={`aw-c-${i}`}>
-              <CuboidCollider args={[1.6, 3.2, 1.6]} position={[bx, 3.2, bz]} />
+              <CuboidCollider
+                args={[1.6, 3.2, 1.6]}
+                position={[bx, 3.2, bz]}
+                friction={0}
+                restitution={0}
+              />
               <mesh position={[bx, 2.7, bz]} castShadow receiveShadow>
                 <boxGeometry args={[3.2, 5.4, 3.2]} />
                 <meshStandardMaterial
@@ -4381,6 +5279,28 @@ export function WorldEnvironment({
         hasChimney
       />
 
+      {/* Floating 16-Bit Pixel Building Signifiers above Alderbrook's Key Landmarks */}
+      {/* Sword -> Iron Anvil Armory (NW), Potion -> Moonleaf Apothecary (NE), Mug -> Golden Flagon Inn (SE) */}
+      {/* (Bounty Board Scroll floats directly atop Guild Bounty Board in BountyBoardProp) */}
+      <FloatingBuildingSign
+        icon="sword"
+        position={[-12.1, 6.25, -11]}
+        size={1.75}
+        paused={paused}
+      />
+      <FloatingBuildingSign
+        icon="potion"
+        position={[12.1, 6.15, -11]}
+        size={1.75}
+        paused={paused}
+      />
+      <FloatingBuildingSign
+        icon="inn"
+        position={[12.1, 6.75, 13]}
+        size={1.75}
+        paused={paused}
+      />
+
       {/* FULL PROTECTIVE TOWN WALL (North, South, East, West) WITH 3 GATES (N, E, W) */}
       <RigidBody type="fixed" colliders={false}>
         {/* ---- 4 CORNER BASTION TOWERS ---- */}
@@ -4391,7 +5311,12 @@ export function WorldEnvironment({
           [24, 25],
         ].map(([cx, cz], idx) => (
           <React.Fragment key={`corner-${idx}`}>
-            <CuboidCollider args={[2.2, 4.2, 2.2]} position={[cx, 4.2, cz]} />
+            <CuboidCollider
+              args={[2.2, 4.2, 2.2]}
+              position={[cx, 4.2, cz]}
+              friction={0}
+              restitution={0}
+            />
             <group position={[cx, 0, cz]}>
               <mesh position={[0, 3.6, 0]} castShadow receiveShadow>
                 <boxGeometry args={[4.2, 7.2, 4.2]} />
@@ -4736,18 +5661,37 @@ export function WorldEnvironment({
               defeated={defeatedBosses.includes(def.bossRegion ?? 0)}
               isNearby={nearbyId === def.id}
               showLabels={showLabels}
+              isTouch={showTouchControls}
+              onSelect={onSelectInteractable}
+            />
+          );
+        }
+        if (def.kind === 'final_boss_gate') {
+          return (
+            <FinalBossGateProp
+              key={def.id}
+              def={def}
+              gateStatus={finalBossGateStatus}
+              isNearby={nearbyId === def.id}
+              showLabels={showLabels}
+              isTouch={showTouchControls}
+              paused={paused}
               onSelect={onSelectInteractable}
             />
           );
         }
         if (def.kind === 'boss_shrine') {
+          const isLockedCitadel =
+            def.bossRegion === 4 && !finalBossGateStatus.unlocked;
           return (
             <BossShrine
               key={def.id}
               def={def}
               defeated={defeatedBosses.includes(def.bossRegion ?? 0)}
+              isLocked={isLockedCitadel}
               isNearby={nearbyId === def.id}
               showLabels={showLabels}
+              isTouch={showTouchControls}
               onSelect={onSelectInteractable}
             />
           );
@@ -4760,6 +5704,7 @@ export function WorldEnvironment({
               claimed={claimedShrines.includes(def.id)}
               isNearby={nearbyId === def.id}
               showLabels={showLabels}
+              isTouch={showTouchControls}
               onSelect={onSelectInteractable}
             />
           );
@@ -4772,6 +5717,7 @@ export function WorldEnvironment({
               inspected={inspectedMonoliths.includes(def.id)}
               isNearby={nearbyId === def.id}
               showLabels={showLabels}
+              isTouch={showTouchControls}
               onSelect={onSelectInteractable}
             />
           );
@@ -4784,6 +5730,7 @@ export function WorldEnvironment({
               defeated={defeatedSecretBosses.includes(def.secretBossId)}
               isNearby={nearbyId === def.id}
               showLabels={showLabels}
+              isTouch={showTouchControls}
               paused={paused}
               onSelect={onSelectInteractable}
             />
@@ -4797,6 +5744,7 @@ export function WorldEnvironment({
               def={def}
               isNearby={nearbyId === def.id}
               showLabels={showLabels}
+              isTouch={showTouchControls}
               paused={paused}
               onSelect={onSelectInteractable}
             />
@@ -4809,6 +5757,8 @@ export function WorldEnvironment({
               def={def}
               isNearby={nearbyId === def.id}
               showLabels={showLabels}
+              isTouch={showTouchControls}
+              paused={paused}
               onSelect={onSelectInteractable}
             />
           );
@@ -4820,6 +5770,7 @@ export function WorldEnvironment({
               def={def}
               isNearby={nearbyId === def.id}
               showLabels={showLabels}
+              isTouch={showTouchControls}
               onSelect={onSelectInteractable}
             />
           );
@@ -4832,6 +5783,7 @@ export function WorldEnvironment({
               opened={openedChests.includes(def.id)}
               isNearby={nearbyId === def.id}
               showLabels={showLabels}
+              isTouch={showTouchControls}
               onSelect={onSelectInteractable}
             />
           );
@@ -4844,6 +5796,7 @@ export function WorldEnvironment({
               used={usedCampfires.includes(def.id)}
               isNearby={nearbyId === def.id}
               showLabels={showLabels}
+              isTouch={showTouchControls}
               onSelect={onSelectInteractable}
             />
           );
@@ -4869,6 +5822,7 @@ export function WorldEnvironment({
             highlightPromotion={def.kind === 'guild_master' && canPromote}
             questBadge={questBadge}
             showLabels={showLabels}
+            isTouch={showTouchControls}
             onSelect={onSelectInteractable}
           />
         );
@@ -4881,6 +5835,7 @@ export function WorldEnvironment({
           position={shipPos}
           isNearby={nearbyId === 'vehicle_ship'}
           showLabels={showLabels}
+          isTouch={showTouchControls}
           paused={paused}
           onBoard={() => onBoardVehicle('ship')}
         />
@@ -4891,6 +5846,7 @@ export function WorldEnvironment({
           position={airshipPos}
           isNearby={nearbyId === 'vehicle_airship'}
           showLabels={showLabels}
+          isTouch={showTouchControls}
           paused={paused}
           onBoard={() => onBoardVehicle('airship')}
         />

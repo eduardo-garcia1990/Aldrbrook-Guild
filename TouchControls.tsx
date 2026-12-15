@@ -1,7 +1,8 @@
 // tslint:disable
 /* eslint-disable */
-import React, {useEffect, useRef, useState} from 'react';
+import React, {useCallback, useEffect, useRef, useState} from 'react';
 import {getConfig} from './constants';
+import {INPUT_CLEAR_EVENT} from './input';
 
 export interface TouchState {
   stickX: number;
@@ -26,6 +27,17 @@ export const createTouchState = (
   taps: {},
   usingTouch,
 });
+
+/** Immediately zeroes thumbstick vectors, held touch buttons, and queued taps in-place. */
+export function clearTouchState(
+  touch: React.MutableRefObject<TouchState>,
+): void {
+  touch.current.stickX = 0;
+  touch.current.stickY = 0;
+  touch.current.stickActive = false;
+  touch.current.held = {};
+  touch.current.taps = {};
+}
 
 export function shapeStick(
   x: number,
@@ -68,13 +80,7 @@ export function useTouchMode(
     };
 
     const clearActiveTouches = () => {
-      Object.assign(touch.current, {
-        stickX: 0,
-        stickY: 0,
-        stickActive: false,
-        held: {},
-        taps: {},
-      });
+      clearTouchState(touch);
     };
 
     const onPointerDown = (e: PointerEvent) => {
@@ -102,6 +108,17 @@ export function useTouchMode(
       clearDeferred();
       if (!next) clearActiveTouches();
       setShowTouchControls(next);
+    };
+
+    const onBlur = () => {
+      clearActiveTouches();
+      flushNow();
+    };
+
+    const onVisibilityChange = () => {
+      if (document.hidden || document.visibilityState === 'hidden') {
+        clearActiveTouches();
+      }
     };
 
     const scheduleFallbackFlush = () => {
@@ -137,7 +154,8 @@ export function useTouchMode(
     window.addEventListener('click', flushNow, false);
     window.addEventListener('pointerup', scheduleFallbackFlush, true);
     window.addEventListener('pointercancel', scheduleFallbackFlush, true);
-    window.addEventListener('blur', flushNow);
+    window.addEventListener('blur', onBlur);
+    document.addEventListener('visibilitychange', onVisibilityChange);
     window.addEventListener('keydown', onKeyDown, true);
 
     return () => {
@@ -146,7 +164,8 @@ export function useTouchMode(
       window.removeEventListener('click', flushNow, false);
       window.removeEventListener('pointerup', scheduleFallbackFlush, true);
       window.removeEventListener('pointercancel', scheduleFallbackFlush, true);
-      window.removeEventListener('blur', flushNow);
+      window.removeEventListener('blur', onBlur);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('keydown', onKeyDown, true);
     };
   }, [touch]);
@@ -158,29 +177,33 @@ export function useTouchReset(
   touch: React.MutableRefObject<TouchState>,
   resetKey?: unknown,
   showTouchControls?: boolean,
-  isGameMenuOpen?: boolean,
+  isBlocked?: boolean,
 ) {
   useEffect(() => {
-    touch.current = createTouchState(touch.current.usingTouch);
-  }, [touch, resetKey, isGameMenuOpen]);
+    clearTouchState(touch);
+  }, [touch, resetKey, isBlocked]);
 
   useEffect(() => {
     if (showTouchControls === false) {
-      touch.current = createTouchState(touch.current.usingTouch);
+      clearTouchState(touch);
     }
   }, [touch, showTouchControls]);
 
   useEffect(() => {
     const reset = () => {
-      touch.current = createTouchState(touch.current.usingTouch);
+      clearTouchState(touch);
     };
     const onVisibility = () => {
-      if (document.hidden) reset();
+      if (document.hidden || document.visibilityState === 'hidden') reset();
     };
     window.addEventListener('blur', reset);
+    window.addEventListener('pagehide', reset);
+    window.addEventListener(INPUT_CLEAR_EVENT, reset);
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
       window.removeEventListener('blur', reset);
+      window.removeEventListener('pagehide', reset);
+      window.removeEventListener(INPUT_CLEAR_EVENT, reset);
       document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [touch]);
@@ -209,27 +232,43 @@ export function FloatingStick({
   const baseRef = useRef<HTMLDivElement>(null);
   const knobRef = useRef<HTMLDivElement>(null);
 
-  const centerStick = () => {
+  const centerStick = useCallback(() => {
     Object.assign(touch.current, {stickX: 0, stickY: 0, stickActive: false});
     if (knobRef.current) {
       knobRef.current.style.transform = 'translate(0px, 0px)';
     }
-  };
+  }, [touch]);
 
-  useEffect(
-    () => () => {
-      Object.assign(touch.current, {stickX: 0, stickY: 0, stickActive: false});
-    },
-    [touch],
-  );
-
-  const release = (e: React.PointerEvent) => {
-    if (e.pointerId !== pointerId.current) return;
+  const forceRelease = useCallback(() => {
     pointerId.current = null;
     centerStick();
     if (baseRef.current) {
       Object.assign(baseRef.current.style, {left: '50%', top: '50%'});
     }
+  }, [centerStick]);
+
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.hidden || document.visibilityState === 'hidden') {
+        forceRelease();
+      }
+    };
+    window.addEventListener('blur', forceRelease);
+    window.addEventListener('pagehide', forceRelease);
+    window.addEventListener(INPUT_CLEAR_EVENT, forceRelease);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      forceRelease();
+      window.removeEventListener('blur', forceRelease);
+      window.removeEventListener('pagehide', forceRelease);
+      window.removeEventListener(INPUT_CLEAR_EVENT, forceRelease);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [forceRelease]);
+
+  const release = (e: React.PointerEvent) => {
+    if (e.pointerId !== pointerId.current) return;
+    forceRelease();
   };
 
   return (
@@ -303,11 +342,30 @@ export function TapButton({
   className?: string;
   children?: React.ReactNode;
 }) {
+  const btnRef = useRef<HTMLButtonElement>(null);
   const unpress = (e: React.PointerEvent<HTMLButtonElement>) =>
     showPressed(e.currentTarget, false);
 
+  useEffect(() => {
+    const clearStyle = () => {
+      if (btnRef.current) showPressed(btnRef.current, false);
+    };
+    const onVisibility = () => {
+      if (document.hidden || document.visibilityState === 'hidden') clearStyle();
+    };
+    window.addEventListener('blur', clearStyle);
+    window.addEventListener(INPUT_CLEAR_EVENT, clearStyle);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('blur', clearStyle);
+      window.removeEventListener(INPUT_CLEAR_EVENT, clearStyle);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, []);
+
   return (
     <button
+      ref={btnRef}
       type="button"
       className={`touch-none select-none pointer-events-auto opacity-75 ${className}`}
       style={{WebkitTouchCallout: 'none'}}

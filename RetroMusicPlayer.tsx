@@ -35,12 +35,28 @@ interface ThemeSequence {
   readonly drums: readonly number[];
 }
 
+interface ActiveVoice {
+  source: AudioScheduledSourceNode;
+  cleanupNodes: AudioNode[];
+}
+
+interface MusicDeck {
+  readonly id: 0 | 1;
+  gainNode: GainNode;
+  theme: RetroThemeId;
+  step: number;
+  nextNoteTime: number;
+  active: boolean;
+  stopAfterTime: number; // Infinity while playing, finite ctx time while fading out
+  voices: Set<ActiveVoice>;
+}
+
 const midiToFreq = (midi: number): number =>
   440 * Math.pow(2, (midi - 69) / 12);
 
-// 4 handcrafted, looping 16-bit fantasy RPG themes (32 eighth-note steps each)
+// 8 handcrafted, looping 16-bit fantasy RPG themes (32 eighth-note steps each)
 const THEMES: Record<RetroThemeId, ThemeSequence> = {
-  // Alderbrook Hearth: Cozy pastoral 16-bit village flute & harp in G major
+  // Alderbrook Hearth: Cozy pastoral 16-bit village flute & harp in G major (also Start Screen title theme)
   town: {
     bpm: 108,
     leadWave: 'triangle',
@@ -257,35 +273,65 @@ const THEMES: Record<RetroThemeId, ThemeSequence> = {
   },
 };
 
-const UNLOCK_EVENTS = [
-  'pointerdown',
-  'mousedown',
-  'keydown',
-  'touchstart',
-  'touchend',
-  'click',
-] as const;
+const UNLOCK_EVENTS = ['pointerdown', 'keydown'] as const;
+const MIN_GAIN = 0.0001;
 
 function isDocumentHidden(): boolean {
   return typeof document !== 'undefined' && document.hidden;
 }
 
-function kickstartSilentMusicAudio(ctx: AudioContext): void {
+function isCombatTheme(t: RetroThemeId): boolean {
+  return t === 'battle' || t === 'boss';
+}
+
+function isFanfareOrTitleTheme(t: RetroThemeId): boolean {
+  return t === 'victory' || t === 'ending' || t === 'town';
+}
+
+/**
+ * Selects a smooth 300-500ms crossfade duration for ambient/exploration swaps.
+ * Combat -> Victory / Ending / Title transitions use a dedicated sequential
+ * fade-out-first handoff so Battle/Boss loops never overlap fanfare or title music.
+ */
+function getCrossfadeSeconds(
+  fromTheme: RetroThemeId,
+  toTheme: RetroThemeId,
+): number {
+  if (isCombatTheme(toTheme) || isCombatTheme(fromTheme)) {
+    return 0.36;
+  }
+  return 0.46;
+}
+
+function stopAndDisconnectVoice(voice: ActiveVoice, atTime?: number): void {
   try {
-    const silent = ctx.createBuffer(1, 1, 22050);
-    const src = ctx.createBufferSource();
-    src.buffer = silent;
-    src.connect(ctx.destination);
-    src.start(0);
+    if (atTime !== undefined) {
+      voice.source.stop(atTime);
+    } else {
+      voice.source.stop();
+    }
   } catch {
-    // Ignore silent buffer unlock errors.
+    // Ignore if source already ended or never started.
+  }
+  if (atTime === undefined) {
+    voice.source.onended = null;
+    for (let i = 0; i < voice.cleanupNodes.length; i++) {
+      try {
+        voice.cleanupNodes[i].disconnect();
+      } catch {
+        // Ignore disconnect errors.
+      }
+    }
   }
 }
 
 /**
- * Dynamic 16-bit procedural Web Audio soundtrack engine.
- * Seamlessly transitions between Town, Overworld, Battle, and Boss themes
- * with zero external audio fetches, instant theme switches, and mobile-safe autoplay unlock.
+ * Hardened 16-bit procedural Web Audio soundtrack engine with Dual-Deck Crossfading.
+ * - Single AudioContext, single masterGain, and two reusable deck GainNodes (zero duplication).
+ * - Clean first-gesture resume without racing unlock promises or duplicate oscillators.
+ * - Sequential fade-out-before-play whenever exiting Battle/Boss loops into Victory,
+ *   Ending, Title/Start Screen, or Game Over.
+ * - Strict single-deck exclusivity across Mute/Unmute and Pause/Resume toggles.
  */
 export function RetroMusicPlayer({
   theme,
@@ -298,20 +344,27 @@ export function RetroMusicPlayer({
 
   const ctxRef = useRef<AudioContext | null>(null);
   const masterGainRef = useRef<GainNode | null>(null);
+  const decksRef = useRef<[MusicDeck, MusicDeck] | null>(null);
+  const activeDeckIdxRef = useRef<0 | 1>(0);
   const noiseBufRef = useRef<AudioBuffer | null>(null);
   const timerRef = useRef<number | null>(null);
+  const suspendTimerRef = useRef<number | null>(null);
   const unlockCleanupRef = useRef<(() => void) | null>(null);
+  const resumeInFlightRef = useRef(false);
+  const silentKickstartedRef = useRef(false);
 
-  const stepRef = useRef(0);
-  const nextNoteTimeRef = useRef(0);
   const themeRef = useRef<RetroThemeId>(theme);
   const isPlayingRef = useRef(isPlaying);
   const mutedRef = useRef(effectiveMuted);
   const volumeRef = useRef(volume);
+  const prevShouldPlayRef = useRef(false);
 
   isPlayingRef.current = isPlaying;
   mutedRef.current = effectiveMuted;
-  volumeRef.current = Math.max(0, Math.min(1, Number.isFinite(volume) ? volume : 0.2));
+  volumeRef.current = Math.max(
+    0,
+    Math.min(1, Number.isFinite(volume) ? volume : 0.2),
+  );
 
   // Sync with host playground-mute events
   useEffect(() => {
@@ -325,6 +378,42 @@ export function RetroMusicPlayer({
     return () => window.removeEventListener('playground-mute', onPlatformMute);
   }, []);
 
+  const clearPendingSuspend = () => {
+    if (suspendTimerRef.current !== null) {
+      window.clearTimeout(suspendTimerRef.current);
+      suspendTimerRef.current = null;
+    }
+  };
+
+  /** Immediately silences and clears all scheduled voices on a single deck. */
+  const hardClearDeck = (deck: MusicDeck, ctx: AudioContext) => {
+    const now = Math.max(0, ctx.currentTime);
+    deck.active = false;
+    deck.stopAfterTime = 0;
+    deck.gainNode.gain.cancelScheduledValues(now);
+    deck.gainNode.gain.setValueAtTime(MIN_GAIN, now);
+    deck.voices.forEach((v) => stopAndDisconnectVoice(v));
+    deck.voices.clear();
+  };
+
+  /** Smoothly fades a deck down to silence and stops its in-flight voices right at fade completion. */
+  const fadeOutDeck = (
+    deck: MusicDeck,
+    ctx: AudioContext,
+    fadeSec: number,
+  ) => {
+    const now = Math.max(0, ctx.currentTime);
+    const curGain = Math.max(MIN_GAIN, deck.gainNode.gain.value);
+    deck.active = false;
+    deck.stopAfterTime = now + fadeSec;
+    deck.gainNode.gain.cancelScheduledValues(now);
+    deck.gainNode.gain.setValueAtTime(curGain, now);
+    deck.gainNode.gain.linearRampToValueAtTime(MIN_GAIN, now + fadeSec);
+    const stopAt = now + fadeSec + 0.015;
+    deck.voices.forEach((v) => stopAndDisconnectVoice(v, stopAt));
+  };
+
+  /** Creates the singleton AudioContext, masterGain, and fixed 2 deck GainNodes once. */
   const ensureContext = (): AudioContext | null => {
     if (typeof window === 'undefined') return null;
     if (ctxRef.current && ctxRef.current.state !== 'closed') {
@@ -340,13 +429,39 @@ export function RetroMusicPlayer({
       const ctx = new Ctor();
       const master = ctx.createGain();
       const now = Math.max(0, ctx.currentTime);
-      master.gain.setValueAtTime(
-        mutedRef.current || !isPlayingRef.current ? 0 : volumeRef.current,
-        now,
-      );
+      master.gain.setValueAtTime(MIN_GAIN, now);
       master.connect(ctx.destination);
 
-      // Shared short white-noise buffer for crisp 16-bit snare & hi-hat
+      // Fixed pair of reusable deck GainNodes (never re-allocated on resume or mute/unmute)
+      const gainA = ctx.createGain();
+      const gainB = ctx.createGain();
+      gainA.gain.setValueAtTime(1.0, now);
+      gainB.gain.setValueAtTime(MIN_GAIN, now);
+      gainA.connect(master);
+      gainB.connect(master);
+
+      const deckA: MusicDeck = {
+        id: 0,
+        gainNode: gainA,
+        theme: themeRef.current,
+        step: 0,
+        nextNoteTime: now + 0.05,
+        active: true,
+        stopAfterTime: Infinity,
+        voices: new Set<ActiveVoice>(),
+      };
+      const deckB: MusicDeck = {
+        id: 1,
+        gainNode: gainB,
+        theme: themeRef.current,
+        step: 0,
+        nextNoteTime: now + 0.05,
+        active: false,
+        stopAfterTime: 0,
+        voices: new Set<ActiveVoice>(),
+      };
+
+      // Shared white-noise buffer for crisp 16-bit snare & hi-hat
       const len = Math.floor(ctx.sampleRate * 0.14);
       const buf = ctx.createBuffer(1, len, ctx.sampleRate);
       const ch = buf.getChannelData(0);
@@ -356,11 +471,58 @@ export function RetroMusicPlayer({
 
       ctxRef.current = ctx;
       masterGainRef.current = master;
+      decksRef.current = [deckA, deckB];
+      activeDeckIdxRef.current = 0;
       noiseBufRef.current = buf;
+      silentKickstartedRef.current = false;
       return ctx;
     } catch {
       return null;
     }
+  };
+
+  /**
+   * Restores clean single-deck playback on the current theme after resume/unmute
+   * with zero duplicate tracks or overlapping previously queued voices.
+   */
+  const syncSingleActiveDeckForPlayback = (
+    ctx: AudioContext,
+    rampSec = 0.08,
+  ) => {
+    const decks = decksRef.current;
+    const master = masterGainRef.current;
+    if (!decks || !master) return;
+
+    const now = Math.max(0, ctx.currentTime);
+    const activeIdx = activeDeckIdxRef.current;
+    const inactiveIdx: 0 | 1 = activeIdx === 0 ? 1 : 0;
+
+    // Guarantee the inactive deck is 100% silent & cleared so tracks can never overlap
+    hardClearDeck(decks[inactiveIdx], ctx);
+
+    const activeDeck = decks[activeIdx];
+    // Clear any stale pre-suspend voices from the active deck so unmuting never doubles notes
+    activeDeck.voices.forEach((v) => stopAndDisconnectVoice(v));
+    activeDeck.voices.clear();
+
+    if (activeDeck.theme !== themeRef.current) {
+      activeDeck.theme = themeRef.current;
+      activeDeck.step = 0;
+    }
+    activeDeck.active = true;
+    activeDeck.stopAfterTime = Infinity;
+    activeDeck.nextNoteTime = now + 0.045;
+    activeDeck.gainNode.gain.cancelScheduledValues(now);
+    activeDeck.gainNode.gain.setValueAtTime(1.0, now);
+
+    // Smooth master gain ramp up to target volume
+    const curMaster = Math.max(MIN_GAIN, master.gain.value);
+    master.gain.cancelScheduledValues(now);
+    master.gain.setValueAtTime(curMaster, now);
+    master.gain.linearRampToValueAtTime(
+      Math.max(MIN_GAIN, volumeRef.current),
+      now + rampSec,
+    );
   };
 
   const attachUnlock = () => {
@@ -373,48 +535,102 @@ export function RetroMusicPlayer({
         unlockCleanupRef.current = null;
       }
     };
+
     const unlock = () => {
       if (isDocumentHidden()) return;
-      // Synchronously create and unlock AudioContext inside the user's very first click/tap/keypress
-      // so mobile Safari & Chrome never block music when gameplay begins right after!
+      if (resumeInFlightRef.current) return;
+
       const ctx = ensureContext();
       if (!ctx || ctx.state === 'closed') {
         cleanup();
         return;
       }
-      kickstartSilentMusicAudio(ctx);
-      const master = masterGainRef.current;
-      if (master) {
-        const shouldSound = isPlayingRef.current && !mutedRef.current;
-        master.gain.setValueAtTime(
-          shouldSound ? volumeRef.current : 0,
-          Math.max(0, ctx.currentTime),
-        );
+
+      // Single one-shot silent buffer unlock for mobile Safari/Chrome (never duplicated)
+      if (!silentKickstartedRef.current) {
+        silentKickstartedRef.current = true;
+        try {
+          const silent = ctx.createBuffer(1, 1, 22050);
+          const src = ctx.createBufferSource();
+          src.buffer = silent;
+          src.connect(ctx.destination);
+          src.onended = () => {
+            try {
+              src.disconnect();
+            } catch {
+              // Ignore disconnect errors.
+            }
+          };
+          src.start(0);
+        } catch {
+          // Ignore unlock errors.
+        }
       }
+
+      const shouldSound = isPlayingRef.current && !mutedRef.current;
+
       if (ctx.state !== 'running') {
+        resumeInFlightRef.current = true;
         void ctx
           .resume()
           .then(() => {
+            resumeInFlightRef.current = false;
             if (ctx.state === 'running') {
-              nextNoteTimeRef.current = ctx.currentTime + 0.04;
               cleanup();
+              if (isPlayingRef.current && !mutedRef.current && !isDocumentHidden()) {
+                syncSingleActiveDeckForPlayback(ctx, 0.12);
+              } else if (masterGainRef.current) {
+                const now = Math.max(0, ctx.currentTime);
+                masterGainRef.current.gain.cancelScheduledValues(now);
+                masterGainRef.current.gain.setValueAtTime(MIN_GAIN, now);
+              }
             }
           })
-          .catch(() => {});
+          .catch(() => {
+            resumeInFlightRef.current = false;
+          });
       } else {
-        nextNoteTimeRef.current = ctx.currentTime + 0.04;
         cleanup();
+        if (shouldSound) {
+          // Only sync if no voices are currently running; never duplicate active playback
+          const decks = decksRef.current;
+          const activeDeck = decks?.[activeDeckIdxRef.current];
+          if (activeDeck && !activeDeck.active) {
+            syncSingleActiveDeckForPlayback(ctx, 0.1);
+          }
+        }
       }
     };
+
     unlockCleanupRef.current = cleanup;
     for (const ev of UNLOCK_EVENTS) {
       window.addEventListener(ev, unlock, {passive: true, capture: true});
     }
   };
 
+  const trackVoice = (
+    deck: MusicDeck,
+    source: AudioScheduledSourceNode,
+    cleanupNodes: AudioNode[],
+  ) => {
+    const voice: ActiveVoice = {source, cleanupNodes};
+    deck.voices.add(voice);
+    source.onended = () => {
+      deck.voices.delete(voice);
+      source.onended = null;
+      for (let i = 0; i < cleanupNodes.length; i++) {
+        try {
+          cleanupNodes[i].disconnect();
+        } catch {
+          // Ignore disconnect errors.
+        }
+      }
+    };
+  };
+
   const scheduleTone = (
     ctx: AudioContext,
-    out: GainNode,
+    deck: MusicDeck,
     at: number,
     midi: number,
     dur: number,
@@ -433,27 +649,27 @@ export function RetroMusicPlayer({
     filter.type = 'lowpass';
     filter.frequency.setValueAtTime(cutoffHz, at);
 
-    g.gain.setValueAtTime(0.0001, at);
+    g.gain.setValueAtTime(MIN_GAIN, at);
     g.gain.linearRampToValueAtTime(peak, at + 0.012);
-    g.gain.exponentialRampToValueAtTime(0.0001, at + dur);
+    g.gain.exponentialRampToValueAtTime(MIN_GAIN, at + dur);
 
     osc.connect(filter);
     filter.connect(g);
-    g.connect(out);
+    g.connect(deck.gainNode);
 
+    trackVoice(deck, osc, [osc, filter, g]);
     osc.start(at);
     osc.stop(at + dur + 0.02);
   };
 
   const scheduleDrum = (
     ctx: AudioContext,
-    out: GainNode,
+    deck: MusicDeck,
     at: number,
     code: number,
     gainScale: number,
   ) => {
     if (code <= 0 || gainScale <= 0) return;
-    // Kick (code 1 or 4)
     if (code === 1 || code === 4) {
       const osc = ctx.createOscillator();
       const g = ctx.createGain();
@@ -461,13 +677,13 @@ export function RetroMusicPlayer({
       osc.frequency.setValueAtTime(135, at);
       osc.frequency.exponentialRampToValueAtTime(42, at + 0.09);
       g.gain.setValueAtTime(gainScale * 1.4, at);
-      g.gain.exponentialRampToValueAtTime(0.0001, at + 0.11);
+      g.gain.exponentialRampToValueAtTime(MIN_GAIN, at + 0.11);
       osc.connect(g);
-      g.connect(out);
+      g.connect(deck.gainNode);
+      trackVoice(deck, osc, [osc, g]);
       osc.start(at);
       osc.stop(at + 0.12);
     }
-    // Snare (code 2) or Hi-hat (code 3 or 4)
     const buf = noiseBufRef.current;
     if (buf && (code === 2 || code === 3 || code === 4)) {
       const src = ctx.createBufferSource();
@@ -479,99 +695,227 @@ export function RetroMusicPlayer({
       filter.frequency.setValueAtTime(isSnare ? 1400 : 5200, at);
       const dur = isSnare ? 0.1 : 0.045;
       g.gain.setValueAtTime(gainScale * (isSnare ? 0.85 : 0.42), at);
-      g.gain.exponentialRampToValueAtTime(0.0001, at + dur);
+      g.gain.exponentialRampToValueAtTime(MIN_GAIN, at + dur);
       src.connect(filter);
       filter.connect(g);
-      g.connect(out);
+      g.connect(deck.gainNode);
+      trackVoice(deck, src, [src, filter, g]);
       src.start(at);
       src.stop(at + dur + 0.01);
     }
   };
 
-  // Smooth fade-dip & bar reset when transitioning between Town / Overworld / Battle / Boss
+  // Theme Transitions:
+  // - Battle/Boss -> Victory / Ending / Title (Start Screen): immediately fades out
+  //   the Battle/Boss loop completely BEFORE starting the fanfare or title theme!
+  // - All other transitions (Town <-> Overworld <-> Voyage <-> Dungeon <-> Battle/Boss):
+  //   smooth 360-460ms dual-deck crossfade with strict voice cleanup.
   useEffect(() => {
-    if (themeRef.current === theme) return;
+    const prevTheme = themeRef.current;
+    if (prevTheme === theme) return;
     themeRef.current = theme;
-    stepRef.current = 0;
 
     const ctx = ctxRef.current;
-    const master = masterGainRef.current;
-    if (ctx && master && ctx.state === 'running' && !mutedRef.current && isPlayingRef.current) {
-      const now = ctx.currentTime;
-      master.gain.cancelScheduledValues(now);
-      master.gain.setValueAtTime(master.gain.value, now);
-      master.gain.linearRampToValueAtTime(0.001, now + 0.14);
-      master.gain.linearRampToValueAtTime(volumeRef.current, now + 0.32);
-      nextNoteTimeRef.current = now + 0.15;
+    const decks = decksRef.current;
+    if (!ctx || !decks || ctx.state === 'closed') return;
+
+    const now = Math.max(0, ctx.currentTime);
+    const curIdx = activeDeckIdxRef.current;
+    const nextIdx: 0 | 1 = curIdx === 0 ? 1 : 0;
+    const outDeck = decks[curIdx];
+    const inDeck = decks[nextIdx];
+
+    // Always clear any leftover stale voices on the target incoming deck first
+    hardClearDeck(inDeck, ctx);
+
+    if (
+      ctx.state === 'running' &&
+      !mutedRef.current &&
+      isPlayingRef.current &&
+      !isDocumentHidden()
+    ) {
+      // Leaving Battle/Boss for Victory, Ending, or Title/Start Screen:
+      // fade out Battle/Boss completely FIRST so fanfare / title theme never clashes!
+      const sequentialHandoff =
+        isCombatTheme(prevTheme) && isFanfareOrTitleTheme(theme);
+
+      if (sequentialHandoff) {
+        const outFadeSec = 0.18;
+        const inDelaySec = outFadeSec + 0.04;
+        const inRampSec = 0.14;
+
+        fadeOutDeck(outDeck, ctx, outFadeSec);
+
+        inDeck.theme = theme;
+        inDeck.step = 0;
+        inDeck.nextNoteTime = now + inDelaySec;
+        inDeck.active = true;
+        inDeck.stopAfterTime = Infinity;
+        inDeck.gainNode.gain.cancelScheduledValues(now);
+        inDeck.gainNode.gain.setValueAtTime(MIN_GAIN, now);
+        inDeck.gainNode.gain.setValueAtTime(MIN_GAIN, now + inDelaySec);
+        inDeck.gainNode.gain.linearRampToValueAtTime(
+          1.0,
+          now + inDelaySec + inRampSec,
+        );
+        activeDeckIdxRef.current = nextIdx;
+      } else {
+        const fadeSec = getCrossfadeSeconds(prevTheme, theme); // 360ms..460ms smooth crossfade
+        const curOutGain = Math.max(MIN_GAIN, outDeck.gainNode.gain.value);
+
+        outDeck.gainNode.gain.cancelScheduledValues(now);
+        outDeck.gainNode.gain.setValueAtTime(curOutGain, now);
+        outDeck.gainNode.gain.linearRampToValueAtTime(MIN_GAIN, now + fadeSec);
+        outDeck.stopAfterTime = now + fadeSec + 0.02;
+
+        inDeck.theme = theme;
+        inDeck.step = 0;
+        inDeck.nextNoteTime = now + 0.025;
+        inDeck.active = true;
+        inDeck.stopAfterTime = Infinity;
+        inDeck.gainNode.gain.cancelScheduledValues(now);
+        inDeck.gainNode.gain.setValueAtTime(MIN_GAIN, now);
+        inDeck.gainNode.gain.linearRampToValueAtTime(1.0, now + fadeSec);
+
+        activeDeckIdxRef.current = nextIdx;
+      }
+    } else {
+      // Context suspended/muted/paused: hard-switch cleanly with zero overlap
+      hardClearDeck(outDeck, ctx);
+      inDeck.theme = theme;
+      inDeck.step = 0;
+      inDeck.nextNoteTime = now + 0.05;
+      inDeck.active = true;
+      inDeck.stopAfterTime = Infinity;
+      inDeck.gainNode.gain.cancelScheduledValues(now);
+      inDeck.gainNode.gain.setValueAtTime(1.0, now);
+      activeDeckIdxRef.current = nextIdx;
     }
   }, [theme]);
 
-  // Eagerly attach capture-phase first-gesture Web Audio unlock immediately on mount
+  // Eagerly attach single capture-phase first-gesture unlock on mount
   useEffect(() => {
     attachUnlock();
   }, []);
 
-  // Smooth master gain updates on volume/mute/play changes
+  // Playback, Mute/Unmute, Game Over Fade-Out & Master Volume transitions
   useEffect(() => {
     const shouldPlay = isPlaying && !effectiveMuted && !isDocumentHidden();
+    const wasPlaying = prevShouldPlayRef.current;
+    prevShouldPlayRef.current = shouldPlay;
+
     const ctx = shouldPlay ? ensureContext() : ctxRef.current;
     const master = masterGainRef.current;
-    if (!ctx || !master || ctx.state === 'closed') {
+    const decks = decksRef.current;
+
+    if (!ctx || !master || !decks || ctx.state === 'closed') {
       if (shouldPlay) attachUnlock();
       return;
     }
 
     const now = Math.max(0, ctx.currentTime);
-    const target = shouldPlay ? volumeRef.current : 0;
-    master.gain.setTargetAtTime(target, now, 0.035);
 
     if (shouldPlay) {
+      clearPendingSuspend();
+
       if (ctx.state !== 'running') {
         attachUnlock();
-        void ctx
-          .resume()
-          .then(() => {
-            if (ctx.state === 'running') {
-              nextNoteTimeRef.current = ctx.currentTime + 0.04;
-              unlockCleanupRef.current?.();
-            }
-          })
-          .catch(() => {});
-      } else if (nextNoteTimeRef.current < ctx.currentTime) {
-        nextNoteTimeRef.current = ctx.currentTime + 0.04;
+        if (!resumeInFlightRef.current) {
+          resumeInFlightRef.current = true;
+          void ctx
+            .resume()
+            .then(() => {
+              resumeInFlightRef.current = false;
+              if (
+                ctx.state === 'running' &&
+                isPlayingRef.current &&
+                !mutedRef.current &&
+                !isDocumentHidden()
+              ) {
+                unlockCleanupRef.current?.();
+                syncSingleActiveDeckForPlayback(ctx, 0.1);
+              }
+            })
+            .catch(() => {
+              resumeInFlightRef.current = false;
+            });
+        }
+      } else if (!wasPlaying) {
+        // Resuming from mute, pause, or Game Over -> enforce single clean deck with zero overlap
+        syncSingleActiveDeckForPlayback(ctx, 0.1);
+      } else {
+        // Already playing cleanly: only smooth-adjust volume without disturbing active decks
+        const curVol = Math.max(MIN_GAIN, master.gain.value);
+        master.gain.cancelScheduledValues(now);
+        master.gain.setValueAtTime(curVol, now);
+        master.gain.linearRampToValueAtTime(
+          Math.max(MIN_GAIN, volumeRef.current),
+          now + 0.08,
+        );
       }
-    } else if (effectiveMuted && ctx.state === 'running') {
-      void ctx.suspend().catch(() => {});
+    } else {
+      // Stopping / Muting / Game Over / Pause:
+      // Immediately fade out active Battle/Boss or exploration deck, clear scheduled voices,
+      // and suspend cleanly after the fade finishes so unmuting never overlaps stale tracks!
+      clearPendingSuspend();
+      const fadeSec = effectiveMuted ? 0.075 : 0.14;
+      const curMaster = Math.max(MIN_GAIN, master.gain.value);
+
+      master.gain.cancelScheduledValues(now);
+      master.gain.setValueAtTime(curMaster, now);
+      master.gain.linearRampToValueAtTime(MIN_GAIN, now + fadeSec);
+
+      // Immediately fade out BOTH decks and stop in-flight voices at the end of the ramp
+      fadeOutDeck(decks[0], ctx, fadeSec);
+      fadeOutDeck(decks[1], ctx, fadeSec);
+
+      if (ctx.state === 'running') {
+        suspendTimerRef.current = window.setTimeout(() => {
+          suspendTimerRef.current = null;
+          const curCtx = ctxRef.current;
+          const curDecks = decksRef.current;
+          if (!curCtx || curCtx.state === 'closed') return;
+          // Double-check state didn't flip back to playing during the fade
+          if (!isPlayingRef.current || mutedRef.current || isDocumentHidden()) {
+            if (curDecks) {
+              hardClearDeck(curDecks[0], curCtx);
+              hardClearDeck(curDecks[1], curCtx);
+            }
+            if (curCtx.state === 'running') {
+              void curCtx.suspend().catch(() => {});
+            }
+          }
+        }, Math.round((fadeSec + 0.04) * 1000));
+      }
     }
   }, [isPlaying, effectiveMuted, volume]);
 
-  // Lookahead Web Audio scheduler loop (sample-accurate 16-bit timing)
+  // Lookahead Web Audio scheduler loop driving active decks cleanly during playback & crossfades
   useEffect(() => {
-    const tick = () => {
-      const ctx = ctxRef.current;
-      const master = masterGainRef.current;
-      if (
-        !ctx ||
-        !master ||
-        ctx.state !== 'running' ||
-        !isPlayingRef.current ||
-        mutedRef.current ||
-        isDocumentHidden()
-      ) {
+    const scheduleDeck = (ctx: AudioContext, deck: MusicDeck) => {
+      if (!deck.active) return;
+
+      // Once a fading-out deck finishes its ramp, hard-clear it so zero voices linger
+      if (ctx.currentTime >= deck.stopAfterTime) {
+        hardClearDeck(deck, ctx);
         return;
       }
 
-      const seq = THEMES[themeRef.current];
+      const seq = THEMES[deck.theme];
       const stepSec = 60 / seq.bpm / 2; // 8th-note grid
-      const lookahead = 0.16;
+      const lookahead = 0.14;
 
-      if (nextNoteTimeRef.current < ctx.currentTime - 0.1) {
-        nextNoteTimeRef.current = ctx.currentTime + 0.03;
+      // Only catch up if nextNoteTime fell behind currentTime (never rewind ahead-scheduled handoffs!)
+      if (deck.nextNoteTime < ctx.currentTime - 0.08) {
+        deck.nextNoteTime = ctx.currentTime + 0.03;
       }
 
-      while (nextNoteTimeRef.current < ctx.currentTime + lookahead) {
-        const idx = stepRef.current % seq.lead.length;
-        const at = nextNoteTimeRef.current;
+      while (
+        deck.nextNoteTime < ctx.currentTime + lookahead &&
+        deck.nextNoteTime < deck.stopAfterTime
+      ) {
+        const idx = deck.step % seq.lead.length;
+        const at = deck.nextNoteTime;
 
         const leadNote = seq.lead[idx];
         const harmNote = seq.harmony[idx];
@@ -579,23 +923,22 @@ export function RetroMusicPlayer({
         const drumCode = seq.drums[idx];
 
         if (leadNote > 0) {
-          // Slight legato sustain if the following step is a rest
           const nextIsRest = seq.lead[(idx + 1) % seq.lead.length] === 0;
           scheduleTone(
             ctx,
-            master,
+            deck,
             at,
             leadNote,
             stepSec * (nextIsRest ? 1.65 : 0.88),
             seq.leadWave,
             seq.leadGain,
-            themeRef.current === 'boss' ? 3200 : 2600,
+            deck.theme === 'boss' ? 3200 : 2600,
           );
         }
         if (harmNote > 0) {
           scheduleTone(
             ctx,
-            master,
+            deck,
             at,
             harmNote,
             stepSec * 0.78,
@@ -607,7 +950,7 @@ export function RetroMusicPlayer({
         if (bassNote > 0) {
           scheduleTone(
             ctx,
-            master,
+            deck,
             at,
             bassNote,
             stepSec * 0.85,
@@ -617,29 +960,69 @@ export function RetroMusicPlayer({
           );
         }
         if (drumCode > 0) {
-          scheduleDrum(ctx, master, at, drumCode, seq.drumGain);
+          scheduleDrum(ctx, deck, at, drumCode, seq.drumGain);
         }
 
-        stepRef.current = (idx + 1) % seq.lead.length;
-        nextNoteTimeRef.current += stepSec;
+        deck.step = (idx + 1) % seq.lead.length;
+        deck.nextNoteTime += stepSec;
       }
     };
 
-    const id = window.setInterval(tick, 45);
+    const tick = () => {
+      const ctx = ctxRef.current;
+      const decks = decksRef.current;
+      if (
+        !ctx ||
+        !decks ||
+        ctx.state !== 'running' ||
+        !isPlayingRef.current ||
+        mutedRef.current ||
+        isDocumentHidden()
+      ) {
+        return;
+      }
+
+      scheduleDeck(ctx, decks[0]);
+      scheduleDeck(ctx, decks[1]);
+    };
+
+    const id = window.setInterval(tick, 42);
     timerRef.current = id;
 
     const onVis = () => {
       const ctx = ctxRef.current;
+      const decks = decksRef.current;
       if (!ctx || ctx.state === 'closed') return;
       if (document.hidden) {
-        if (ctx.state === 'running') void ctx.suspend().catch(() => {});
+        clearPendingSuspend();
+        if (decks) {
+          hardClearDeck(decks[0], ctx);
+          hardClearDeck(decks[1], ctx);
+        }
+        if (ctx.state === 'running') {
+          void ctx.suspend().catch(() => {});
+        }
       } else if (isPlayingRef.current && !mutedRef.current) {
-        void ctx
-          .resume()
-          .then(() => {
-            nextNoteTimeRef.current = ctx.currentTime + 0.05;
-          })
-          .catch(() => {});
+        clearPendingSuspend();
+        if (!resumeInFlightRef.current) {
+          resumeInFlightRef.current = true;
+          void ctx
+            .resume()
+            .then(() => {
+              resumeInFlightRef.current = false;
+              if (
+                ctx.state === 'running' &&
+                isPlayingRef.current &&
+                !mutedRef.current &&
+                !document.hidden
+              ) {
+                syncSingleActiveDeckForPlayback(ctx, 0.1);
+              }
+            })
+            .catch(() => {
+              resumeInFlightRef.current = false;
+            });
+        }
       }
     };
     document.addEventListener('visibilitychange', onVis);
@@ -647,12 +1030,20 @@ export function RetroMusicPlayer({
     return () => {
       window.clearInterval(id);
       timerRef.current = null;
+      clearPendingSuspend();
       document.removeEventListener('visibilitychange', onVis);
       unlockCleanupRef.current?.();
-      if (ctxRef.current && ctxRef.current.state !== 'closed') {
-        void ctxRef.current.close().catch(() => {});
+      const curCtx = ctxRef.current;
+      const curDecks = decksRef.current;
+      if (curCtx && curCtx.state !== 'closed') {
+        if (curDecks) {
+          hardClearDeck(curDecks[0], curCtx);
+          hardClearDeck(curDecks[1], curCtx);
+        }
+        void curCtx.close().catch(() => {});
         ctxRef.current = null;
         masterGainRef.current = null;
+        decksRef.current = null;
       }
     };
   }, []);

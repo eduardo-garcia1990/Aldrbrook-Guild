@@ -23,8 +23,10 @@ export function gridToWorld3(
 }
 
 export function worldToGrid(x: number, z: number): [number, number] {
-  const col = Math.round(x / DUNGEON_CELL_SIZE) + Math.floor(DUNGEON_GRID_COLS / 2);
-  const row = Math.round(z / DUNGEON_CELL_SIZE) + Math.floor(DUNGEON_GRID_ROWS / 2);
+  const col =
+    Math.round(x / DUNGEON_CELL_SIZE) + Math.floor(DUNGEON_GRID_COLS / 2);
+  const row =
+    Math.round(z / DUNGEON_CELL_SIZE) + Math.floor(DUNGEON_GRID_ROWS / 2);
   return [col, row];
 }
 
@@ -33,6 +35,32 @@ export interface DungeonSwitchSpec {
   name: string;
   position: [number, number, number];
   opensWingGate?: boolean;
+}
+
+export interface DungeonRoomDef {
+  id: string;
+  index: number; // 1-based room index
+  name: string;
+  shortName: string;
+  isBossRoom?: boolean;
+  minCol: number;
+  maxCol: number;
+  minRow: number;
+  maxRow: number;
+}
+
+export interface DungeonPillarSpec {
+  id: string;
+  x: number;
+  z: number;
+  radius: number;
+  height?: number;
+}
+
+export interface DungeonPatrolSpec {
+  waypoints: ReadonlyArray<[number, number]>;
+  speed: number; // world units / second
+  aggroRadius?: number;
 }
 
 export interface DungeonDef {
@@ -44,12 +72,16 @@ export interface DungeonDef {
   // '#' = Solid Wall, '.' = Corridor/Room Floor, '~' = Water/Flood/Lava Chasm (impassable)
   // 'E' = Entrance Hall (safe), 'R' = Healing Spring Hall (safe), 'S' = Boss Sanctum (safe)
   grid: string[];
+  rooms: DungeonRoomDef[];
+  pillars: DungeonPillarSpec[];
   overworldReturn: [number, number];
   spawn: [number, number];
   bossDoorCell: [number, number];
   wingDoorCell?: [number, number];
   wingSwitchId?: string;
   wingDoorName?: string;
+  wingDoorHint?: string;
+  wingDoorStyle?: 'vine' | 'iron';
   secretWallCell?: [number, number];
   secretWallId?: string;
   requiredSwitchIds: string[];
@@ -69,6 +101,7 @@ export interface DungeonDef {
   miniBossPrimaryColor: string;
   miniBossAccentColor: string;
   miniBossPosition: [number, number, number];
+  miniBossPatrol?: DungeonPatrolSpec;
   miniBossUnlocksDoor: boolean;
   encounterPool: EnemyArchetype[];
   encounterPrefix: string;
@@ -85,6 +118,62 @@ export interface DungeonDef {
   hazardColor: string;
   floorKey: 'moss' | 'crypt' | 'caldera';
   interactables: InteractableDef[];
+}
+
+export function isDungeonCharWalkable(ch: string | undefined): boolean {
+  return ch === '.' || ch === 'E' || ch === 'R' || ch === 'S';
+}
+
+export function isWithinDungeonBounds(
+  def: DungeonDef,
+  x: number,
+  z: number,
+): boolean {
+  if (!Number.isFinite(x) || !Number.isFinite(z)) return false;
+  const halfW = (def.grid[0].length * DUNGEON_CELL_SIZE) * 0.5;
+  const halfH = (def.grid.length * DUNGEON_CELL_SIZE) * 0.5;
+  return Math.abs(x) <= halfW && Math.abs(z) <= halfH;
+}
+
+export function isDungeonTileWalkable(
+  def: DungeonDef,
+  x: number,
+  z: number,
+): boolean {
+  if (!isWithinDungeonBounds(def, x, z)) return false;
+  const [col, row] = worldToGrid(x, z);
+  if (
+    row < 0 ||
+    row >= def.grid.length ||
+    col < 0 ||
+    col >= def.grid[row].length
+  ) {
+    return false;
+  }
+  if (!isDungeonCharWalkable(def.grid[row][col])) return false;
+  for (let i = 0; i < def.pillars.length; i++) {
+    const p = def.pillars[i];
+    const dx = x - p.x;
+    const dz = z - p.z;
+    const minD = p.radius + 0.35;
+    if (dx * dx + dz * dz < minD * minD) return false;
+  }
+  return true;
+}
+
+/**
+ * Guarantees a spawn or loaded dungeon coordinate always lies strictly on a
+ * walkable floor cell clear of pillars inside the active dungeon.
+ */
+export function getSafeDungeonSpawn(
+  def: DungeonDef,
+  x: number,
+  z: number,
+): [number, number] {
+  if (isDungeonTileWalkable(def, x, z)) {
+    return [x, z];
+  }
+  return [def.spawn[0], def.spawn[1]];
 }
 
 export function isDungeonTileSafe(
@@ -105,6 +194,81 @@ export function isDungeonTileSafe(
   return ch === 'E' || ch === 'R' || ch === 'S';
 }
 
+/**
+ * Resolves which named dungeon room the player currently occupies for the
+ * mini dungeon-room HUD indicator and Boss Chamber auto-save trigger.
+ */
+export function getDungeonRoomAt(
+  def: DungeonDef,
+  x: number,
+  z: number,
+): DungeonRoomDef {
+  const [col, row] = worldToGrid(x, z);
+  for (let i = 0; i < def.rooms.length; i++) {
+    const rm = def.rooms[i];
+    if (
+      col >= rm.minCol &&
+      col <= rm.maxCol &&
+      row >= rm.minRow &&
+      row <= rm.maxRow
+    ) {
+      return rm;
+    }
+  }
+  return def.rooms[0];
+}
+
+/**
+ * Deterministic zero-GC position & heading evaluator for a roaming dungeon mini-boss.
+ * Keeps 3D rendering, aggro/interaction proximity, and the Dungeon Map synced.
+ */
+export function getDungeonMiniBossPos(
+  def: DungeonDef,
+  timeSec: number,
+  out: {x: number; z: number; vx: number; vz: number},
+): void {
+  const patrol = def.miniBossPatrol;
+  if (!patrol || patrol.waypoints.length < 2) {
+    out.x = def.miniBossPosition[0];
+    out.z = def.miniBossPosition[2];
+    out.vx = 0;
+    out.vz = 0;
+    return;
+  }
+  const pts = patrol.waypoints;
+  const n = pts.length;
+  let totalLen = 0;
+  for (let i = 0; i < n; i++) {
+    const a = pts[i];
+    const b = pts[(i + 1) % n];
+    totalLen += Math.hypot(b[0] - a[0], b[1] - a[1]);
+  }
+  if (totalLen <= 0.001) {
+    out.x = pts[0][0];
+    out.z = pts[0][1];
+    out.vx = 0;
+    out.vz = 0;
+    return;
+  }
+  let dist = (Math.max(0, timeSec) * patrol.speed) % totalLen;
+  for (let i = 0; i < n; i++) {
+    const a = pts[i];
+    const b = pts[(i + 1) % n];
+    const dx = b[0] - a[0];
+    const dz = b[1] - a[1];
+    const segLen = Math.hypot(dx, dz);
+    if (dist <= segLen || i === n - 1) {
+      const t = segLen > 0.001 ? dist / segLen : 0;
+      out.x = a[0] + dx * t;
+      out.z = a[1] + dz * t;
+      out.vx = segLen > 0.001 ? (dx / segLen) * patrol.speed : 0;
+      out.vz = segLen > 0.001 ? (dz / segLen) * patrol.speed : 0;
+      return;
+    }
+    dist -= segLen;
+  }
+}
+
 export function getBossSealProgress(
   def: DungeonDef,
   activatedSwitches: string[],
@@ -112,7 +276,7 @@ export function getBossSealProgress(
   legacyUnlockedDoors: string[],
 ): {broken: number; total: number; isOpen: boolean} {
   const total = def.requiredSwitchIds.length + (def.requiresMiniBoss ? 1 : 0);
-  if (legacyUnlockedDoors.includes(def.id)) {
+  if (total === 0 || legacyUnlockedDoors.includes(def.id)) {
     return {broken: total, total, isOpen: true};
   }
   let broken = 0;
@@ -127,50 +291,103 @@ export function getBossSealProgress(
 
 export const DUNGEONS: Record<DungeonId, DungeonDef> = {
   // ==========================================================================
-  // DUNGEON 1: MOSSBACK HOLLOW
-  // 9-chamber verdant cavern labyrinth · Dual Rune Switches · Secret Cracked Wall · Healing Spring
+  // DUNGEON 1: MOSSBACK HOLLOW (3-Room Explorable Pixel-Art Dungeon)
+  // Room 1: Overgrown Entry (1 Chest + Vine-Gate Switch)
+  // Room 2: Forked Cavern (Roaming Mini-Boss guarding Relic Chest + West Fork Spring)
+  // Room 3: Mossback Colossus Boss Chamber (Auto-Save on entry + Exit Portal)
   // ==========================================================================
   mossback_hollow: {
     id: 'mossback_hollow',
     name: 'Mossback Hollow',
-    subtitle: 'Verdant Cavern Labyrinth · Frontier I',
+    subtitle: '3-Room Verdant Cavern · Frontier I',
     region: 1,
     grid: [
       '#############',
-      '####SSSSS####',
+      '###SSSSSSS###',
+      '###SSSSSSS###',
       '####SSSSS####',
       '######.######',
-      '#...#RRR#...#',
-      '#...~...~...#',
-      '#.##.....##.#',
-      '#....~.~....#',
-      '###..#.#..###',
-      '###.......###',
-      '#...#EEE#...#',
-      '#####EEE#####',
+      '##.........##',
+      '##...~~~...##',
+      '##...~~~...##',
+      '##.........##',
+      '######.######',
+      '###EEEEEEE###',
+      '####EEEEE####',
       '#############',
+    ],
+    rooms: [
+      {
+        id: 'moss_r1',
+        index: 1,
+        name: 'Overgrown Entry',
+        shortName: 'Overgrown Entry',
+        minCol: 0,
+        maxCol: 12,
+        minRow: 9,
+        maxRow: 12,
+      },
+      {
+        id: 'moss_r2',
+        index: 2,
+        name: 'Forked Cavern',
+        shortName: 'Forked Cavern',
+        minCol: 0,
+        maxCol: 12,
+        minRow: 4,
+        maxRow: 8,
+      },
+      {
+        id: 'moss_r3',
+        index: 3,
+        name: 'Mossback Colossus Boss Chamber',
+        shortName: 'Boss Chamber',
+        isBossRoom: true,
+        minCol: 0,
+        maxCol: 12,
+        minRow: 0,
+        maxRow: 3,
+      },
+    ],
+    pillars: [
+      // Room 1: Overgrown Entry mossy pillars
+      {id: 'moss_p1', x: -10.5, z: 22.2, radius: 0.85, height: 3.8},
+      {id: 'moss_p2', x: 10.5, z: 22.2, radius: 0.85, height: 3.8},
+      {id: 'moss_p3', x: -10.5, z: 29.6, radius: 0.85, height: 3.4},
+      {id: 'moss_p4', x: 10.5, z: 29.6, radius: 0.85, height: 3.4},
+      // Room 2: Forked Cavern stone columns framing West & East forks
+      {id: 'moss_p5', x: -22.5, z: 12.2, radius: 0.88, height: 4.0},
+      {id: 'moss_p6', x: 22.5, z: 12.2, radius: 0.88, height: 4.0},
+      {id: 'moss_p7', x: -22.5, z: -6.2, radius: 0.88, height: 4.0},
+      {id: 'moss_p8', x: 22.5, z: -6.2, radius: 0.88, height: 4.0},
+      {id: 'moss_p9', x: -14.2, z: 3.2, radius: 0.82, height: 3.8},
+      // Room 3: Mossback Colossus Boss Chamber sanctum pillars
+      {id: 'moss_p10', x: -13.5, z: -28.0, radius: 0.92, height: 4.2},
+      {id: 'moss_p11', x: 13.5, z: -28.0, radius: 0.92, height: 4.2},
+      {id: 'moss_p12', x: -10.8, z: -18.6, radius: 0.9, height: 4.0},
+      {id: 'moss_p13', x: 10.8, z: -18.6, radius: 0.9, height: 4.0},
     ],
     overworldReturn: [-172, -26.5],
     spawn: gridToWorld(6, 10),
-    bossDoorCell: [6, 3],
-    secretWallCell: [2, 10],
-    secretWallId: 'swall_moss_west',
-    requiredSwitchIds: ['sw_moss_nw', 'sw_moss_ne'],
+    bossDoorCell: [6, 4],
+    wingDoorCell: [6, 9],
+    wingSwitchId: 'sw_moss_vine',
+    wingDoorName: 'Overgrown Vine Gate',
+    wingDoorHint:
+      'Thick emerald vines seal the passage to the Forked Cavern! Step on the Vine-Gate Switch on the east side of Overgrown Entry to part the vines.',
+    wingDoorStyle: 'vine',
+    requiredSwitchIds: [],
     requiresMiniBoss: false,
     switches: [
       {
-        id: 'sw_moss_nw',
-        name: 'West Moss Rune',
-        position: gridToWorld3(2, 4),
-      },
-      {
-        id: 'sw_moss_ne',
-        name: 'East Spore Rune',
-        position: gridToWorld3(10, 4),
+        id: 'sw_moss_vine',
+        name: 'Vine-Gate Switch',
+        position: gridToWorld3(9, 10),
+        opensWingGate: true,
       },
     ],
     unlockHint:
-      '2 Ancient Root Seals lock the Sanctum! Activate both the West Moss Rune (NW Cavern) and East Spore Rune (NE Gallery).',
+      'Activate the Vine-Gate Switch in Room 1 (Overgrown Entry) to open the path through the Forked Cavern to the Boss Chamber!',
     bossName: 'Mossback Colossus',
     bossArchetype: 'moss_boss',
     bossPrimaryColor: '#4d7c0f',
@@ -183,7 +400,17 @@ export const DUNGEONS: Record<DungeonId, DungeonDef> = {
     miniBossArchetype: 'goblin',
     miniBossPrimaryColor: '#65a30d',
     miniBossAccentColor: '#facc15',
-    miniBossPosition: gridToWorld3(10, 5),
+    miniBossPosition: [18.5, 0, 1.5],
+    miniBossPatrol: {
+      waypoints: [
+        [14.5, -4.5],
+        [20.2, -4.5],
+        [20.2, 6.5],
+        [14.5, 6.5],
+      ],
+      speed: 3.1,
+      aggroRadius: 2.25,
+    },
     miniBossUnlocksDoor: false,
     encounterPool: ['slime', 'wolf', 'goblin'],
     encounterPrefix: 'Hollow',
@@ -210,33 +437,38 @@ export const DUNGEONS: Record<DungeonId, DungeonDef> = {
         dungeonId: 'mossback_hollow',
       },
       {
-        id: 'dg_moss_sw_nw',
+        id: 'dg_moss_chest_1',
+        kind: 'chest',
+        name: 'Overgrown Entry Chest',
+        roleLabel: 'Room 1 Treasure',
+        position: gridToWorld3(3, 10),
+        radius: 3.0,
+        chestReward: {
+          gold: 75,
+          itemId: 'potion',
+          itemCount: 2,
+          gearId: 'moss_ward_charm',
+          label: '75g + 2 Red Potions + Mossguard Talisman',
+        },
+      },
+      {
+        id: 'dg_moss_sw_vine',
         kind: 'dungeon_switch',
-        switchId: 'sw_moss_nw',
-        name: 'West Moss Rune',
-        roleLabel: 'Breaks Sanctum Seal 1/2',
-        position: gridToWorld3(2, 4),
-        radius: 2.7,
+        switchId: 'sw_moss_vine',
+        name: 'Vine-Gate Switch',
+        roleLabel: 'Opens Overgrown Vine Gate',
+        position: gridToWorld3(9, 10),
+        radius: 2.8,
         dungeonId: 'mossback_hollow',
       },
       {
-        id: 'dg_moss_sw_ne',
-        kind: 'dungeon_switch',
-        switchId: 'sw_moss_ne',
-        name: 'East Spore Rune',
-        roleLabel: 'Breaks Sanctum Seal 2/2',
-        position: gridToWorld3(10, 4),
-        radius: 2.7,
-        dungeonId: 'mossback_hollow',
-      },
-      {
-        id: 'dg_moss_secret',
-        kind: 'dungeon_secret_wall',
-        secretWallId: 'swall_moss_west',
-        name: 'Cracked Root Wall',
-        roleLabel: 'Weak Masonry · Break Open',
-        position: gridToWorld3(2, 10),
-        radius: 4.7,
+        id: 'dg_moss_vine_door',
+        kind: 'dungeon_wing_door',
+        wingSwitchId: 'sw_moss_vine',
+        name: 'Overgrown Vine Gate',
+        roleLabel: 'Hit Vine-Gate Switch in Room 1',
+        position: gridToWorld3(6, 9),
+        radius: 4.2,
         dungeonId: 'mossback_hollow',
       },
       {
@@ -244,93 +476,40 @@ export const DUNGEONS: Record<DungeonId, DungeonDef> = {
         kind: 'dungeon_spring',
         name: 'Emerald Healing Spring',
         roleLabel: 'Full HP/MP Restore (1x)',
-        position: gridToWorld3(5, 4),
+        position: gridToWorld3(2, 6),
         radius: 3.3,
-        dungeonId: 'mossback_hollow',
-      },
-      {
-        id: 'dg_moss_door',
-        kind: 'dungeon_door',
-        name: 'Root-Sealed Sanctum Gate',
-        roleLabel: 'Requires 2 Moss Runes',
-        position: gridToWorld3(6, 3),
-        radius: 4.2,
         dungeonId: 'mossback_hollow',
       },
       {
         id: 'dg_moss_miniboss',
         kind: 'dungeon_miniboss',
         name: 'Hollow Chief',
-        roleLabel: 'East Gallery Guardian',
-        position: gridToWorld3(10, 5),
-        radius: 3.4,
+        roleLabel: 'Roaming Guardian · Relic Chest',
+        position: [18.5, 0, 1.5],
+        radius: 3.5,
         dungeonId: 'mossback_hollow',
         unlocksDoor: false,
       },
       {
-        id: 'dg_moss_chest_1',
+        id: 'dg_moss_chest_relic',
         kind: 'chest',
-        name: 'Hidden Spore Chest',
-        roleLabel: 'Dungeon Treasure',
-        position: gridToWorld3(1, 4),
+        name: 'Mossheart Relic Chest',
+        roleLabel: 'Room 2 Relic Treasure',
+        position: [24.2, 0, 0],
         radius: 3.0,
         chestReward: {
-          gold: 95,
-          itemId: 'potion',
-          itemCount: 2,
-          gearId: 'windrunner_cloak',
-          label: '95g + 2 Red Potions + Windrunner Cloak',
-        },
-      },
-      {
-        id: 'dg_moss_chest_2',
-        kind: 'chest',
-        name: 'Rootbound Strongbox',
-        roleLabel: 'Dungeon Treasure',
-        position: gridToWorld3(11, 4),
-        radius: 3.0,
-        chestReward: {
-          gold: 115,
-          itemId: 'elixir',
-          itemCount: 2,
-          gearId: 'ashwood_bow',
-          label: '115g + 2 Moon Elixirs + Ashwood Longbow',
-        },
-      },
-      {
-        id: 'dg_moss_chest_3',
-        kind: 'chest',
-        name: 'Secret Hollow Coffer',
-        roleLabel: 'Secret Wall Vault',
-        position: gridToWorld3(1, 10),
-        radius: 3.0,
-        chestReward: {
-          gold: 140,
+          gold: 105,
           itemId: 'hi_potion',
-          itemCount: 2,
-          gearId: 'oak_staff',
-          label: '140g + 2 Hi-Potions + Runed Oak Staff',
-        },
-      },
-      {
-        id: 'dg_moss_chest_4',
-        kind: 'chest',
-        name: 'East Alcove Satchel',
-        roleLabel: 'Dungeon Treasure',
-        position: gridToWorld3(11, 10),
-        radius: 3.0,
-        chestReward: {
-          gold: 85,
-          itemId: 'feather',
           itemCount: 1,
-          label: '85g + 1 Phoenix Feather',
+          gearId: 'mossheart_relic',
+          label: '105g + 1 Hi-Potion + Mossheart Relic',
         },
       },
       {
         id: 'dg_moss_boss',
         kind: 'dungeon_boss',
         name: 'Mossback Colossus',
-        roleLabel: 'Frontier I Shrine Boss',
+        roleLabel: 'Room 3 Shrine Boss',
         position: gridToWorld3(6, 2),
         radius: 4.4,
         bossRegion: 1,
@@ -350,7 +529,7 @@ export const DUNGEONS: Record<DungeonId, DungeonDef> = {
 
   // ==========================================================================
   // DUNGEON 2: SUNKEN CRYPT
-  // 10-chamber flooded catacombs · Warp Pad Island · Locked East Wing Gate · Phantom Switch + Crypt Warden
+  // Flooded catacombs · Warp Pad Island · Locked East Wing Gate · Phantom Switch + Crypt Warden
   // ==========================================================================
   sunken_crypt: {
     id: 'sunken_crypt',
@@ -372,12 +551,52 @@ export const DUNGEONS: Record<DungeonId, DungeonDef> = {
       '#####EEE#####',
       '#############',
     ],
+    rooms: [
+      {
+        id: 'crypt_r1',
+        index: 1,
+        name: 'Catacomb Entry',
+        shortName: 'Catacomb Entry',
+        minCol: 0,
+        maxCol: 12,
+        minRow: 9,
+        maxRow: 12,
+      },
+      {
+        id: 'crypt_r2',
+        index: 2,
+        name: 'Flooded Galleries',
+        shortName: 'Flooded Galleries',
+        minCol: 0,
+        maxCol: 12,
+        minRow: 4,
+        maxRow: 8,
+      },
+      {
+        id: 'crypt_r3',
+        index: 3,
+        name: 'Bone Warlord Throne',
+        shortName: 'Boss Chamber',
+        isBossRoom: true,
+        minCol: 0,
+        maxCol: 12,
+        minRow: 0,
+        maxRow: 3,
+      },
+    ],
+    pillars: [
+      {id: 'crypt_p1', x: -9.5, z: -28.0, radius: 0.85, height: 4.0},
+      {id: 'crypt_p2', x: 9.5, z: -28.0, radius: 0.85, height: 4.0},
+    ],
     overworldReturn: [174, -30.5],
     spawn: gridToWorld(6, 10),
     bossDoorCell: [6, 3],
     wingDoorCell: [10, 7],
     wingSwitchId: 'sw_crypt_wing',
     wingDoorName: 'Iron Ossuary Gate',
+    wingDoorHint:
+      'Heavy iron bars seal off the North-East Ossuary! Search the South-East Crypt for the Ossuary Gate Lever to raise this portcullis.',
+    wingDoorStyle: 'iron',
     requiredSwitchIds: ['sw_crypt_phantom'],
     requiresMiniBoss: true,
     switches: [
@@ -595,7 +814,7 @@ export const DUNGEONS: Record<DungeonId, DungeonDef> = {
 
   // ==========================================================================
   // DUNGEON 3: VOLCANIC CALDERA
-  // 11-chamber molten fortress · 3-Seal Boss Door · Lava Warp Conduit · Secret Basalt Wall · Ember Spring
+  // Molten fortress · 3-Seal Boss Door · Lava Warp Conduit · Secret Basalt Wall · Ember Spring
   // ==========================================================================
   volcanic_caldera: {
     id: 'volcanic_caldera',
@@ -616,6 +835,43 @@ export const DUNGEONS: Record<DungeonId, DungeonDef> = {
       '#...#EEE#...#',
       '#####EEE#####',
       '#############',
+    ],
+    rooms: [
+      {
+        id: 'caldera_r1',
+        index: 1,
+        name: 'Caldera Entry',
+        shortName: 'Caldera Entry',
+        minCol: 0,
+        maxCol: 12,
+        minRow: 9,
+        maxRow: 12,
+      },
+      {
+        id: 'caldera_r2',
+        index: 2,
+        name: 'Magma Galleries',
+        shortName: 'Magma Galleries',
+        minCol: 0,
+        maxCol: 12,
+        minRow: 4,
+        maxRow: 8,
+      },
+      {
+        id: 'caldera_r3',
+        index: 3,
+        name: 'Dread Wyvern Roost',
+        shortName: 'Boss Chamber',
+        isBossRoom: true,
+        minCol: 0,
+        maxCol: 12,
+        minRow: 0,
+        maxRow: 3,
+      },
+    ],
+    pillars: [
+      {id: 'caldera_p1', x: -9.5, z: -28.0, radius: 0.9, height: 4.2},
+      {id: 'caldera_p2', x: 9.5, z: -28.0, radius: 0.9, height: 4.2},
     ],
     overworldReturn: [0, -240.5],
     spawn: gridToWorld(6, 10),

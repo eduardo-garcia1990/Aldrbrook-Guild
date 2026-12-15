@@ -30,6 +30,9 @@ export interface InputSnapshot {
   analogMove?: {x: number; y: number};
 }
 
+/** Custom window event that forces all active input hooks & touch sticks to release immediately. */
+export const INPUT_CLEAR_EVENT = 'alderbrook-clear-input';
+
 const ACTION_CODES = new Map<string, InputAction>([
   ['ArrowLeft', 'left'],
   ['ArrowRight', 'right'],
@@ -100,6 +103,15 @@ function isVisibleElement(el: HTMLElement): boolean {
   );
 }
 
+function hasVisibleModalOverlay(): boolean {
+  if (typeof document === 'undefined') return false;
+  return Array.from(
+    document.querySelectorAll<HTMLElement>(
+      '[data-overlay-container], [data-playground-modal="true"], [data-tv-scope]',
+    ),
+  ).some(isVisibleElement);
+}
+
 function shouldPreventScroll(event: KeyboardEvent): boolean {
   if (!SCROLL_KEYS.has(event.key) && !SCROLL_CODES.has(event.code)) {
     return false;
@@ -111,11 +123,7 @@ function shouldPreventScroll(event: KeyboardEvent): boolean {
       'button:not([disabled]), [data-tv-focusable], input, select, textarea',
     );
   if (isUiControlFocused) return false;
-  return !Array.from(
-    document.querySelectorAll<HTMLElement>(
-      '[data-overlay-container], [data-tv-scope]',
-    ),
-  ).some(isVisibleElement);
+  return !hasVisibleModalOverlay();
 }
 
 function resolveKeyboardAction(event: KeyboardEvent): {
@@ -152,6 +160,20 @@ export function createInitialInputSnapshot(): InputSnapshot {
     pointer: {nx: 0, ny: 0, clientX: 0, clientY: 0, down: false},
     analogMove: {x: 0, y: 0},
   };
+}
+
+/**
+ * Synchronously zeroes an InputSnapshot AND broadcasts INPUT_CLEAR_EVENT so
+ * every active useInput() hook clears its internal heldKeysByAction & activePointers
+ * maps and every mounted FloatingStick releases cleanly.
+ */
+export function clearAllInputs(snapshot?: InputSnapshot | null): void {
+  if (snapshot) {
+    Object.assign(snapshot, createInitialInputSnapshot());
+  }
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new Event(INPUT_CLEAR_EVENT));
+  }
 }
 
 /**
@@ -209,13 +231,30 @@ export function useInput(
 
     const heldKeysByAction = new Map<InputAction, Set<string>>();
 
+    const clearHeldState = () => {
+      heldKeysByAction.clear();
+      activePointers.clear();
+      Object.assign(inputRef.current, createInitialInputSnapshot());
+    };
+
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (document.hidden) return;
       if (event.ctrlKey || event.metaKey || event.altKey) return;
       if (isEditableTarget(event.target)) return;
+      if (event.defaultPrevented) return;
+      // Never latch movement, sprint, or confirm keys while a modal/overlay is visible
+      if (hasVisibleModalOverlay()) return;
       const resolved = resolveKeyboardAction(event);
       if (!resolved) return;
       if (shouldPreventScroll(event)) {
         event.preventDefault();
+      }
+      // Prevent key-repeat from re-triggering momentary confirm/cancel edges
+      if (
+        event.repeat &&
+        (resolved.action === 'confirm' || resolved.action === 'cancel')
+      ) {
+        return;
       }
       let held = heldKeysByAction.get(resolved.action);
       if (!held) {
@@ -230,8 +269,14 @@ export function useInput(
       const resolved = resolveKeyboardAction(event);
       if (!resolved) return;
       const held = heldKeysByAction.get(resolved.action);
-      if (!held || !held.delete(resolved.keyId) || held.size > 0) return;
-      inputRef.current.actions[resolved.action] = false;
+      if (!held) {
+        inputRef.current.actions[resolved.action] = false;
+        return;
+      }
+      held.delete(resolved.keyId);
+      if (held.size === 0) {
+        inputRef.current.actions[resolved.action] = false;
+      }
     };
 
     const container = containerRef.current;
@@ -267,21 +312,18 @@ export function useInput(
       }
     };
 
-    const handleBlur = () => {
-      heldKeysByAction.clear();
-      activePointers.clear();
-      Object.assign(inputRef.current, createInitialInputSnapshot());
-    };
-
     const handleVisibilityChange = () => {
-      if (document.visibilityState === 'hidden') {
-        handleBlur();
+      if (document.hidden || document.visibilityState === 'hidden') {
+        clearHeldState();
       }
     };
 
     window.addEventListener('keydown', handleKeyDown);
     window.addEventListener('keyup', handleKeyUp);
-    window.addEventListener('blur', handleBlur);
+    window.addEventListener('blur', clearHeldState);
+    window.addEventListener('pagehide', clearHeldState);
+    window.addEventListener('contextmenu', clearHeldState);
+    window.addEventListener(INPUT_CLEAR_EVENT, clearHeldState);
     document.addEventListener('visibilitychange', handleVisibilityChange);
 
     if (container) {
@@ -292,9 +334,13 @@ export function useInput(
     }
 
     return () => {
+      clearHeldState();
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('keyup', handleKeyUp);
-      window.removeEventListener('blur', handleBlur);
+      window.removeEventListener('blur', clearHeldState);
+      window.removeEventListener('pagehide', clearHeldState);
+      window.removeEventListener('contextmenu', clearHeldState);
+      window.removeEventListener(INPUT_CLEAR_EVENT, clearHeldState);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
 
       if (container) {

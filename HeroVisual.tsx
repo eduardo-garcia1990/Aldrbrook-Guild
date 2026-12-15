@@ -4,6 +4,7 @@ import {useFrame} from '@react-three/fiber';
 import React, {forwardRef, useMemo, useRef} from 'react';
 import * as THREE from 'three';
 import {
+  getCombatStateOverlays,
   getEquippedWeaponSprite,
   getHeroPixelSprites,
   getSoftOvalShadowTexture,
@@ -31,6 +32,9 @@ export interface HeroVisualProps {
   isKnockedOut?: boolean;
   isActiveTurn?: boolean;
   isDefending?: boolean;
+  hasAegis?: boolean;
+  isLowHp?: boolean;
+  inBattle?: boolean;
   billboard?: boolean;
   flipX?: boolean;
   victoryPhase?: number;
@@ -40,6 +44,8 @@ export interface HeroVisualProps {
   swingColor?: string;
   swingHitStopMs?: number;
   swingIsUltimate?: boolean;
+  swingCutInMs?: number;
+  battleSpeed?: 1 | 2;
   [key: string]: any;
 }
 
@@ -66,6 +72,9 @@ export const HeroVisual = forwardRef<THREE.Group, HeroVisualProps>(
       isKnockedOut = false,
       isActiveTurn = false,
       isDefending = false,
+      hasAegis = false,
+      isLowHp = false,
+      inBattle = false,
       billboard = true,
       flipX = false,
       victoryPhase = 0,
@@ -75,6 +84,8 @@ export const HeroVisual = forwardRef<THREE.Group, HeroVisualProps>(
       swingColor = '#fde047',
       swingHitStopMs = 0,
       swingIsUltimate = false,
+      swingCutInMs = 0,
+      battleSpeed = 1,
     },
     ref,
   ) {
@@ -98,13 +109,29 @@ export const HeroVisual = forwardRef<THREE.Group, HeroVisualProps>(
     );
 
     const ovalShadowTex = useMemo(() => getSoftOvalShadowTexture(), []);
+    const stateOverlays = useMemo(() => getCombatStateOverlays(), []);
 
     const spriteRootRef = useRef<THREE.Group>(null);
     const bodyBounceRef = useRef<THREE.Group>(null);
+    const guardShieldRef = useRef<THREE.Group>(null);
+    const guardBarrierMatRef = useRef<THREE.MeshBasicMaterial>(null);
+    const sweatDropRef = useRef<THREE.Mesh>(null);
     const weaponPivotRef = useRef<THREE.Group>(null);
     const castOrbRef = useRef<THREE.Mesh>(null);
     const castHaloRef = useRef<THREE.Mesh>(null);
     const matRef = useRef<THREE.MeshStandardMaterial>(null);
+
+    const isGuardingPose = Boolean(
+      inBattle && (isDefending || hasAegis) && !isKnockedOut,
+    );
+    const isKneelingPose = Boolean(
+      inBattle &&
+        isLowHp &&
+        !isKnockedOut &&
+        !isDefending &&
+        !swingActive &&
+        state !== 'victory',
+    );
 
     useFrame(({clock, camera}) => {
       const t = clock.getElapsedTime();
@@ -121,35 +148,165 @@ export const HeroVisual = forwardRef<THREE.Group, HeroVisualProps>(
         }
       }
 
-      // Looping 16-bit victory celebration bounce on surviving heroes
+      // Compute battle physical attack lunge & combat stance body transforms (zero-GC)
+      const speedScale = battleSpeed === 2 ? 1.65 : 1.0;
+      const rawAgeMs = swingActive
+        ? Math.max(0, performance.now() - swingStartMs)
+        : 99000;
+      const castDelayMs =
+        swingIsUltimate && swingCutInMs > 0 ? swingCutInMs * 0.48 : 0;
+      const postCastMs = Math.max(0, rawAgeMs - castDelayMs);
+      const hitStopAnchor = 160 / speedScale;
+      const effectivePostMs =
+        swingHitStopMs > 0 && postCastMs >= hitStopAnchor
+          ? postCastMs < hitStopAnchor + swingHitStopMs
+            ? hitStopAnchor
+            : postCastMs - swingHitStopMs
+          : postCastMs;
+      const inChargePose =
+        swingActive &&
+        swingIsUltimate &&
+        swingCutInMs > 0 &&
+        rawAgeMs < castDelayMs;
+      const swingAge = inChargePose
+        ? 0.06
+        : (effectivePostMs / 1000) * speedScale;
+
       if (bodyBounceRef.current) {
         if (state === 'victory' && !isKnockedOut) {
+          // Looping 16-bit victory celebration bounce on surviving heroes
           const hopWave = Math.abs(Math.sin(t * 5.6 + victoryPhase));
-          bodyBounceRef.current.position.y = hopWave * 0.44;
+          bodyBounceRef.current.position.set(0, hopWave * 0.44, 0);
+          bodyBounceRef.current.rotation.set(0, 0, 0);
+          bodyBounceRef.current.scale.set(1, 1, 1);
+        } else if (
+          inBattle &&
+          swingActive &&
+          swingKind === 'melee' &&
+          !isKnockedOut
+        ) {
+          // Crisp 3-beat physical attack step-forward lunge: coil -> explosive forward lunge -> settle
+          let lungeX = 0;
+          let lungeY = 0;
+          let leanZ = 0;
+          let sx = 1;
+          let sy = 1;
+          if (inChargePose) {
+            // Coiled anticipation crouch during Level-4 cut-in before exploding forward
+            lungeX = -0.14;
+            leanZ = 0.1;
+            sx = 1.05;
+            sy = 0.94;
+          } else if (swingAge < 0.08) {
+            const u = swingAge / 0.08;
+            lungeX = -0.15 * u;
+            leanZ = 0.1 * u;
+            sx = 1 + 0.05 * u;
+            sy = 1 - 0.06 * u;
+          } else if (swingAge < 0.28) {
+            const u = (swingAge - 0.08) / 0.2;
+            const punch = 1 - Math.pow(1 - u, 3);
+            lungeX = THREE.MathUtils.lerp(-0.15, 0.56, punch);
+            lungeY = Math.sin(u * Math.PI) * 0.18;
+            leanZ = THREE.MathUtils.lerp(0.1, -0.18, punch);
+            sx = 1 + Math.sin(u * Math.PI) * 0.09;
+            sy = 1 - Math.sin(u * Math.PI) * 0.05;
+          } else if (swingAge < 0.54) {
+            const u = (swingAge - 0.28) / 0.26;
+            const ease = u * u;
+            lungeX = THREE.MathUtils.lerp(0.56, 0, ease);
+            leanZ = THREE.MathUtils.lerp(-0.18, 0, ease);
+          }
+          bodyBounceRef.current.position.set(lungeX, lungeY, 0);
+          bodyBounceRef.current.rotation.set(0, 0, leanZ);
+          bodyBounceRef.current.scale.set(sx, sy, 1);
+        } else if (isKneelingPose) {
+          // Low-HP (<25%) kneeling & panting idle rhythm (feet stay firmly planted at Y = 0)
+          const pant = Math.sin(t * 6.8 + victoryPhase);
+          const sy = 0.96 + pant * 0.032;
+          const sx = 1.03 - pant * 0.02;
+          const hunch = -0.055 - Math.max(0, pant) * 0.025;
+          bodyBounceRef.current.position.set(0, 0, 0);
+          bodyBounceRef.current.rotation.set(0, 0, hunch);
+          bodyBounceRef.current.scale.set(sx, sy, 1);
+        } else if (isGuardingPose && !swingActive) {
+          // Braced raised-shield guard stance (steady low center of gravity)
+          const brace = Math.sin(t * 3.8 + victoryPhase);
+          bodyBounceRef.current.position.set(-0.08, 0, 0);
+          bodyBounceRef.current.rotation.set(0, 0, 0.045);
+          bodyBounceRef.current.scale.set(1.02, 0.98 + brace * 0.012, 1);
         } else {
+          bodyBounceRef.current.position.x = THREE.MathUtils.lerp(
+            bodyBounceRef.current.position.x,
+            0,
+            0.26,
+          );
           bodyBounceRef.current.position.y = THREE.MathUtils.lerp(
             bodyBounceRef.current.position.y,
             0,
             0.3,
           );
+          bodyBounceRef.current.rotation.z = THREE.MathUtils.lerp(
+            bodyBounceRef.current.rotation.z,
+            0,
+            0.26,
+          );
+          bodyBounceRef.current.scale.x = THREE.MathUtils.lerp(
+            bodyBounceRef.current.scale.x,
+            1,
+            0.26,
+          );
+          bodyBounceRef.current.scale.y = THREE.MathUtils.lerp(
+            bodyBounceRef.current.scale.y,
+            1,
+            0.26,
+          );
+        }
+      }
+
+      // Raised 16-bit Pixel Shield animation when Defend or Party Aegis/Divine Bastion is active
+      if (guardShieldRef.current) {
+        const showGuard = isGuardingPose && !swingActive && state !== 'victory';
+        guardShieldRef.current.visible = showGuard;
+        if (showGuard) {
+          const lift = Math.sin(t * 4.2 + victoryPhase) * 0.05;
+          guardShieldRef.current.position.set(
+            0.66,
+            (isKneelingPose ? 0.92 : 1.18) + lift,
+            0.3,
+          );
+          guardShieldRef.current.rotation.set(0, 0, -0.06 + lift * 0.5);
+          if (guardBarrierMatRef.current) {
+            guardBarrierMatRef.current.opacity =
+              (isDefending ? 0.42 : 0.3) + Math.sin(t * 6.0 + victoryPhase) * 0.08;
+          }
+        }
+      }
+
+      // Animated pixel sweat-drop beside a low-HP kneeling/panting hero
+      if (sweatDropRef.current) {
+        sweatDropRef.current.visible = isKneelingPose;
+        if (isKneelingPose) {
+          const dropPhase = (t * 1.45 + victoryPhase * 0.3) % 1;
+          sweatDropRef.current.position.set(
+            -0.54,
+            1.78 - dropPhase * 0.26,
+            0.28,
+          );
+          const sc = dropPhase < 0.15 ? dropPhase / 0.15 : dropPhase > 0.8 ? (1 - dropPhase) / 0.2 : 1;
+          sweatDropRef.current.scale.setScalar(Math.max(0.01, sc));
         }
       }
 
       // Distinct per-class equipped weapon-swing & staff-cast animations in battle
       if (weaponPivotRef.current) {
         if (swingActive && !isKnockedOut) {
-          const rawAgeMs = Math.max(0, performance.now() - swingStartMs);
-          // Briefly freeze motion during impact hit-stop so Crits, Shield Breaks & Ultimates feel punchy!
-          const effectiveAgeMs =
-            swingHitStopMs > 0 && rawAgeMs >= 160
-              ? rawAgeMs < 160 + swingHitStopMs
-                ? 160
-                : rawAgeMs - swingHitStopMs
-              : rawAgeMs;
-          const age = effectiveAgeMs / 1000;
+          const age = swingAge;
           // Beat 1 (0..0.08s): wind-up; Beat 2 (0.08..0.36s): class weapon swing / cast; Beat 3 (0.36..0.56s): follow-through
-          const swingT = THREE.MathUtils.clamp((age - 0.08) / 0.28, 0, 1);
-          const visible = age >= 0.03 && age <= 0.58;
+          const swingT = inChargePose
+            ? 0.0
+            : THREE.MathUtils.clamp((age - 0.08) / 0.28, 0, 1);
+          const visible = inChargePose || (age >= 0.03 && age <= 0.62);
           weaponPivotRef.current.visible = visible;
 
           const promoBoost = promoted ? 1.12 : 1.0;
@@ -309,6 +466,13 @@ export const HeroVisual = forwardRef<THREE.Group, HeroVisualProps>(
           nextTex = hopUp ? sprites.action : sprites.idleA;
         } else if (state === 'action') {
           nextTex = sprites.action;
+        } else if (isKneelingPose) {
+          // Low-HP (<25%) kneeling & panting 2-frame idle cycle
+          const pantTick = Math.floor(t * 3.4 + victoryPhase) % 2;
+          nextTex = pantTick === 0 ? sprites.kneelA : sprites.kneelB;
+        } else if (isGuardingPose) {
+          // Braced guard stance when Defend or Party Aegis / Divine Bastion is active
+          nextTex = sprites.guard;
         } else if (state === 'walk' || state === 'run') {
           const tick = Math.floor(t * (state === 'run' ? 9 : 6.5)) % 2;
           nextTex = tick === 0 ? sprites.walkA : sprites.walkB;
@@ -354,8 +518,8 @@ export const HeroVisual = forwardRef<THREE.Group, HeroVisualProps>(
           />
         </mesh>
 
-        {/* Subtle golden champion aura ring under Promoted heroes */}
-        {promoted && !isKnockedOut && (
+        {/* Subtle golden champion aura ring under Promoted heroes (combat only — never on overworld map) */}
+        {inBattle && promoted && !isKnockedOut && (
           <mesh position={[0, 0.04, 0]} rotation={[-Math.PI / 2, 0, 0]}>
             <ringGeometry args={[0.54, 0.66, 16]} />
             <meshBasicMaterial
@@ -367,7 +531,7 @@ export const HeroVisual = forwardRef<THREE.Group, HeroVisualProps>(
           </mesh>
         )}
 
-        {/* Active turn golden magic circle */}
+        {/* Active turn golden magic circle (combat only) */}
         {isActiveTurn && !isKnockedOut && (
           <group position={[0, 0.05, 0]}>
             <mesh rotation={[-Math.PI / 2, 0, 0]}>
@@ -381,29 +545,18 @@ export const HeroVisual = forwardRef<THREE.Group, HeroVisualProps>(
           </group>
         )}
 
-        {/* Glowing casting circle under hero feet while channeling spells/heals */}
-        <mesh
-          ref={castHaloRef}
-          visible={false}
-          position={[0, 0.07, 0]}
-          rotation={[-Math.PI / 2, 0, 0]}>
-          <ringGeometry args={[0.72, 1.02, 12]} />
-          <meshBasicMaterial
-            color={swingColor}
-            transparent
-            opacity={0.85}
-            side={THREE.DoubleSide}
-          />
-        </mesh>
-
-        {/* Defending glowing barrier */}
-        {isDefending && !isKnockedOut && (
-          <mesh position={[0.45, 1.05, 0.25]}>
-            <planeGeometry args={[0.7, 1.35]} />
+        {/* Glowing casting circle under hero feet while channeling spells/heals in combat */}
+        {inBattle && (
+          <mesh
+            ref={castHaloRef}
+            visible={false}
+            position={[0, 0.07, 0]}
+            rotation={[-Math.PI / 2, 0, 0]}>
+            <ringGeometry args={[0.72, 1.02, 12]} />
             <meshBasicMaterial
-              color="#60a5fa"
+              color={swingColor}
               transparent
-              opacity={0.42}
+              opacity={0.85}
               side={THREE.DoubleSide}
             />
           </mesh>
@@ -433,6 +586,55 @@ export const HeroVisual = forwardRef<THREE.Group, HeroVisualProps>(
                 />
               </mesh>
             </group>
+
+            {/* Raised 16-Bit Guard Shield & Shimmering Aura when Defend or Party Aegis/Divine Bastion is active */}
+            {inBattle && (
+              <group
+                ref={guardShieldRef}
+                visible={false}
+                position={[0.66, 1.18, 0.3]}>
+                <mesh position={[0.08, 0, -0.04]}>
+                  <planeGeometry args={[1.1, 1.5]} />
+                  <meshBasicMaterial
+                    ref={guardBarrierMatRef}
+                    color={hasAegis && !isDefending ? '#fde047' : '#60a5fa'}
+                    transparent
+                    opacity={0.36}
+                    side={THREE.DoubleSide}
+                    depthWrite={false}
+                  />
+                </mesh>
+                <mesh>
+                  <planeGeometry args={[1.05, 1.18]} />
+                  <meshBasicMaterial
+                    map={
+                      hasAegis
+                        ? stateOverlays.aegisShield
+                        : stateOverlays.guardShield
+                    }
+                    alphaTest={0.5}
+                    transparent
+                    side={THREE.DoubleSide}
+                  />
+                </mesh>
+              </group>
+            )}
+
+            {/* Low-HP (<25%) Panting Pixel Sweat Drop */}
+            {inBattle && (
+              <mesh
+                ref={sweatDropRef}
+                visible={false}
+                position={[-0.54, 1.78, 0.28]}>
+                <planeGeometry args={[0.36, 0.45]} />
+                <meshBasicMaterial
+                  map={stateOverlays.sweatDrop}
+                  alphaTest={0.5}
+                  transparent
+                  side={THREE.DoubleSide}
+                />
+              </mesh>
+            )}
 
             {/* Equipped 16-Bit Pixel-Art Weapon Swing Sprite (Pivots cleanly from hero's hand) */}
             <group

@@ -127,6 +127,8 @@ export interface GearDef {
   mpBonus?: number;
   spdBonus?: number;
   shops?: ShopId[];
+  /** Optional minimum regional shrines cleared before this gear stocks in Alderbrook Armory. */
+  alderbrookUnlockShrines?: number;
   promotedOnly?: boolean;
   recommendedClasses?: HeroClassId[];
   description: string;
@@ -317,6 +319,7 @@ export type InteractableKind =
   | 'apothecary'
   | 'guild_master'
   | 'gate'
+  | 'final_boss_gate'
   | 'boss_shrine'
   | 'hidden_shrine'
   | 'lore_monolith'
@@ -424,6 +427,72 @@ export interface TeleportRequest {
   z: number;
 }
 
+export interface SceneSpawn {
+  sceneKey: 'overworld' | DungeonId;
+  x: number;
+  z: number;
+  rotY: number;
+}
+
+export interface DungeonGateFocusEvent {
+  id: number;
+  dungeonId: DungeonId;
+  targetPos: [number, number];
+  style: 'vine' | 'iron' | 'boss';
+  title: string;
+  subtitle: string;
+  timestamp: number;
+  durationMs: number;
+}
+
+export interface SaveAudioSettings {
+  sfxMuted: boolean;
+  musicMuted: boolean;
+  masterVolume: number;
+}
+
+export interface TutorialTipsState {
+  enabled: boolean;
+  seenBattleBreak: boolean;
+  seenDungeonEntry: boolean;
+  seenLowHpHeal: boolean;
+}
+
+export interface ShrineBossGateEntry {
+  region: 1 | 2 | 3;
+  bossName: string;
+  shrineName: string;
+  directionHint: string;
+}
+
+export interface FinalBossGateRequirement {
+  id: 'shrines' | 'promotion';
+  label: string;
+  met: boolean;
+  statusTag: string;
+  detail: string;
+}
+
+export interface FinalBossGateInput {
+  defeatedBosses: readonly number[];
+  party?: ReadonlyArray<{promoted?: boolean}>;
+  partyPromoted?: boolean;
+}
+
+export interface FinalBossGateStatus {
+  unlocked: boolean;
+  allShrinesCleared: boolean;
+  classPromotionCompleted: boolean;
+  clearedShrinesCount: number;
+  totalShrines: number;
+  remainingBosses: readonly ShrineBossGateEntry[];
+  needsPromotion: boolean;
+  requirements: readonly [FinalBossGateRequirement, FinalBossGateRequirement];
+  headline: string;
+  summaryText: string;
+  dialogueLines: string[];
+}
+
 export interface LocalSaveData {
   version: number;
   savedAt: number;
@@ -447,6 +516,7 @@ export interface LocalSaveData {
   sideQuests?: Record<SideQuestId, number>; // 0=unstarted, 1=step1, 2=turn-in, 3=completed
   inspectedMonoliths?: string[];
   defeatedSecretBosses?: SecretBossId[];
+  revealedMapSecrets?: string[];
   activeDungeon?: DungeonId | null;
   overworldReturnPos?: [number, number] | null;
   activeVehicle?: VehicleId;
@@ -454,10 +524,16 @@ export interface LocalSaveData {
   airshipPos?: [number, number];
   bestiary: Record<string, {seen: number; defeated: number}>;
   bountyProgress: BountyProgress;
+  pinnedBountyId?: string | null;
+  starterChecklist?: {armory: boolean; bounty: boolean; westGate: boolean};
+  tutorialTips?: TutorialTipsState;
   defeatedBosses: number[];
+  partyPromoted?: boolean;
+  finalBossGateUnlocked?: boolean;
   playtimeSec?: number;
   battlesWon?: number;
   victoryCrowned?: boolean;
+  audioSettings?: SaveAudioSettings;
   region: WorldRegionId;
   playerPos: PlayerMapPos;
 }
@@ -484,6 +560,9 @@ export interface BattleVfxEvent {
   kind: 'melee' | 'spell' | 'heal' | 'buff';
   element?: ElementType;
   isUltimate?: boolean;
+  skillId?: string;
+  skillName?: string;
+  cutInDurationMs?: number;
   text: string;
   textColor: string;
   timestamp: number;
