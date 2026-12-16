@@ -44,5 +44,3 @@ Assemble a **four-hero guild**, prepare inside the walled town of **Alderbrook**
 * **🎮 Playable Build:** Live on **playground.google**
 * **📂 GitHub Repository:** [eduardo-garcia1990/Aldrbrook-Guild](https://github.com/eduardo-garcia1990/Aldrbrook-Guild)
 ```[cite: 1, 2, 3, 4, 5]
-
-Would you like to add a **Project Structure** tree, a **Roadmap** section, or a **Contributing / License** block to the README?
