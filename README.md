@@ -41,6 +41,5 @@ Assemble a **four-hero guild**, prepare inside the walled town of **Alderbrook**
 
 ## 🔗 Play & Repository
 
-* **🎮 Playable Build:** Live on **playground.google**
+* **🎮 Playable Build:** Live on [playground.google](https://playground.google/g/UhXqK2).
 * **📂 GitHub Repository:** [eduardo-garcia1990/Aldrbrook-Guild](https://github.com/eduardo-garcia1990/Aldrbrook-Guild)
-```[cite: 1, 2, 3, 4, 5]
