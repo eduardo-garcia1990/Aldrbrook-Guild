@@ -8,9 +8,13 @@ import {
   getEquippedWeaponSprite,
   getHeroPixelSprites,
   getSoftOvalShadowTexture,
+  type HeroSpriteFacing,
 } from './pixelSprites';
 import type {HeroClassId} from './types';
-import {sampleSpriteWarmth} from './worldLights';
+import {
+  getSharedAmbientQuadGeometry,
+  sampleSpriteWarmth,
+} from './worldLights';
 
 // Pre-allocated scratch vectors for zero-GC camera billboarding & reactive lantern lighting
 const tempWorldPos = new THREE.Vector3();
@@ -37,6 +41,7 @@ export interface HeroVisualProps {
   inBattle?: boolean;
   billboard?: boolean;
   flipX?: boolean;
+  facingDir?: HeroSpriteFacing;
   victoryPhase?: number;
   swingActive?: boolean;
   swingStartMs?: number;
@@ -46,6 +51,7 @@ export interface HeroVisualProps {
   swingIsUltimate?: boolean;
   swingCutInMs?: number;
   battleSpeed?: 1 | 2;
+  justLeveledUp?: boolean;
   [key: string]: any;
 }
 
@@ -77,6 +83,7 @@ export const HeroVisual = forwardRef<THREE.Group, HeroVisualProps>(
       inBattle = false,
       billboard = true,
       flipX = false,
+      facingDir = 'side',
       victoryPhase = 0,
       swingActive = false,
       swingStartMs = 0,
@@ -86,6 +93,7 @@ export const HeroVisual = forwardRef<THREE.Group, HeroVisualProps>(
       swingIsUltimate = false,
       swingCutInMs = 0,
       battleSpeed = 1,
+      justLeveledUp = false,
     },
     ref,
   ) {
@@ -110,6 +118,7 @@ export const HeroVisual = forwardRef<THREE.Group, HeroVisualProps>(
 
     const ovalShadowTex = useMemo(() => getSoftOvalShadowTexture(), []);
     const stateOverlays = useMemo(() => getCombatStateOverlays(), []);
+    const sharedQuadGeo = useMemo(() => getSharedAmbientQuadGeometry(), []);
 
     const spriteRootRef = useRef<THREE.Group>(null);
     const bodyBounceRef = useRef<THREE.Group>(null);
@@ -174,11 +183,13 @@ export const HeroVisual = forwardRef<THREE.Group, HeroVisualProps>(
 
       if (bodyBounceRef.current) {
         if (state === 'victory' && !isKnockedOut) {
-          // Looping 16-bit victory celebration bounce on surviving heroes
-          const hopWave = Math.abs(Math.sin(t * 5.6 + victoryPhase));
-          bodyBounceRef.current.position.set(0, hopWave * 0.44, 0);
+          // Looping 16-bit victory celebration bounce (extra springy for newly leveled-up heroes!)
+          const hopAmp = justLeveledUp ? 0.62 : 0.44;
+          const hopWave = Math.abs(Math.sin(t * (justLeveledUp ? 6.8 : 5.6) + victoryPhase));
+          bodyBounceRef.current.position.set(0, hopWave * hopAmp, 0);
           bodyBounceRef.current.rotation.set(0, 0, 0);
-          bodyBounceRef.current.scale.set(1, 1, 1);
+          const stretch = 1 + (hopWave > 0.72 ? 0.06 : 0) * (justLeveledUp ? 1.4 : 1);
+          bodyBounceRef.current.scale.set(1 / Math.sqrt(stretch), stretch, 1);
         } else if (
           inBattle &&
           swingActive &&
@@ -293,8 +304,14 @@ export const HeroVisual = forwardRef<THREE.Group, HeroVisualProps>(
             1.78 - dropPhase * 0.26,
             0.28,
           );
-          const sc = dropPhase < 0.15 ? dropPhase / 0.15 : dropPhase > 0.8 ? (1 - dropPhase) / 0.2 : 1;
-          sweatDropRef.current.scale.setScalar(Math.max(0.01, sc));
+          const sc =
+            dropPhase < 0.15
+              ? dropPhase / 0.15
+              : dropPhase > 0.8
+                ? (1 - dropPhase) / 0.2
+                : 1;
+          const clampedSc = Math.max(0.01, sc);
+          sweatDropRef.current.scale.set(0.36 * clampedSc, 0.45 * clampedSc, 1);
         }
       }
 
@@ -432,6 +449,33 @@ export const HeroVisual = forwardRef<THREE.Group, HeroVisualProps>(
               castOrbRef.current.rotation.z = age * 9;
             }
           }
+        } else if (state === 'victory' && !isKnockedOut) {
+          // Proud celebratory victory weapon raise + quick gleaming glint highlight!
+          const hopWave = Math.abs(Math.sin(t * (justLeveledUp ? 6.8 : 5.6) + victoryPhase));
+          weaponPivotRef.current.visible = true;
+          weaponPivotRef.current.position.set(
+            0.72,
+            1.42 + hopWave * 0.36,
+            0.3,
+          );
+          weaponPivotRef.current.rotation.set(
+            0,
+            0,
+            0.95 + Math.sin(t * 5.2 + victoryPhase) * 0.14,
+          );
+          weaponPivotRef.current.scale.setScalar(justLeveledUp ? 1.18 : 1.05);
+          if (castOrbRef.current) {
+            const glintCycle = (t * (justLeveledUp ? 3.2 : 1.8) + victoryPhase * 0.4) % 1;
+            const showGlint = glintCycle < (justLeveledUp ? 0.45 : 0.25);
+            castOrbRef.current.visible = showGlint;
+            if (showGlint) {
+              const gScale =
+                Math.sin((glintCycle / (justLeveledUp ? 0.45 : 0.25)) * Math.PI) *
+                (justLeveledUp ? 1.35 : 0.92);
+              castOrbRef.current.scale.setScalar(Math.max(0.05, gScale));
+              castOrbRef.current.rotation.z = t * 7.5;
+            }
+          }
         } else {
           weaponPivotRef.current.visible = false;
           if (castOrbRef.current) castOrbRef.current.visible = false;
@@ -458,7 +502,7 @@ export const HeroVisual = forwardRef<THREE.Group, HeroVisualProps>(
       }
 
       if (matRef.current) {
-        let nextTex = sprites.idleA;
+        let nextTex = inBattle ? sprites.idleA : sprites.downIdle;
         if (isKnockedOut) {
           nextTex = sprites.idleA;
         } else if (state === 'victory') {
@@ -467,16 +511,48 @@ export const HeroVisual = forwardRef<THREE.Group, HeroVisualProps>(
         } else if (state === 'action') {
           nextTex = sprites.action;
         } else if (isKneelingPose) {
-          // Low-HP (<25%) kneeling & panting 2-frame idle cycle
+          // Low-HP (<25%) kneeling & panting 2-frame idle cycle derived from base.png
           const pantTick = Math.floor(t * 3.4 + victoryPhase) % 2;
           nextTex = pantTick === 0 ? sprites.kneelA : sprites.kneelB;
         } else if (isGuardingPose) {
           // Braced guard stance when Defend or Party Aegis / Divine Bastion is active
           nextTex = sprites.guard;
-        } else if (state === 'walk' || state === 'run') {
-          const tick = Math.floor(t * (state === 'run' ? 9 : 6.5)) % 2;
-          nextTex = tick === 0 ? sprites.walkA : sprites.walkB;
+        } else if (!inBattle) {
+          // Overworld & Party Creator: directional walk/idle frames sliced from `base.png` Rows 0-5
+          if (state === 'walk' || state === 'run') {
+            const stepPhase = Math.floor(t * (state === 'run' ? 10 : 7)) % 4;
+            if (facingDir === 'up') {
+              nextTex =
+                stepPhase === 0
+                  ? sprites.upWalkA
+                  : stepPhase === 2
+                    ? sprites.upWalkB
+                    : sprites.upIdle;
+            } else if (facingDir === 'down') {
+              nextTex =
+                stepPhase === 0
+                  ? sprites.downWalkA
+                  : stepPhase === 2
+                    ? sprites.downWalkB
+                    : sprites.downIdle;
+            } else {
+              nextTex =
+                stepPhase === 0
+                  ? sprites.sideWalkA
+                  : stepPhase === 2
+                    ? sprites.sideWalkB
+                    : sprites.sideIdle;
+            }
+          } else {
+            nextTex =
+              facingDir === 'up'
+                ? sprites.upIdle
+                : facingDir === 'down'
+                  ? sprites.downIdle
+                  : sprites.sideIdle;
+          }
         } else {
+          // Combat side-view breathing idle derived from `base.png` Rows 6-7
           const tick = Math.floor(t * 2.4) % 2;
           nextTex = tick === 0 ? sprites.idleA : sprites.idleB;
         }
@@ -498,8 +574,17 @@ export const HeroVisual = forwardRef<THREE.Group, HeroVisualProps>(
       }
     });
 
-    const spriteWidth = 2.36;
-    const spriteHeight = 2.7;
+    // 1:1 square pixel aspect matching overworld (24x28 -> 2.15x2.52) and battle (32x32 -> 2.74x2.74)
+    const spriteWidth = inBattle ? 2.74 : 2.15;
+    const spriteHeight = inBattle ? 2.74 : 2.52;
+    const effectiveFlipX = !inBattle && facingDir !== 'side' ? false : flipX;
+    const initialMap = inBattle
+      ? sprites.idleA
+      : facingDir === 'up'
+        ? sprites.upIdle
+        : facingDir === 'down'
+          ? sprites.downIdle
+          : sprites.sideIdle;
 
     return (
       <group
@@ -507,9 +592,12 @@ export const HeroVisual = forwardRef<THREE.Group, HeroVisualProps>(
         position={position}
         rotation={rotation}
         scale={[scale, scale, scale]}>
-        {/* Soft oval ground contact shadow directly underneath hero's feet */}
-        <mesh position={[0, 0.03, 0]} rotation={[-Math.PI / 2, 0, 0]}>
-          <planeGeometry args={[1.65, 1.2]} />
+        {/* Soft oval ground contact shadow directly underneath hero's feet (pooled quad) */}
+        <mesh
+          geometry={sharedQuadGeo}
+          position={[0, 0.03, 0]}
+          rotation={[-Math.PI / 2, 0, 0]}
+          scale={[1.65, 1.2, 1]}>
           <meshBasicMaterial
             map={ovalShadowTex}
             transparent
@@ -566,16 +654,19 @@ export const HeroVisual = forwardRef<THREE.Group, HeroVisualProps>(
         <group ref={spriteRootRef} position={[0, 0, 0]}>
           <group ref={bodyBounceRef} position={[0, 0, 0]}>
             <group
-              scale={[flipX ? -1 : 1, 1, 1]}
+              scale={[effectiveFlipX ? -1 : 1, 1, 1]}
               rotation={isKnockedOut ? [0, 0, Math.PI / 2] : [0, 0, 0]}
               position={
                 isKnockedOut ? [0, 0.45, 0] : [0, spriteHeight / 2, 0]
               }>
-              <mesh castShadow={castShadow} receiveShadow>
-                <planeGeometry args={[spriteWidth, spriteHeight]} />
+              <mesh
+                geometry={sharedQuadGeo}
+                scale={[spriteWidth, spriteHeight, 1]}
+                castShadow={castShadow}
+                receiveShadow>
                 <meshStandardMaterial
                   ref={matRef}
-                  map={sprites.idleA}
+                  map={initialMap}
                   alphaTest={0.5}
                   transparent
                   side={THREE.DoubleSide}
@@ -587,14 +678,16 @@ export const HeroVisual = forwardRef<THREE.Group, HeroVisualProps>(
               </mesh>
             </group>
 
-            {/* Raised 16-Bit Guard Shield & Shimmering Aura when Defend or Party Aegis/Divine Bastion is active */}
+            {/* Raised 16-Bit Guard Shield & Shimmering Aura when Defend or Party Aegis/Divine Bastion is active (pooled quads) */}
             {inBattle && (
               <group
                 ref={guardShieldRef}
                 visible={false}
-                position={[0.66, 1.18, 0.3]}>
-                <mesh position={[0.08, 0, -0.04]}>
-                  <planeGeometry args={[1.1, 1.5]} />
+                position={[0.68, 1.16, 0.32]}>
+                <mesh
+                  geometry={sharedQuadGeo}
+                  position={[0.08, 0, -0.04]}
+                  scale={[1.1, 1.5, 1]}>
                   <meshBasicMaterial
                     ref={guardBarrierMatRef}
                     color={hasAegis && !isDefending ? '#fde047' : '#60a5fa'}
@@ -604,8 +697,10 @@ export const HeroVisual = forwardRef<THREE.Group, HeroVisualProps>(
                     depthWrite={false}
                   />
                 </mesh>
-                <mesh>
-                  <planeGeometry args={[1.05, 1.18]} />
+                <mesh
+                  geometry={sharedQuadGeo}
+                  scale={[1.05, 1.18, 1]}
+                  renderOrder={2}>
                   <meshBasicMaterial
                     map={
                       hasAegis
@@ -620,13 +715,15 @@ export const HeroVisual = forwardRef<THREE.Group, HeroVisualProps>(
               </group>
             )}
 
-            {/* Low-HP (<25%) Panting Pixel Sweat Drop */}
+            {/* Low-HP (<25%) Panting Pixel Sweat Drop (pooled quad) */}
             {inBattle && (
               <mesh
                 ref={sweatDropRef}
+                geometry={sharedQuadGeo}
                 visible={false}
-                position={[-0.54, 1.78, 0.28]}>
-                <planeGeometry args={[0.36, 0.45]} />
+                position={[-0.54, 1.72, 0.3]}
+                scale={[0.36, 0.45, 1]}
+                renderOrder={2}>
                 <meshBasicMaterial
                   map={stateOverlays.sweatDrop}
                   alphaTest={0.5}
@@ -636,13 +733,16 @@ export const HeroVisual = forwardRef<THREE.Group, HeroVisualProps>(
               </mesh>
             )}
 
-            {/* Equipped 16-Bit Pixel-Art Weapon Swing Sprite (Pivots cleanly from hero's hand) */}
+            {/* Equipped 16-Bit Pixel-Art Weapon Swing Sprite (pooled quad pivoting cleanly from hero's hand) */}
             <group
               ref={weaponPivotRef}
               visible={false}
-              position={[0.78, 1.38, 0.28]}>
-              <mesh position={[0.42, 0.34, 0]}>
-                <planeGeometry args={[1.55, 1.55]} />
+              position={[0.78, 1.32, 0.3]}>
+              <mesh
+                geometry={sharedQuadGeo}
+                position={[0.42, 0.34, 0]}
+                scale={[1.55, 1.55, 1]}
+                renderOrder={2}>
                 <meshBasicMaterial
                   map={equippedWeapon.texture}
                   alphaTest={0.5}

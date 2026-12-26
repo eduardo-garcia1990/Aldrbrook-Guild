@@ -3,6 +3,7 @@
 import {useFrame} from '@react-three/fiber';
 import React, {useEffect, useMemo, useRef} from 'react';
 import * as THREE from 'three';
+import {getSharedAmbientQuadGeometry} from './worldLights';
 
 // ============================================================================
 // SEAMLESS 16-BIT PIXEL-ART WATER, RIPPLE & SHORELINE FOAM TEXTURES
@@ -386,13 +387,16 @@ export function PixelWater({
 }: PixelWaterProps) {
   const meshRef = useRef<THREE.Mesh>(null);
   const matRef = useRef<THREE.ShaderMaterial>(null);
+  const sharedQuadGeo = useMemo(() => getSharedAmbientQuadGeometry(), []);
 
   useEffect(() => {
     const mesh = meshRef.current;
     const mat = matRef.current;
     return () => {
       try {
-        mesh?.geometry?.dispose();
+        if (mesh?.geometry && !mesh.geometry.userData?.__sharedPooled) {
+          mesh.geometry.dispose();
+        }
         mat?.dispose();
       } catch {
         // Ignore already-disposed resources.
@@ -468,12 +472,10 @@ export function PixelWater({
       ref={meshRef}
       position={position}
       rotation={[-Math.PI / 2, 0, 0]}
+      scale={radius !== undefined ? [1, 1, 1] : [size[0], size[1], 1]}
+      geometry={radius !== undefined ? undefined : sharedQuadGeo}
       receiveShadow={false}>
-      {radius !== undefined ? (
-        <circleGeometry args={[radius, 20]} />
-      ) : (
-        <planeGeometry args={size} />
-      )}
+      {radius !== undefined && <circleGeometry args={[radius, 20]} />}
       <shaderMaterial
         ref={matRef}
         vertexShader={WATER_VERTEX_SHADER}
@@ -510,6 +512,7 @@ export function PixelShoreFoamStrip({
 }) {
   const meshRef = useRef<THREE.Mesh>(null);
   const matRef = useRef<THREE.MeshBasicMaterial>(null);
+  const sharedQuadGeo = useMemo(() => getSharedAmbientQuadGeometry(), []);
   const tex = useMemo(() => {
     const clone = getPixelShoreFoamTexture().clone();
     clone.magFilter = THREE.NearestFilter;
@@ -535,7 +538,9 @@ export function PixelShoreFoamStrip({
     const mat = matRef.current;
     return () => {
       try {
-        mesh?.geometry?.dispose();
+        if (mesh?.geometry && !mesh.geometry.userData?.__sharedPooled) {
+          mesh.geometry.dispose();
+        }
         mat?.dispose();
       } catch {
         // Ignore already-disposed resources.
@@ -555,8 +560,12 @@ export function PixelShoreFoamStrip({
 
   return (
     <group position={position} rotation={[0, rotationY, 0]}>
-      <mesh ref={meshRef} rotation={[-Math.PI / 2, 0, 0]} renderOrder={2}>
-        <planeGeometry args={[length, width]} />
+      <mesh
+        ref={meshRef}
+        geometry={sharedQuadGeo}
+        scale={[length, width, 1]}
+        rotation={[-Math.PI / 2, 0, 0]}
+        renderOrder={2}>
         <meshBasicMaterial
           ref={matRef}
           map={tex}

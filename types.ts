@@ -57,6 +57,29 @@ export type SkillKind = 'physical' | 'magic' | 'heal' | 'buff';
 
 export type ElementType = 'fire' | 'ice' | 'holy' | 'poison' | 'steel';
 
+export type ComboSetupTag = 'burn' | 'chill' | 'sanctified' | 'venom';
+
+export type ComboId =
+  | 'shatter_strike'
+  | 'venom_detonation'
+  | 'sanctified_volley'
+  | 'thermal_shock'
+  | 'radiant_judgment';
+
+export interface ComboDef {
+  id: ComboId;
+  name: string;
+  shortTag: string;
+  accentColor: string;
+  setupSummary: string;
+  effectSummary: string;
+  requiresBroken?: boolean;
+  requiredTags: readonly ComboSetupTag[];
+  finisherClasses?: readonly HeroClassId[];
+  finisherElements?: readonly ElementType[];
+  allowFireBombItem?: boolean;
+}
+
 export interface SkillDef {
   id: string;
   name: string;
@@ -112,6 +135,8 @@ export type ShopId =
   | 'briargate_fletcher'
   | 'portmire_relics'
   | 'ashenwatch_smithy'
+  | 'pirate_cove_market'
+  | 'skycrest_market'
   | 'alderbrook_apothecary'
   | 'ashenwatch_apothecary';
 
@@ -174,6 +199,8 @@ export interface HeroMember {
 
 export type VehicleId = 'none' | 'ship' | 'airship';
 
+export type FootstepSurface = 'grass' | 'stone' | 'sand' | 'wood';
+
 export type EnemyArchetype =
   | 'slime'
   | 'wolf'
@@ -184,6 +211,41 @@ export type EnemyArchetype =
   | 'sea_serpent'
   | 'kraken_spawn'
   | 'frost_stalker'
+  | 'briar_wyrm'
+  | 'cinder_wyrm'
+  | 'frost_wyrm'
+  | 'boneworm_green'
+  | 'boneworm_black'
+  | 'boneworm_blue'
+  | 'boneworm_white'
+  | 'plague_rat'
+  | 'cinder_rat'
+  | 'crypt_rat'
+  | 'venom_scorpion'
+  | 'obsidian_scorpion'
+  | 'void_scorpion'
+  | 'moss_spider'
+  | 'cinder_spider'
+  | 'frost_spider'
+  | 'void_spider'
+  | 'shadow_wolf'
+  | 'frost_wolf'
+  | 'cerberus_green'
+  | 'cerberus_red'
+  | 'cerberus_black'
+  | 'cerberus_white'
+  | 'cinder_slime'
+  | 'frost_slime'
+  | 'mire_ooze'
+  | 'magma_ooze'
+  | 'ooze_black'
+  | 'mire_wraith'
+  | 'cinder_wraith'
+  | 'frost_wraith'
+  | 'void_wraith'
+  | 'mimic'
+  | 'crypt_acolyte'
+  | 'abyssal_crystal'
   | 'moss_boss'
   | 'warlord_boss'
   | 'wyvern_boss'
@@ -229,8 +291,40 @@ export interface SecretBossDef {
   name: string;
   title: string;
   biome: 'frostpeak' | 'atoll';
-  dropWeaponIds: [string, string];
+  dropWeaponIds: string[];
   dropSummary: string;
+}
+
+export interface WeaknessShiftSpec {
+  label: string;
+  weaknesses: ElementType[];
+  resistances: ElementType[];
+  absorbs?: ElementType[];
+}
+
+export interface BossPhase2Spec {
+  phase2Title: string;
+  ultimateName: string;
+  ultimateElement: ElementType;
+  /** Phase 2 charged AoE power multiplier tuned for a promoted 4-hero party. */
+  aoePowerMult: number;
+  /** Optional MP sap on non-defending heroes when the Phase 2 ultimate lands. */
+  aoeMpDrain?: number;
+  /** New maximum (and immediately restored) Shield count on Phase 2 shift. */
+  maxShields: number;
+  atkDelta: number;
+  defDelta: number;
+  spdDelta: number;
+  specialChance: number;
+  weaknesses: ElementType[];
+  resistances: ElementType[];
+  absorbs?: ElementType[];
+  /** True if Phase 2 summons two floating Abyssal Crystals protecting the boss's Shields. */
+  summonCrystals?: boolean;
+  auraColor: string;
+  accentColor: string;
+  bannerText: string;
+  bestiaryNotes: string;
 }
 
 export interface EnemyTemplate {
@@ -238,6 +332,9 @@ export interface EnemyTemplate {
   name: string;
   region: 1 | 2 | 3 | 4;
   isBoss?: boolean;
+  isElite?: boolean;
+  supportRole?: 'healer' | 'buffer';
+  shields?: number;
   maxHp: number;
   atk: number;
   def: number;
@@ -252,6 +349,10 @@ export interface EnemyTemplate {
   specialChance: number;
   weaknesses?: ElementType[];
   resistances?: ElementType[];
+  absorbs?: ElementType[];
+  /** Rotating elemental affinities triggered each time a superboss recovers from BROKEN. */
+  shiftingWeaknesses?: readonly WeaknessShiftSpec[];
+  phase2?: BossPhase2Spec;
 }
 
 export interface BattleEnemy {
@@ -259,6 +360,7 @@ export interface BattleEnemy {
   templateId: EnemyArchetype;
   name: string;
   isBoss: boolean;
+  supportRole?: 'healer' | 'buffer';
   hp: number;
   maxHp: number;
   atk: number;
@@ -274,33 +376,63 @@ export interface BattleEnemy {
   specialChance: number;
   weaknesses: ElementType[];
   resistances: ElementType[];
+  absorbs: ElementType[];
   shields: number;
   maxShields: number;
   brokenTurns: number;
   poisonTurns: number;
+  setupTags?: Partial<Record<ComboSetupTag, number>>;
+  /** Most recent offensive element applied to this enemy (for Cross-Class Combo tracking). */
+  lastElementApplied?: ElementType | null;
+  /** ID of the hero who last applied an offensive element/setup tag to this enemy. */
+  lastElementByHeroId?: string | null;
   chargingSpecial?: boolean;
+  phase?: 1 | 2;
+  phase2Title?: string;
+  phase2UltimateElement?: ElementType;
+  phase2AoePowerMult?: number;
+  phase2MpDrain?: number;
+  phase2AuraColor?: string;
+  /** True while Obsidian Overlord Phase 2 summoned crystals were shattered (enables 1.5x burst!). */
+  crystalsBrokenBurst?: boolean;
+  /** Current index into `ENEMY_TEMPLATES[id].shiftingWeaknesses`. */
+  weaknessShiftIdx?: number;
 }
 
-export type DungeonId = 'mossback_hollow' | 'sunken_crypt' | 'volcanic_caldera';
+export type DungeonId =
+  | 'mossback_hollow'
+  | 'sunken_crypt'
+  | 'volcanic_caldera'
+  | 'sunken_lighthouse';
 
 export type WorldRegionId =
   | 'town'
   | 'briargate'
   | 'port_mire'
   | 'ashenwatch'
+  | 'pirate_cove'
   | 'wilds'
+  | 'sunscorched_wastes'
   | 'ruins'
   | 'ridge'
   | 'citadel'
   | 'ocean'
   | 'frostpeak_isle'
   | 'sunken_atoll'
+  | 'lighthouse_isle'
+  | 'corsair_shoal'
   | 'skypass_shrine'
   | 'mossback_hollow'
   | 'sunken_crypt'
-  | 'volcanic_caldera';
+  | 'volcanic_caldera'
+  | 'sunken_lighthouse';
 
-export type SettlementId = 'alderbrook' | 'briargate' | 'port_mire' | 'ashenwatch';
+export type SettlementId =
+  | 'alderbrook'
+  | 'briargate'
+  | 'port_mire'
+  | 'ashenwatch'
+  | 'pirate_cove';
 
 export interface SettlementDef {
   id: SettlementId;
@@ -319,7 +451,6 @@ export type InteractableKind =
   | 'apothecary'
   | 'guild_master'
   | 'gate'
-  | 'final_boss_gate'
   | 'boss_shrine'
   | 'hidden_shrine'
   | 'lore_monolith'
@@ -332,6 +463,7 @@ export type InteractableKind =
   | 'dungeon_switch'
   | 'dungeon_door'
   | 'dungeon_wing_door'
+  | 'dungeon_vault_door'
   | 'dungeon_warp'
   | 'dungeon_secret_wall'
   | 'dungeon_spring'
@@ -341,7 +473,8 @@ export type InteractableKind =
   | 'bounty_board'
   | 'chest'
   | 'campfire'
-  | 'signpost';
+  | 'signpost'
+  | 'guild_arena';
 
 export interface ChestRewardDef {
   gold: number;
@@ -349,6 +482,24 @@ export interface ChestRewardDef {
   itemCount?: number;
   gearId?: string;
   label: string;
+  /** If true, opening this chest triggers a Gilded Mimic ambush battle before awarding loot. */
+  isMimic?: boolean;
+}
+
+export interface RoamingEliteDef {
+  id: string;
+  name: string;
+  archetype: EnemyArchetype;
+  region: 1 | 2 | 3 | 4;
+  regionLabel: string;
+  waypoints: ReadonlyArray<[number, number]>;
+  speed: number;
+  aggroRadius: number;
+  glowColor: string;
+  rewardGoldBonus: number;
+  rewardGearId: string;
+  rewardSummary: string;
+  escortArchetype?: EnemyArchetype;
 }
 
 export interface HiddenShrineRewardDef {
@@ -375,6 +526,14 @@ export interface InteractableDef {
   dungeonId?: DungeonId;
   unlocksDoor?: boolean;
   switchId?: string;
+  switchColor?: string;
+  puzzleId?: string;
+  vaultId?: string;
+  requiredVaultId?: string;
+  miniBossId?: string;
+  miniBossArchetype?: EnemyArchetype;
+  miniBossPrimaryColor?: string;
+  miniBossAccentColor?: string;
   warpTarget?: [number, number];
   warpLabel?: string;
   secretWallId?: string;
@@ -394,12 +553,28 @@ export interface InteractableDef {
   questId?: SideQuestId;
 }
 
+export type BountyKind =
+  | 'kills_r1'
+  | 'kills_r2'
+  | 'kills_r3'
+  | 'kills_ocean'
+  | 'chests'
+  | 'bosses'
+  | 'bosses_all3';
+
+export type BountyTier = 1 | 2 | 'elite';
+
 export interface BountyDef {
   id: string;
+  tier: BountyTier;
+  /** Minimum regional shrines cleared (0..3) before this contract unlocks. */
+  minShrinesCleared?: number;
+  /** True for repeatable elite monster hunts that can be claimed indefinitely. */
+  repeatable?: boolean;
   title: string;
   description: string;
   goal: number;
-  kind: 'kills_r1' | 'kills_r2' | 'chests' | 'bosses';
+  kind: BountyKind;
   rewardGold: number;
   rewardXp: number;
   rewardItemId?: string;
@@ -411,8 +586,23 @@ export interface BountyDef {
 export interface BountyProgress {
   killsR1: number;
   killsR2: number;
+  killsR3?: number;
+  killsOcean?: number;
   chestsOpened: number;
   claimedIds: string[];
+  /** Per-cycle kill counters for repeatable elite hunts (reset cleanly on claim). */
+  repeatableProgress?: Record<string, number>;
+  /** Total times each repeatable elite hunt has been completed & claimed. */
+  repeatableCompletions?: Record<string, number>;
+}
+
+export interface TurnInWaypoint {
+  id: string;
+  kind: 'bounty' | 'side_quest';
+  title: string;
+  targetName: string;
+  shortLabel: string;
+  position: [number, number];
 }
 
 export interface PlayerMapPos {
@@ -438,17 +628,89 @@ export interface DungeonGateFocusEvent {
   id: number;
   dungeonId: DungeonId;
   targetPos: [number, number];
-  style: 'vine' | 'iron' | 'boss';
+  style: 'vine' | 'iron' | 'boss' | 'vault';
   title: string;
   subtitle: string;
   timestamp: number;
   durationMs: number;
 }
 
+export type DungeonHazardKind = 'magma_vent' | 'collapsing_tile';
+
+export interface DungeonHazardSpec {
+  id: string;
+  kind: DungeonHazardKind;
+  name: string;
+  position: [number, number, number];
+  radius: number;
+  cycleSec: number;
+  windupSec: number;
+  activeSec: number;
+  phaseOffset: number;
+  chipDamage: number;
+}
+
+export interface DungeonOrderedPuzzleSpec {
+  id: string;
+  vaultId: string;
+  name: string;
+  /** Exact ordered switch IDs to activate (1 -> 2 -> 3). */
+  sequence: readonly string[];
+  /** Matching hex colors for each step in `sequence`. */
+  stepColors: readonly string[];
+  /** Matching human-readable color/rune names for cue hints. */
+  stepLabels: readonly string[];
+  /** World positions [x, z] where ascending 3-brazier cue pedestals stand. */
+  cuePositions: ReadonlyArray<[number, number]>;
+  cueHint: string;
+}
+
+export interface DungeonVaultDoorSpec {
+  vaultId: string;
+  name: string;
+  cell: [number, number];
+  hint: string;
+  unlockSubtitle: string;
+  accentColor: string;
+}
+
 export interface SaveAudioSettings {
   sfxMuted: boolean;
   musicMuted: boolean;
   masterVolume: number;
+}
+
+export type GearCategoryFilter =
+  | 'all'
+  | 'weapon'
+  | 'armor'
+  | 'accessory'
+  | 'consumable';
+
+export interface GearLoadoutPreset {
+  name: string;
+  weaponId: string | null;
+  armorId: string | null;
+  accessoryId: string | null;
+}
+
+export interface UiAccessibilitySettings {
+  textScale: 'normal' | 'large';
+  highContrastWeakness: boolean;
+}
+
+export interface SaveMigrationSummary {
+  migrated: boolean;
+  reconciledHeroStats: boolean;
+  reconciledVehicles: boolean;
+  reconciledPosition: boolean;
+  notes: string[];
+}
+
+export interface SaveDecodeResult {
+  data: LocalSaveData | null;
+  error?: string;
+  migration?: SaveMigrationSummary;
 }
 
 export interface TutorialTipsState {
@@ -458,39 +720,43 @@ export interface TutorialTipsState {
   seenLowHpHeal: boolean;
 }
 
-export interface ShrineBossGateEntry {
-  region: 1 | 2 | 3;
-  bossName: string;
-  shrineName: string;
-  directionHint: string;
+export interface BossRushStageDef {
+  stage: number;
+  id: string;
+  archetype: EnemyArchetype;
+  name: string;
+  region: 1 | 2 | 3 | 4;
+  hpMult: number;
+  atkMult: number;
+  defMult: number;
+  spdMult: number;
+  extraShields: number;
+  scoreBonus: number;
+  subtitle: string;
 }
 
-export interface FinalBossGateRequirement {
-  id: 'shrines' | 'promotion';
-  label: string;
-  met: boolean;
-  statusTag: string;
-  detail: string;
+export interface BossRushRecord {
+  cleared: boolean;
+  clearsCount: number;
+  bestTimeSec: number | null;
+  bestTurns: number | null;
+  bestValor: number;
+  titleUnlocked: string | null;
 }
 
-export interface FinalBossGateInput {
-  defeatedBosses: readonly number[];
-  party?: ReadonlyArray<{promoted?: boolean}>;
-  partyPromoted?: boolean;
-}
-
-export interface FinalBossGateStatus {
-  unlocked: boolean;
-  allShrinesCleared: boolean;
-  classPromotionCompleted: boolean;
-  clearedShrinesCount: number;
-  totalShrines: number;
-  remainingBosses: readonly ShrineBossGateEntry[];
-  needsPromotion: boolean;
-  requirements: readonly [FinalBossGateRequirement, FinalBossGateRequirement];
-  headline: string;
-  summaryText: string;
-  dialogueLines: string[];
+export interface BossRushRunState {
+  active: boolean;
+  stageIndex: number; // 0..4
+  totalStages: number;
+  itemsUsed: number;
+  maxItems: number;
+  turnsTaken: number;
+  startedAtMs: number;
+  elapsedSec: number;
+  valorEarned: number;
+  phase: 'intro' | 'fighting' | 'intermission' | 'victory' | 'defeat';
+  lastRoundTurns?: number;
+  lastRoundBreather?: string;
 }
 
 export interface LocalSaveData {
@@ -509,12 +775,14 @@ export interface LocalSaveData {
   discoveredTowns?: string[];
   unlockedDungeonDoors?: string[];
   activatedDungeonSwitches?: string[];
+  solvedDungeonVaults?: string[];
   openedSecretWalls?: string[];
   usedDungeonSprings?: string[];
   defeatedMiniBosses?: string[];
   claimedShrines?: string[];
   sideQuests?: Record<SideQuestId, number>; // 0=unstarted, 1=step1, 2=turn-in, 3=completed
   inspectedMonoliths?: string[];
+  discoveredCombos?: ComboId[];
   defeatedSecretBosses?: SecretBossId[];
   revealedMapSecrets?: string[];
   activeDungeon?: DungeonId | null;
@@ -522,18 +790,24 @@ export interface LocalSaveData {
   activeVehicle?: VehicleId;
   shipPos?: [number, number];
   airshipPos?: [number, number];
-  bestiary: Record<string, {seen: number; defeated: number}>;
+  bestiary: Record<
+    string,
+    {seen: number; defeated: number; phase2Seen?: boolean}
+  >;
   bountyProgress: BountyProgress;
   pinnedBountyId?: string | null;
   starterChecklist?: {armory: boolean; bounty: boolean; westGate: boolean};
   tutorialTips?: TutorialTipsState;
   defeatedBosses: number[];
+  bossRushRecord?: BossRushRecord;
   partyPromoted?: boolean;
-  finalBossGateUnlocked?: boolean;
+  wellRestedBattles?: number;
   playtimeSec?: number;
   battlesWon?: number;
   victoryCrowned?: boolean;
   audioSettings?: SaveAudioSettings;
+  uiSettings?: UiAccessibilitySettings;
+  loadoutPresets?: Record<string, Array<GearLoadoutPreset | null>>;
   region: WorldRegionId;
   playerPos: PlayerMapPos;
 }
@@ -546,6 +820,7 @@ export type RpgMode =
   | 'SHOP_APOTHECARY'
   | 'INN'
   | 'GUILD_MASTER'
+  | 'GUILD_ARENA'
   | 'BOUNTY_BOARD'
   | 'BATTLE'
   | 'PARTY_SHEET';
@@ -567,19 +842,41 @@ export interface BattleVfxEvent {
   textColor: string;
   timestamp: number;
   impactTier?: 'normal' | 'heavy';
-  impactTag?: 'CRIT' | 'BREAK' | 'ULTIMATE';
+  impactTag?:
+    | 'CRIT'
+    | 'BREAK'
+    | 'ULTIMATE'
+    | 'COMBO'
+    | 'PHASE2'
+    | 'ABSORB'
+    | 'SHIFT';
   hitStopMs?: number;
+  comboId?: ComboId;
+  comboName?: string;
+  comboColor?: string;
+  comboSummary?: string;
+  phaseShiftTitle?: string;
 }
 
 export interface BattleState {
   region: 1 | 2 | 3 | 4;
   isBoss: boolean;
+  isBossRush?: boolean;
+  bossRushStage?: number;
+  bossRushTotalStages?: number;
   isOcean?: boolean;
   battleBiome?: 'standard' | 'ocean' | 'frostpeak' | 'atoll';
   bossRegion?: 1 | 2 | 3 | 4;
   dungeonId?: DungeonId;
   miniBossId?: string;
   miniBossUnlocksDungeon?: DungeonId;
+  roamingEliteId?: string;
+  mimicChestId?: string;
+  mimicChestName?: string;
+  mimicRewardGold?: number;
+  mimicRewardGearId?: string;
+  mimicRewardItemId?: string;
+  mimicRewardItemCount?: number;
   secretBossId?: SecretBossId;
   questHuntId?: SideQuestId;
   enemies: BattleEnemy[];
@@ -601,6 +898,10 @@ export interface BattleState {
   log: string;
   logHistory: string[];
   vfx: BattleVfxEvent | null;
+  /** Monotonic token stamped each time combat enters RESOLVING (even when vfx is null, e.g., failed flee). */
+  resolvingId?: number;
+  /** High-resolution timestamp (performance.now()) when the current RESOLVING phase began. */
+  resolvingStartedAt?: number;
   rewards?: {
     gold: number;
     xp: number;

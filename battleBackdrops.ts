@@ -1,7 +1,7 @@
 // tslint:disable
 /* eslint-disable */
 import * as THREE from 'three';
-import type {DungeonId} from './types';
+import type {DungeonId, WorldRegionId} from './types';
 import {createSeededRandom} from './utils';
 
 export type BattleBackdropTheme =
@@ -454,18 +454,64 @@ function drawVolcanicPeaks(
   rect(0, h - 5, w, 5, cDeep);
 }
 
+/**
+ * Maps an overworld region ID to the matching outdoor battle arena region
+ * and parallax biome so roaming elites & wild encounters never show a vault backdrop.
+ */
+export function resolveOverworldBattleBiomeAndRegion(
+  worldRegion: WorldRegionId,
+): {
+  region: 1 | 2 | 3 | 4;
+  biome: 'standard' | 'ocean' | 'frostpeak' | 'atoll';
+} {
+  switch (worldRegion) {
+    case 'ocean':
+      return {region: 2, biome: 'ocean'};
+    case 'frostpeak_isle':
+      return {region: 3, biome: 'frostpeak'};
+    case 'sunken_atoll':
+      return {region: 2, biome: 'atoll'};
+    case 'wilds':
+    case 'briargate':
+    case 'town':
+    case 'skypass_shrine':
+    case 'mossback_hollow':
+      return {region: 1, biome: 'standard'};
+    case 'ruins':
+    case 'port_mire':
+    case 'sunscorched_wastes':
+    case 'pirate_cove':
+    case 'lighthouse_isle':
+    case 'corsair_shoal':
+    case 'sunken_crypt':
+    case 'sunken_lighthouse':
+      return {region: 2, biome: 'standard'};
+    case 'citadel':
+      return {region: 4, biome: 'standard'};
+    case 'ridge':
+    case 'ashenwatch':
+    case 'volcanic_caldera':
+    default:
+      return {region: 3, biome: 'standard'};
+  }
+}
+
 export function resolveBattleBackdropTheme(
   region: 1 | 2 | 3 | 4,
   dungeonId?: DungeonId,
   battleBiome?: 'standard' | 'ocean' | 'frostpeak' | 'atoll',
   isOcean?: boolean,
+  activeDungeon?: DungeonId | null,
 ): BattleBackdropTheme {
   if (isOcean || battleBiome === 'ocean') return 'ocean';
   if (battleBiome === 'frostpeak') return 'frostpeak';
   if (battleBiome === 'atoll') return 'atoll';
-  if (dungeonId === 'mossback_hollow') return 'dungeon_moss';
-  if (dungeonId === 'sunken_crypt') return 'dungeon_crypt';
-  if (dungeonId === 'volcanic_caldera') return 'dungeon_caldera';
+  // Only select indoor dungeon/vault backdrops when an indoor dungeon is actually active
+  const effectiveDungeon =
+    activeDungeon === null ? undefined : (dungeonId ?? activeDungeon);
+  if (effectiveDungeon === 'mossback_hollow') return 'dungeon_moss';
+  if (effectiveDungeon === 'sunken_crypt') return 'dungeon_crypt';
+  if (effectiveDungeon === 'volcanic_caldera') return 'dungeon_caldera';
   if (region === 4) return 'citadel';
   if (region === 3) return 'ridge';
   if (region === 2) return 'ruins';

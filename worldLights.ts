@@ -126,6 +126,40 @@ export function getWorldWarmLights(): WarmLightPoint[] {
     add(lx, 1.1, lz, '#ff5417', 34, 24, 0.18, 4.4);
   }
 
+  // 6b. Alderbrook North Gate Airship Mooring Beacons & Lantern Mast (DEFAULT_AIRSHIP_POS = [16, -34])
+  const alderMooringLights: Array<[number, number, string, number]> = [
+    [11.6, -37.4, '#ffca66', 24],
+    [20.4, -37.4, '#ffca66', 24],
+    [11.6, -30.6, '#ffca66', 24],
+    [20.4, -30.6, '#ffca66', 24],
+    [10.4, -34.0, '#ffae47', 30],
+  ];
+  for (const [mx, mz, col, inten] of alderMooringLights) {
+    add(mx, 2.3, mz, col, inten, 14.5, 0.14, 7.6);
+  }
+
+  // 6c. Dark Citadel Plateau Mooring Beacons & Ceremonial Citadel Braziers
+  const citadelLandingBeacons: Array<[number, number]> = [
+    [-11.5, -285.5],
+    [11.5, -285.5],
+    [-11.5, -294.5],
+    [11.5, -294.5],
+  ];
+  for (const [bx, bz] of citadelLandingBeacons) {
+    add(bx, 2.2, bz, '#c084fc', 26, 15.0, 0.16, 7.8);
+  }
+  const citadelAvenueBraziers: Array<[number, number]> = [
+    [-6.4, -298.5],
+    [6.4, -298.5],
+    [-6.4, -304.5],
+    [6.4, -304.5],
+    [-11.5, -320.5],
+    [11.5, -320.5],
+  ];
+  for (const [bx, bz] of citadelAvenueBraziers) {
+    add(bx, 2.2, bz, '#e879f9', 32, 16.5, 0.22, 10.6);
+  }
+
   // 7. Campfires & Shrine / Dungeon Entrance Braziers
   for (const def of TOWN_AND_WORLD_INTERACTABLES) {
     if (def.kind === 'campfire') {
@@ -216,7 +250,13 @@ export function sampleSpriteWarmth(
 // - Frostpeak Isle: drifting crisp snow flecks + ice crystal glints
 // ============================================================================
 
-export type AmbientParticleBiome = 'wilds' | 'ruins' | 'ridge' | 'frost';
+export type AmbientParticleBiome =
+  | 'wilds'
+  | 'ruins'
+  | 'ridge'
+  | 'frost'
+  | 'sky'
+  | 'desert';
 
 export interface AmbientParticleProfile {
   biome: AmbientParticleBiome;
@@ -242,6 +282,8 @@ export function resolveAmbientParticleBiome(
     return 'ruins';
   }
   if (region === 'frostpeak_isle') return 'frost';
+  if (region === 'skypass_shrine') return 'sky';
+  if (region === 'sunscorched_wastes') return 'desert';
   return 'wilds';
 }
 
@@ -309,6 +351,36 @@ const REGIONAL_PARTICLE_PROFILES: Record<
     accentSwayAmp: 1.4,
     accentBlinkSpeed: 4.2,
   },
+  sky: {
+    biome: 'sky',
+    pixelSnapUnits: 16,
+    primaryPalette: ['#f8fafc', '#e0f2fe', '#fef9c3', '#ffffff'],
+    accentPalette: ['#fde047', '#bae6fd', '#fef08a', '#ffffff'],
+    primarySize: 0.3,
+    accentSize: 0.24,
+    primaryVy: 0.14, // gentle cloud/wind wisps drift across Skycrest
+    accentVy: 0.32, // golden sky motes shimmer upward
+    primaryDriftX: 1.45,
+    accentDriftX: 0.85,
+    primarySwayAmp: 1.8,
+    accentSwayAmp: 1.5,
+    accentBlinkSpeed: 3.4,
+  },
+  desert: {
+    biome: 'desert',
+    pixelSnapUnits: 16,
+    primaryPalette: ['#f2d28b', '#deb86a', '#c99b4f', '#fae4b4'],
+    accentPalette: ['#fde047', '#fed7aa', '#fef3c7', '#fbbf24'],
+    primarySize: 0.22,
+    accentSize: 0.2,
+    primaryVy: 0.08, // warm drifting desert sand motes
+    accentVy: 0.18, // shimmering sun-dust glints
+    primaryDriftX: 1.2,
+    accentDriftX: 0.72,
+    primarySwayAmp: 2.1,
+    accentSwayAmp: 1.6,
+    accentBlinkSpeed: 4.8,
+  },
 };
 
 export function getRegionalParticleProfile(
@@ -317,8 +389,9 @@ export function getRegionalParticleProfile(
   return REGIONAL_PARTICLE_PROFILES[biome];
 }
 
-// Single pooled 1x1 quad geometry shared by all ambient particle InstancedMeshes
-// (prevents geometry allocation/GC churn across region transitions & keeps mobile FPS locked)
+// Single pooled 1x1 quad geometry shared by ambient particle InstancedMeshes,
+// ground light pools, rectangular pixel water/foam surfaces, and spell VFX quads
+// (prevents geometry allocation/GC churn across Overworld <-> Dungeon <-> Battle transitions)
 let sharedAmbientQuadGeo: THREE.PlaneGeometry | null = null;
 
 export function getSharedAmbientQuadGeometry(): THREE.PlaneGeometry {
@@ -327,6 +400,42 @@ export function getSharedAmbientQuadGeometry(): THREE.PlaneGeometry {
     sharedAmbientQuadGeo.userData.__sharedPooled = true;
   }
   return sharedAmbientQuadGeo;
+}
+
+// Single pooled 1x1x1 unit box geometry shared by instanced particle bursts & debris
+let sharedUnitBoxGeo: THREE.BoxGeometry | null = null;
+
+export function getSharedUnitBoxGeometry(): THREE.BoxGeometry {
+  if (!sharedUnitBoxGeo) {
+    sharedUnitBoxGeo = new THREE.BoxGeometry(1, 1, 1);
+    sharedUnitBoxGeo.userData.__sharedPooled = true;
+  }
+  return sharedUnitBoxGeo;
+}
+
+// Single pooled soft radial warm light-pool texture shared across Overworld, Dungeon & Battle arenas
+let cachedWarmPoolTex: THREE.CanvasTexture | null = null;
+
+export function getWarmLightPoolTexture(): THREE.CanvasTexture {
+  if (cachedWarmPoolTex) return cachedWarmPoolTex;
+  const c = document.createElement('canvas');
+  c.width = 64;
+  c.height = 64;
+  const ctx = c.getContext('2d')!;
+  const gr = ctx.createRadialGradient(32, 32, 2, 32, 32, 31);
+  gr.addColorStop(0.0, 'rgba(255, 224, 152, 0.95)');
+  gr.addColorStop(0.28, 'rgba(255, 174, 72, 0.62)');
+  gr.addColorStop(0.62, 'rgba(235, 128, 38, 0.22)');
+  gr.addColorStop(1.0, 'rgba(200, 95, 20, 0.0)');
+  ctx.fillStyle = gr;
+  ctx.fillRect(0, 0, 64, 64);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.userData.__allowLinear = true;
+  tex.userData.__sharedPooled = true;
+  tex.needsUpdate = true;
+  cachedWarmPoolTex = tex;
+  return tex;
 }
 
 export interface AmbientQuadTexturePair {
@@ -481,11 +590,55 @@ export function getAmbientPixelQuadTextures(): Record<
     rect(3, 3, 2, 2, '#ffffff');
   });
 
+  // 5. SKYCREST — Soft drifting cloud wisp + radiant sky spark
+  const cloudWisp = makeNearestPixelQuadTexture((_px, rect) => {
+    rect(1, 3, 6, 3, '#e2e8f0');
+    rect(2, 2, 4, 3, '#f8fafc');
+    rect(3, 2, 3, 2, '#ffffff');
+  });
+
+  const skySpark = makeNearestPixelQuadTexture((px, rect) => {
+    rect(3, 1, 2, 6, '#fef08a');
+    rect(1, 3, 6, 2, '#fef08a');
+    rect(2, 2, 4, 4, '#ffffff');
+    px(3, 3, '#fde047');
+  });
+
+  // 6. SUNSCORCHED WASTES — Warm blowing sand grain + sunlit mirage glint
+  const sandGrain = makeNearestPixelQuadTexture((px, rect) => {
+    rect(2, 3, 4, 2, '#e6c27a');
+    px(1, 4, '#c99b4f');
+    px(6, 3, '#c99b4f');
+    px(3, 2, '#fae4b4');
+    px(4, 3, '#ffffff');
+  });
+
   cachedAmbientQuadTextures = {
     wilds: {primary: leafMote, accent: firefly},
     ruins: {primary: crystalDust, accent: violetSpore},
     ridge: {primary: volcanicAsh, accent: emberSpark},
     frost: {primary: snowFlake, accent: frostGlint},
+    sky: {primary: cloudWisp, accent: skySpark},
+    desert: {primary: sandGrain, accent: skySpark},
   };
   return cachedAmbientQuadTextures;
+}
+
+// Cached crisp 8x8 NearestFilter shoreline mist puff texture (shared across Creek, Pier & Dungeon pools)
+let cachedMistPuffTex: THREE.CanvasTexture | null = null;
+
+export function getPixelMistPuffTexture(): THREE.CanvasTexture {
+  if (cachedMistPuffTex) return cachedMistPuffTex;
+  const tex = makeNearestPixelQuadTexture((px, rect) => {
+    // Hard-edged pixel mist puff silhouette (zero blur, transparent margins)
+    rect(2, 3, 4, 2, '#e0f2fe');
+    rect(1, 4, 6, 2, '#bae6fd');
+    rect(3, 2, 3, 1, '#f8fafc');
+    px(2, 5, '#f0f9ff');
+    px(5, 3, '#ffffff');
+    px(3, 6, '#dbeafe');
+  });
+  tex.userData.__sharedPooled = true;
+  cachedMistPuffTex = tex;
+  return tex;
 }

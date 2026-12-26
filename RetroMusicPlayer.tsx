@@ -1,6 +1,7 @@
 // tslint:disable
 /* eslint-disable */
 import React, {useEffect, useRef, useState} from 'react';
+import type {FootstepSurface} from './types';
 
 export type RetroThemeId =
   | 'town'
@@ -17,6 +18,7 @@ export interface RetroMusicPlayerProps {
   readonly isPlaying: boolean;
   readonly isMuted?: boolean;
   readonly volume?: number;
+  readonly ducked?: boolean;
 }
 
 interface ThemeSequence {
@@ -297,11 +299,17 @@ function getCrossfadeSeconds(
   fromTheme: RetroThemeId,
   toTheme: RetroThemeId,
 ): number {
+  if (toTheme === 'boss') return 0.28;
   if (isCombatTheme(toTheme) || isCombatTheme(fromTheme)) {
-    return 0.36;
+    return 0.34;
+  }
+  if (toTheme === 'dungeon' || fromTheme === 'dungeon') {
+    return 0.48;
   }
   return 0.46;
 }
+
+const MODAL_DUCK_GAIN = 0.62;
 
 function stopAndDisconnectVoice(voice: ActiveVoice, atTime?: number): void {
   try {
@@ -338,17 +346,21 @@ export function RetroMusicPlayer({
   isPlaying,
   isMuted = false,
   volume = 0.2,
+  ducked = false,
 }: RetroMusicPlayerProps): React.ReactElement | null {
   const [platformMuted, setPlatformMuted] = useState(false);
   const effectiveMuted = isMuted || platformMuted;
 
   const ctxRef = useRef<AudioContext | null>(null);
   const masterGainRef = useRef<GainNode | null>(null);
+  const duckGainRef = useRef<GainNode | null>(null);
   const decksRef = useRef<[MusicDeck, MusicDeck] | null>(null);
   const activeDeckIdxRef = useRef<0 | 1>(0);
   const noiseBufRef = useRef<AudioBuffer | null>(null);
   const timerRef = useRef<number | null>(null);
   const suspendTimerRef = useRef<number | null>(null);
+  const sfxDuckTimerRef = useRef<number | null>(null);
+  const sfxDuckUntilRef = useRef(0);
   const unlockCleanupRef = useRef<(() => void) | null>(null);
   const resumeInFlightRef = useRef(false);
   const silentKickstartedRef = useRef(false);
@@ -357,14 +369,26 @@ export function RetroMusicPlayer({
   const isPlayingRef = useRef(isPlaying);
   const mutedRef = useRef(effectiveMuted);
   const volumeRef = useRef(volume);
+  const duckedRef = useRef(Boolean(ducked));
   const prevShouldPlayRef = useRef(false);
 
   isPlayingRef.current = isPlaying;
   mutedRef.current = effectiveMuted;
+  duckedRef.current = Boolean(ducked);
   volumeRef.current = Math.max(
     0,
     Math.min(1, Number.isFinite(volume) ? volume : 0.2),
   );
+
+  const getBaselineDuckGain = () => (duckedRef.current ? MODAL_DUCK_GAIN : 1.0);
+
+  const clearPendingSfxDuck = () => {
+    if (sfxDuckTimerRef.current !== null) {
+      window.clearTimeout(sfxDuckTimerRef.current);
+      sfxDuckTimerRef.current = null;
+    }
+    sfxDuckUntilRef.current = 0;
+  };
 
   // Sync with host playground-mute events
   useEffect(() => {
@@ -428,8 +452,11 @@ export function RetroMusicPlayer({
     try {
       const ctx = new Ctor();
       const master = ctx.createGain();
+      const duckGain = ctx.createGain();
       const now = Math.max(0, ctx.currentTime);
       master.gain.setValueAtTime(MIN_GAIN, now);
+      duckGain.gain.setValueAtTime(getBaselineDuckGain(), now);
+      duckGain.connect(master);
       master.connect(ctx.destination);
 
       // Fixed pair of reusable deck GainNodes (never re-allocated on resume or mute/unmute)
@@ -437,8 +464,8 @@ export function RetroMusicPlayer({
       const gainB = ctx.createGain();
       gainA.gain.setValueAtTime(1.0, now);
       gainB.gain.setValueAtTime(MIN_GAIN, now);
-      gainA.connect(master);
-      gainB.connect(master);
+      gainA.connect(duckGain);
+      gainB.connect(duckGain);
 
       const deckA: MusicDeck = {
         id: 0,
@@ -471,6 +498,7 @@ export function RetroMusicPlayer({
 
       ctxRef.current = ctx;
       masterGainRef.current = master;
+      duckGainRef.current = duckGain;
       decksRef.current = [deckA, deckB];
       activeDeckIdxRef.current = 0;
       noiseBufRef.current = buf;
@@ -514,6 +542,18 @@ export function RetroMusicPlayer({
     activeDeck.nextNoteTime = now + 0.045;
     activeDeck.gainNode.gain.cancelScheduledValues(now);
     activeDeck.gainNode.gain.setValueAtTime(1.0, now);
+
+    // Ensure duckGain reflects current modal duck baseline cleanly on resume
+    const duckGain = duckGainRef.current;
+    if (duckGain && performance.now() >= sfxDuckUntilRef.current) {
+      const targetDuck = getBaselineDuckGain();
+      duckGain.gain.cancelScheduledValues(now);
+      duckGain.gain.setValueAtTime(
+        Math.max(MIN_GAIN, duckGain.gain.value),
+        now,
+      );
+      duckGain.gain.linearRampToValueAtTime(targetDuck, now + 0.08);
+    }
 
     // Smooth master gain ramp up to target volume
     const curMaster = Math.max(MIN_GAIN, master.gain.value);
@@ -705,11 +745,175 @@ export function RetroMusicPlayer({
     }
   };
 
+  /**
+   * Subtle 16-bit musical transition cue routed through duckGain -> masterGain
+   * so it automatically respects masterVolume, musicMuted, and ducking.
+   */
+  const playTransitionCue = (
+    ctx: AudioContext,
+    fromTheme: RetroThemeId,
+    toTheme: RetroThemeId,
+  ) => {
+    const duckNode = duckGainRef.current;
+    if (!duckNode || volumeRef.current <= 0.001) return;
+    const now = Math.max(0, ctx.currentTime) + 0.01;
+    const notes: Array<{
+      midi: number;
+      delay: number;
+      dur: number;
+      wave: OscillatorType;
+      gain: number;
+    }> = [];
+
+    if (toTheme === 'boss') {
+      // Dramatic low D-minor timpani/brass hit announcing a Boss showdown
+      notes.push(
+        {midi: 50, delay: 0, dur: 0.2, wave: 'sawtooth', gain: 0.12},
+        {midi: 62, delay: 0.02, dur: 0.22, wave: 'square', gain: 0.09},
+        {midi: 65, delay: 0.07, dur: 0.2, wave: 'triangle', gain: 0.08},
+      );
+    } else if (toTheme === 'dungeon' && !isCombatTheme(fromTheme)) {
+      // Hollow descending E-minor cavern resonance entering a dungeon
+      notes.push(
+        {midi: 64, delay: 0, dur: 0.18, wave: 'triangle', gain: 0.1},
+        {midi: 59, delay: 0.08, dur: 0.22, wave: 'sine', gain: 0.11},
+      );
+    } else if (toTheme === 'town' && !isCombatTheme(fromTheme)) {
+      // Warm pastoral G-major harp pickup returning to town
+      notes.push(
+        {midi: 67, delay: 0, dur: 0.14, wave: 'triangle', gain: 0.09},
+        {midi: 74, delay: 0.06, dur: 0.18, wave: 'sine', gain: 0.09},
+      );
+    } else if (
+      (toTheme === 'overworld' || toTheme === 'voyage') &&
+      (fromTheme === 'town' || fromTheme === 'dungeon')
+    ) {
+      // Crisp sunlit fifth shimmer stepping out onto the frontier or ocean
+      notes.push(
+        {midi: 69, delay: 0, dur: 0.12, wave: 'triangle', gain: 0.08},
+        {midi: 76, delay: 0.06, dur: 0.16, wave: 'triangle', gain: 0.085},
+      );
+    }
+
+    for (const n of notes) {
+      try {
+        const osc = ctx.createOscillator();
+        const filter = ctx.createBiquadFilter();
+        const g = ctx.createGain();
+        const at = now + n.delay;
+        osc.type = n.wave;
+        osc.frequency.setValueAtTime(midiToFreq(n.midi), at);
+        filter.type = 'lowpass';
+        filter.frequency.setValueAtTime(toTheme === 'boss' ? 2200 : 1800, at);
+        g.gain.setValueAtTime(MIN_GAIN, at);
+        g.gain.linearRampToValueAtTime(n.gain, at + 0.015);
+        g.gain.exponentialRampToValueAtTime(MIN_GAIN, at + n.dur);
+        osc.connect(filter);
+        filter.connect(g);
+        g.connect(duckNode);
+        osc.onended = () => {
+          try {
+            osc.disconnect();
+            filter.disconnect();
+            g.disconnect();
+          } catch {
+            // Ignore disconnect errors.
+          }
+        };
+        osc.start(at);
+        osc.stop(at + n.dur + 0.02);
+      } catch {
+        // Ignore transient cue scheduling errors.
+      }
+    }
+  };
+
+  // Smooth modal ducking (NPC dialogue, shops, Inn, Guild Ledger, Realm Map)
+  useEffect(() => {
+    const ctx = ctxRef.current;
+    const duckGain = duckGainRef.current;
+    if (!ctx || !duckGain || ctx.state !== 'running') return;
+    // Do not cut short a deeper in-flight SFX fanfare duck; SFX release will land on the new baseline.
+    if (performance.now() < sfxDuckUntilRef.current) return;
+    const now = Math.max(0, ctx.currentTime);
+    const cur = Math.max(MIN_GAIN, duckGain.gain.value);
+    const target = ducked ? MODAL_DUCK_GAIN : 1.0;
+    duckGain.gain.cancelScheduledValues(now);
+    duckGain.gain.setValueAtTime(cur, now);
+    duckGain.gain.linearRampToValueAtTime(target, now + 0.18);
+  }, [ducked]);
+
+  // Listen for transient SFX ducking requests (Level Up, Inn Sleep, Campfire Rest, Shield Break, Boss Charge)
+  useEffect(() => {
+    const onSfxDuck = (e: Event) => {
+      const ce = e as CustomEvent<{
+        gain?: number;
+        holdMs?: number;
+        releaseMs?: number;
+      }>;
+      const ctx = ctxRef.current;
+      const duckGain = duckGainRef.current;
+      if (
+        !ctx ||
+        !duckGain ||
+        ctx.state !== 'running' ||
+        mutedRef.current ||
+        !isPlayingRef.current ||
+        isDocumentHidden()
+      ) {
+        return;
+      }
+      const reqGain = Math.max(
+        0.12,
+        Math.min(1.0, Number(ce.detail?.gain ?? 0.35)),
+      );
+      const holdMs = Math.max(120, Math.min(2600, Number(ce.detail?.holdMs ?? 600)));
+      const releaseMs = Math.max(
+        140,
+        Math.min(900, Number(ce.detail?.releaseMs ?? 340)),
+      );
+      const now = Math.max(0, ctx.currentTime);
+      const baseline = getBaselineDuckGain();
+      const targetDuck = Math.min(baseline, reqGain);
+      const cur = Math.max(MIN_GAIN, duckGain.gain.value);
+
+      duckGain.gain.cancelScheduledValues(now);
+      duckGain.gain.setValueAtTime(cur, now);
+      duckGain.gain.linearRampToValueAtTime(targetDuck, now + 0.055);
+
+      const releaseAtPerf = performance.now() + holdMs;
+      if (releaseAtPerf > sfxDuckUntilRef.current) {
+        sfxDuckUntilRef.current = releaseAtPerf;
+        if (sfxDuckTimerRef.current !== null) {
+          window.clearTimeout(sfxDuckTimerRef.current);
+        }
+        sfxDuckTimerRef.current = window.setTimeout(() => {
+          sfxDuckTimerRef.current = null;
+          sfxDuckUntilRef.current = 0;
+          const curCtx = ctxRef.current;
+          const curDuck = duckGainRef.current;
+          if (!curCtx || !curDuck || curCtx.state !== 'running') return;
+          const tNow = Math.max(0, curCtx.currentTime);
+          const curVal = Math.max(MIN_GAIN, curDuck.gain.value);
+          curDuck.gain.cancelScheduledValues(tNow);
+          curDuck.gain.setValueAtTime(curVal, tNow);
+          curDuck.gain.linearRampToValueAtTime(
+            getBaselineDuckGain(),
+            tNow + releaseMs / 1000,
+          );
+        }, holdMs);
+      }
+    };
+
+    window.addEventListener('alderbrook-audio-duck', onSfxDuck);
+    return () => window.removeEventListener('alderbrook-audio-duck', onSfxDuck);
+  }, []);
+
   // Theme Transitions:
   // - Battle/Boss -> Victory / Ending / Title (Start Screen): immediately fades out
   //   the Battle/Boss loop completely BEFORE starting the fanfare or title theme!
   // - All other transitions (Town <-> Overworld <-> Voyage <-> Dungeon <-> Battle/Boss):
-  //   smooth 360-460ms dual-deck crossfade with strict voice cleanup.
+  //   smooth 280-480ms dual-deck crossfade with subtle musical transition cues and strict voice cleanup.
   useEffect(() => {
     const prevTheme = themeRef.current;
     if (prevTheme === theme) return;
@@ -760,8 +964,9 @@ export function RetroMusicPlayer({
         );
         activeDeckIdxRef.current = nextIdx;
       } else {
-        const fadeSec = getCrossfadeSeconds(prevTheme, theme); // 360ms..460ms smooth crossfade
+        const fadeSec = getCrossfadeSeconds(prevTheme, theme); // 280ms..480ms smooth crossfade
         const curOutGain = Math.max(MIN_GAIN, outDeck.gainNode.gain.value);
+        playTransitionCue(ctx, prevTheme, theme);
 
         outDeck.gainNode.gain.cancelScheduledValues(now);
         outDeck.gainNode.gain.setValueAtTime(curOutGain, now);
@@ -858,6 +1063,7 @@ export function RetroMusicPlayer({
       // Immediately fade out active Battle/Boss or exploration deck, clear scheduled voices,
       // and suspend cleanly after the fade finishes so unmuting never overlaps stale tracks!
       clearPendingSuspend();
+      clearPendingSfxDuck();
       const fadeSec = effectiveMuted ? 0.075 : 0.14;
       const curMaster = Math.max(MIN_GAIN, master.gain.value);
 
@@ -1031,6 +1237,7 @@ export function RetroMusicPlayer({
       window.clearInterval(id);
       timerRef.current = null;
       clearPendingSuspend();
+      clearPendingSfxDuck();
       document.removeEventListener('visibilitychange', onVis);
       unlockCleanupRef.current?.();
       const curCtx = ctxRef.current;
@@ -1043,6 +1250,7 @@ export function RetroMusicPlayer({
         void curCtx.close().catch(() => {});
         ctxRef.current = null;
         masterGainRef.current = null;
+        duckGainRef.current = null;
         decksRef.current = null;
       }
     };
@@ -1052,3 +1260,428 @@ export function RetroMusicPlayer({
 }
 
 export default RetroMusicPlayer;
+
+// ============================================================================
+// LIGHTWEIGHT PROCEDURAL FOLEY (Surface Footsteps & Low-HP Warning Chime)
+// Respects sfxMuted, masterVolume, host playground-mute, and document.hidden,
+// and works independently of musicMuted.
+// ============================================================================
+
+let sharedFoleyCtx: AudioContext | null = null;
+let sharedFoleyNoiseBuf: AudioBuffer | null = null;
+let foleyPlatformMuted = false;
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('playground-mute', (e: Event) => {
+    const ce = e as CustomEvent<{muted?: boolean}>;
+    if (typeof ce.detail?.muted === 'boolean') {
+      foleyPlatformMuted = ce.detail.muted;
+    }
+  });
+}
+
+function getFoleyContext(): AudioContext | null {
+  if (typeof window === 'undefined' || isDocumentHidden()) return null;
+  if (sharedFoleyCtx && sharedFoleyCtx.state !== 'closed') {
+    if (sharedFoleyCtx.state === 'suspended') {
+      void sharedFoleyCtx.resume().catch(() => {});
+    }
+    return sharedFoleyCtx.state === 'running' ? sharedFoleyCtx : null;
+  }
+  const Ctor =
+    window.AudioContext ||
+    (window as unknown as {webkitAudioContext?: typeof AudioContext})
+      .webkitAudioContext;
+  if (!Ctor) return null;
+  try {
+    const ctx = new Ctor();
+    const len = Math.floor(ctx.sampleRate * 0.12);
+    const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+    const ch = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) {
+      ch[i] = Math.random() * 2 - 1;
+    }
+    sharedFoleyCtx = ctx;
+    sharedFoleyNoiseBuf = buf;
+    if (ctx.state === 'suspended') {
+      void ctx.resume().catch(() => {});
+    }
+    return ctx.state === 'running' ? ctx : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Subtle retro surface footstep foley (grass, stone/cobble, sand, timber wood).
+ * Strictly respects sfxMuted & masterVolume (independent of musicMuted).
+ */
+export function playSurfaceFootstep(
+  surface: FootstepSurface,
+  sprinting: boolean,
+  masterVolume: number,
+  sfxMuted: boolean,
+): void {
+  if (sfxMuted || foleyPlatformMuted || masterVolume <= 0.01) return;
+  const ctx = getFoleyContext();
+  if (!ctx || !sharedFoleyNoiseBuf) return;
+
+  const now = ctx.currentTime;
+  const vol = Math.max(0.05, Math.min(1, masterVolume));
+  const jitter = 0.92 + Math.random() * 0.16;
+  const sprintBoost = sprinting ? 1.18 : 1.0;
+
+  try {
+    if (surface === 'wood') {
+      // Hollow timber plank knock
+      const osc = ctx.createOscillator();
+      const g = ctx.createGain();
+      osc.type = 'triangle';
+      const baseFreq = (sprinting ? 168 : 148) * jitter;
+      osc.frequency.setValueAtTime(baseFreq, now);
+      osc.frequency.exponentialRampToValueAtTime(baseFreq * 0.56, now + 0.055);
+      const peak = 0.075 * vol * sprintBoost;
+      g.gain.setValueAtTime(MIN_GAIN, now);
+      g.gain.linearRampToValueAtTime(peak, now + 0.004);
+      g.gain.exponentialRampToValueAtTime(MIN_GAIN, now + 0.068);
+      osc.connect(g);
+      g.connect(ctx.destination);
+      osc.onended = () => {
+        try {
+          osc.disconnect();
+          g.disconnect();
+        } catch {
+          // Ignore disconnect errors.
+        }
+      };
+      osc.start(now);
+      osc.stop(now + 0.075);
+      return;
+    }
+
+    if (surface === 'stone') {
+      // Short crisp cobble tap (high-mid noise + subtle percussive click)
+      const src = ctx.createBufferSource();
+      src.buffer = sharedFoleyNoiseBuf;
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'bandpass';
+      filter.frequency.setValueAtTime((sprinting ? 2350 : 2050) * jitter, now);
+      filter.Q.setValueAtTime(2.6, now);
+      const g = ctx.createGain();
+      const peak = 0.052 * vol * sprintBoost;
+      g.gain.setValueAtTime(MIN_GAIN, now);
+      g.gain.linearRampToValueAtTime(peak, now + 0.003);
+      g.gain.exponentialRampToValueAtTime(MIN_GAIN, now + 0.042);
+      src.connect(filter);
+      filter.connect(g);
+      g.connect(ctx.destination);
+      src.onended = () => {
+        try {
+          src.disconnect();
+          filter.disconnect();
+          g.disconnect();
+        } catch {
+          // Ignore disconnect errors.
+        }
+      };
+      src.start(now);
+      src.stop(now + 0.05);
+      return;
+    }
+
+    if (surface === 'sand') {
+      // Soft warm beach sand swish
+      const src = ctx.createBufferSource();
+      src.buffer = sharedFoleyNoiseBuf;
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'lowpass';
+      filter.frequency.setValueAtTime((sprinting ? 980 : 760) * jitter, now);
+      const g = ctx.createGain();
+      const peak = 0.044 * vol * sprintBoost;
+      g.gain.setValueAtTime(MIN_GAIN, now);
+      g.gain.linearRampToValueAtTime(peak, now + 0.012);
+      g.gain.exponentialRampToValueAtTime(MIN_GAIN, now + 0.088);
+      src.connect(filter);
+      filter.connect(g);
+      g.connect(ctx.destination);
+      src.onended = () => {
+        try {
+          src.disconnect();
+          filter.disconnect();
+          g.disconnect();
+        } catch {
+          // Ignore disconnect errors.
+        }
+      };
+      src.start(now);
+      src.stop(now + 0.095);
+      return;
+    }
+
+    // Default: grass (soft filtered leaf/turf rustle)
+    const src = ctx.createBufferSource();
+    src.buffer = sharedFoleyNoiseBuf;
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.setValueAtTime((sprinting ? 1420 : 1180) * jitter, now);
+    filter.Q.setValueAtTime(1.1, now);
+    const g = ctx.createGain();
+    const peak = 0.036 * vol * sprintBoost;
+    g.gain.setValueAtTime(MIN_GAIN, now);
+    g.gain.linearRampToValueAtTime(peak, now + 0.008);
+    g.gain.exponentialRampToValueAtTime(MIN_GAIN, now + 0.062);
+    src.connect(filter);
+    filter.connect(g);
+    g.connect(ctx.destination);
+    src.onended = () => {
+      try {
+        src.disconnect();
+        filter.disconnect();
+        g.disconnect();
+      } catch {
+        // Ignore disconnect errors.
+      }
+    };
+    src.start(now);
+    src.stop(now + 0.07);
+  } catch {
+    // Ignore transient foley scheduling errors.
+  }
+}
+
+/**
+ * Soft two-note descending retro warning chime played when the party leader drops
+ * below 25% HP. Respects sfxMuted & masterVolume.
+ */
+export function playLowHpChime(
+  masterVolume: number,
+  sfxMuted: boolean,
+): void {
+  if (sfxMuted || foleyPlatformMuted || masterVolume <= 0.01) return;
+  const ctx = getFoleyContext();
+  if (!ctx) return;
+
+  const now = ctx.currentTime + 0.01;
+  const vol = Math.max(0.05, Math.min(1, masterVolume));
+  const notes = [
+    {freq: 523.25, delay: 0, dur: 0.14}, // C5
+    {freq: 392.0, delay: 0.14, dur: 0.24}, // G4
+  ];
+
+  for (const n of notes) {
+    try {
+      const osc = ctx.createOscillator();
+      const filter = ctx.createBiquadFilter();
+      const g = ctx.createGain();
+      const at = now + n.delay;
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(n.freq, at);
+      filter.type = 'lowpass';
+      filter.frequency.setValueAtTime(1600, at);
+      g.gain.setValueAtTime(MIN_GAIN, at);
+      g.gain.linearRampToValueAtTime(0.085 * vol, at + 0.014);
+      g.gain.exponentialRampToValueAtTime(MIN_GAIN, at + n.dur);
+      osc.connect(filter);
+      filter.connect(g);
+      g.connect(ctx.destination);
+      osc.onended = () => {
+        try {
+          osc.disconnect();
+          filter.disconnect();
+          g.disconnect();
+        } catch {
+          // Ignore disconnect errors.
+        }
+      };
+      osc.start(at);
+      osc.stop(at + n.dur + 0.02);
+    } catch {
+      // Ignore transient chime errors.
+    }
+  }
+}
+
+// ============================================================================
+// RETRO UI FOLEY (Cursor Ticks, Gear Equip/Loadout, Bestiary Unlock, Bounty Claim)
+// Strictly respects sfxMuted, masterVolume, host playground-mute & document.hidden.
+// ============================================================================
+
+/** Ultra-short crisp pixel tick for cursor moves, category filters & tab switches. */
+export function playUiCursorTick(
+  masterVolume: number,
+  sfxMuted: boolean,
+): void {
+  if (sfxMuted || foleyPlatformMuted || masterVolume <= 0.01) return;
+  const ctx = getFoleyContext();
+  if (!ctx) return;
+
+  const now = ctx.currentTime;
+  const vol = Math.max(0.05, Math.min(1, masterVolume));
+  try {
+    const osc = ctx.createOscillator();
+    const g = ctx.createGain();
+    osc.type = 'square';
+    osc.frequency.setValueAtTime(980, now);
+    osc.frequency.exponentialRampToValueAtTime(1240, now + 0.028);
+    g.gain.setValueAtTime(MIN_GAIN, now);
+    g.gain.linearRampToValueAtTime(0.032 * vol, now + 0.004);
+    g.gain.exponentialRampToValueAtTime(MIN_GAIN, now + 0.034);
+    osc.connect(g);
+    g.connect(ctx.destination);
+    osc.onended = () => {
+      try {
+        osc.disconnect();
+        g.disconnect();
+      } catch {
+        // Ignore disconnect errors.
+      }
+    };
+    osc.start(now);
+    osc.stop(now + 0.04);
+  } catch {
+    // Ignore transient foley errors.
+  }
+}
+
+/** Crisp metallic clink & soft buckle snap for equipping gear or swapping loadout presets. */
+export function playEquipFoley(
+  masterVolume: number,
+  sfxMuted: boolean,
+): void {
+  if (sfxMuted || foleyPlatformMuted || masterVolume <= 0.01) return;
+  const ctx = getFoleyContext();
+  if (!ctx) return;
+
+  const now = ctx.currentTime;
+  const vol = Math.max(0.05, Math.min(1, masterVolume));
+  try {
+    const notes = [
+      {freq: 620, delay: 0, dur: 0.055, wave: 'triangle' as OscillatorType, gain: 0.08},
+      {freq: 1080, delay: 0.042, dur: 0.095, wave: 'square' as OscillatorType, gain: 0.048},
+    ];
+    for (const n of notes) {
+      const osc = ctx.createOscillator();
+      const filter = ctx.createBiquadFilter();
+      const g = ctx.createGain();
+      const at = now + n.delay;
+      osc.type = n.wave;
+      osc.frequency.setValueAtTime(n.freq, at);
+      osc.frequency.exponentialRampToValueAtTime(n.freq * 1.18, at + n.dur);
+      filter.type = 'lowpass';
+      filter.frequency.setValueAtTime(2800, at);
+      g.gain.setValueAtTime(MIN_GAIN, at);
+      g.gain.linearRampToValueAtTime(n.gain * vol, at + 0.005);
+      g.gain.exponentialRampToValueAtTime(MIN_GAIN, at + n.dur);
+      osc.connect(filter);
+      filter.connect(g);
+      g.connect(ctx.destination);
+      osc.onended = () => {
+        try {
+          osc.disconnect();
+          filter.disconnect();
+          g.disconnect();
+        } catch {
+          // Ignore disconnect errors.
+        }
+      };
+      osc.start(at);
+      osc.stop(at + n.dur + 0.015);
+    }
+  } catch {
+    // Ignore transient foley errors.
+  }
+}
+
+/** Shimmering 3-note chime played when unlocking a new Bestiary entry. */
+export function playBestiaryUnlockChime(
+  masterVolume: number,
+  sfxMuted: boolean,
+): void {
+  if (sfxMuted || foleyPlatformMuted || masterVolume <= 0.01) return;
+  const ctx = getFoleyContext();
+  if (!ctx) return;
+
+  const now = ctx.currentTime + 0.01;
+  const vol = Math.max(0.05, Math.min(1, masterVolume));
+  const notes = [
+    {freq: 587.33, delay: 0, dur: 0.1}, // D5
+    {freq: 880.0, delay: 0.075, dur: 0.12}, // A5
+    {freq: 1174.66, delay: 0.15, dur: 0.24}, // D6
+  ];
+  for (const n of notes) {
+    try {
+      const osc = ctx.createOscillator();
+      const g = ctx.createGain();
+      const at = now + n.delay;
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(n.freq, at);
+      g.gain.setValueAtTime(MIN_GAIN, at);
+      g.gain.linearRampToValueAtTime(0.07 * vol, at + 0.008);
+      g.gain.exponentialRampToValueAtTime(MIN_GAIN, at + n.dur);
+      osc.connect(g);
+      g.connect(ctx.destination);
+      osc.onended = () => {
+        try {
+          osc.disconnect();
+          g.disconnect();
+        } catch {
+          // Ignore disconnect errors.
+        }
+      };
+      osc.start(at);
+      osc.stop(at + n.dur + 0.02);
+    } catch {
+      // Ignore transient foley errors.
+    }
+  }
+}
+
+/** Celebratory 4-note guild coin fanfare played when claiming a Guild Bounty. */
+export function playBountyClaimFanfare(
+  masterVolume: number,
+  sfxMuted: boolean,
+): void {
+  if (sfxMuted || foleyPlatformMuted || masterVolume <= 0.01) return;
+  const ctx = getFoleyContext();
+  if (!ctx) return;
+
+  const now = ctx.currentTime + 0.01;
+  const vol = Math.max(0.05, Math.min(1, masterVolume));
+  const notes = [
+    {freq: 523.25, delay: 0, dur: 0.09, wave: 'square' as OscillatorType, gain: 0.045}, // C5
+    {freq: 659.25, delay: 0.08, dur: 0.09, wave: 'square' as OscillatorType, gain: 0.048}, // E5
+    {freq: 783.99, delay: 0.16, dur: 0.1, wave: 'square' as OscillatorType, gain: 0.052}, // G5
+    {freq: 1046.5, delay: 0.25, dur: 0.28, wave: 'triangle' as OscillatorType, gain: 0.088}, // C6
+  ];
+  for (const n of notes) {
+    try {
+      const osc = ctx.createOscillator();
+      const filter = ctx.createBiquadFilter();
+      const g = ctx.createGain();
+      const at = now + n.delay;
+      osc.type = n.wave;
+      osc.frequency.setValueAtTime(n.freq, at);
+      filter.type = 'lowpass';
+      filter.frequency.setValueAtTime(2400, at);
+      g.gain.setValueAtTime(MIN_GAIN, at);
+      g.gain.linearRampToValueAtTime(n.gain * vol, at + 0.008);
+      g.gain.exponentialRampToValueAtTime(MIN_GAIN, at + n.dur);
+      osc.connect(filter);
+      filter.connect(g);
+      g.connect(ctx.destination);
+      osc.onended = () => {
+        try {
+          osc.disconnect();
+          filter.disconnect();
+          g.disconnect();
+        } catch {
+          // Ignore disconnect errors.
+        }
+      };
+      osc.start(at);
+      osc.stop(at + n.dur + 0.02);
+    } catch {
+      // Ignore transient foley errors.
+    }
+  }
+}

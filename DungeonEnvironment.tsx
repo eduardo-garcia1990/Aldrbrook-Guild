@@ -16,13 +16,24 @@ import {
 import {MonsterVisual} from './MonsterVisual';
 import {getPixelWorldAssets} from './pixelSprites';
 import {PixelWater} from './PixelWater';
+import {
+  getPixelMistPuffTexture,
+  getSharedAmbientQuadGeometry,
+  getSharedUnitBoxGeometry,
+  getWarmLightPoolTexture,
+} from './worldLights';
 import type {
   DungeonGateFocusEvent,
+  DungeonHazardSpec,
   DungeonId,
-  FinalBossGateStatus,
+  DungeonOrderedPuzzleSpec,
   InteractableDef,
 } from './types';
-import {disposeTransientObjectTree, getInteractContextPrompt} from './utils';
+import {
+  disposeTransientObjectTree,
+  evaluateDungeonHazardState,
+  getInteractContextPrompt,
+} from './utils';
 
 function DungeonContextPrompt({
   name,
@@ -95,6 +106,7 @@ function DungeonGateUnlockPulse({
   event: DungeonGateFocusEvent;
   paused: boolean;
 }) {
+  const rootRef = useRef<THREE.Group>(null);
   const ringRef = useRef<THREE.Mesh>(null);
   const ringMatRef = useRef<THREE.MeshBasicMaterial>(null);
   const beamRef = useRef<THREE.Mesh>(null);
@@ -103,6 +115,14 @@ function DungeonGateUnlockPulse({
   const leftLeafRef = useRef<THREE.Group>(null);
   const rightLeafRef = useRef<THREE.Group>(null);
   const debrisRef = useRef<THREE.InstancedMesh>(null);
+  const sharedUnitBoxGeo = useMemo(() => getSharedUnitBoxGeometry(), []);
+
+  useEffect(() => {
+    const root = rootRef.current;
+    return () => {
+      disposeTransientObjectTree(root);
+    };
+  }, []);
 
   const debrisSeeds = useMemo(() => {
     const arr: Array<{
@@ -137,27 +157,35 @@ function DungeonGateUnlockPulse({
   const primaryGlow =
     event.style === 'vine'
       ? '#4ade80'
-      : event.style === 'iron'
+      : event.style === 'vault'
         ? '#fde047'
-        : '#34d399';
+        : event.style === 'iron'
+          ? '#fde047'
+          : '#34d399';
   const beamGlow =
     event.style === 'vine'
       ? '#bbf7d0'
-      : event.style === 'iron'
+      : event.style === 'vault'
         ? '#fef08a'
-        : '#a7f3d0';
+        : event.style === 'iron'
+          ? '#fef08a'
+          : '#a7f3d0';
   const leafColorA =
     event.style === 'vine'
       ? '#15803d'
-      : event.style === 'iron'
-        ? '#475569'
-        : '#334155';
+      : event.style === 'vault'
+        ? '#3b2459'
+        : event.style === 'iron'
+          ? '#475569'
+          : '#334155';
   const leafColorB =
     event.style === 'vine'
       ? '#3f6212'
-      : event.style === 'iron'
-        ? '#94a3b8'
-        : '#64748b';
+      : event.style === 'vault'
+        ? '#fde047'
+        : event.style === 'iron'
+          ? '#94a3b8'
+          : '#64748b';
 
   useFrame(() => {
     if (paused) return;
@@ -273,7 +301,7 @@ function DungeonGateUnlockPulse({
   });
 
   return (
-    <group position={[event.targetPos[0], 0, event.targetPos[1]]}>
+    <group ref={rootRef} position={[event.targetPos[0], 0, event.targetPos[1]]}>
       <pointLight
         ref={lightRef}
         position={[0, 2.4, 0.8]}
@@ -345,11 +373,10 @@ function DungeonGateUnlockPulse({
         </mesh>
       </group>
 
-      {/* Bursting pixel leaves / stone dust / emerald-gold sparkles */}
+      {/* Bursting pixel leaves / stone dust / emerald-gold sparkles (pooled unit box geometry) */}
       <instancedMesh
         ref={debrisRef}
-        args={[undefined, undefined, GATE_DEBRIS_COUNT]}>
-        <boxGeometry args={[1, 1, 1]} />
+        args={[sharedUnitBoxGeo, undefined, GATE_DEBRIS_COUNT]}>
         <meshBasicMaterial color={beamGlow} toneMapped={false} />
       </instancedMesh>
     </group>
@@ -363,15 +390,18 @@ const dLightTop = new Int32Array(DUNGEON_LIGHT_POOL);
 function DungeonTorchLights({
   torches,
   color,
+  paused = false,
 }: {
   torches: Array<[number, number, number]>;
   color: string;
+  paused?: boolean;
 }) {
   const refs = useRef<Array<THREE.PointLight | null>>(
     Array.from({length: DUNGEON_LIGHT_POOL}, () => null),
   );
 
   useFrame(({clock, camera}) => {
+    if (paused) return;
     const t = clock.getElapsedTime();
     const fx = camera.position.x;
     const fz = camera.position.z - 8;
@@ -438,18 +468,28 @@ function DungeonTorchLights({
 function DungeonTorch({
   position,
   color,
+  paused = false,
 }: {
   position: [number, number, number];
   color: string;
+  paused?: boolean;
 }) {
   const flameRef = useRef<THREE.Mesh>(null);
+  const poolMatRef = useRef<THREE.MeshBasicMaterial>(null);
+  const sharedQuadGeo = useMemo(() => getSharedAmbientQuadGeometry(), []);
+  const warmPoolTex = useMemo(() => getWarmLightPoolTexture(), []);
+  const seed = position[0] * 0.43 + position[2] * 0.61;
+
   useFrame(({clock}) => {
+    if (paused) return;
+    const t = clock.getElapsedTime();
+    const flick = 0.92 + Math.sin(t * 9 + seed) * 0.14;
     if (flameRef.current) {
-      const t = clock.getElapsedTime();
-      flameRef.current.scale.setScalar(
-        0.92 + Math.sin(t * 9 + position[0] + position[2]) * 0.14,
-      );
+      flameRef.current.scale.setScalar(flick);
       flameRef.current.rotation.y = t * 2.2;
+    }
+    if (poolMatRef.current) {
+      poolMatRef.current.opacity = 0.38 * flick;
     }
   });
   return (
@@ -472,6 +512,22 @@ function DungeonTorch({
           flatShading
         />
       </mesh>
+      {/* Pooled ground light pool beneath each dungeon brazier */}
+      <mesh
+        geometry={sharedQuadGeo}
+        position={[0, 0.035, 0]}
+        rotation={[-Math.PI / 2, 0, 0]}
+        scale={[4.8, 4.8, 1]}>
+        <meshBasicMaterial
+          ref={poolMatRef}
+          map={warmPoolTex}
+          color={color}
+          transparent
+          opacity={0.38}
+          blending={THREE.AdditiveBlending}
+          depthWrite={false}
+        />
+      </mesh>
     </group>
   );
 }
@@ -479,8 +535,87 @@ function DungeonTorch({
 const DUNGEON_MOTE_COUNT = 38;
 const dMoteDummy = new THREE.Object3D();
 
-function DungeonAmbientParticles({floorKey}: {floorKey: 'moss' | 'crypt' | 'caldera'}) {
+/**
+ * Faint drifting dust/glint pixel motes highlighting unbroken secret walls and
+ * unactivated dungeon floor switches without cluttering the floor plane.
+ */
+function GlintCueParticles({
+  color = '#fde047',
+  count = 6,
+  spread = 1.4,
+  baseY = 0.25,
+  height = 1.85,
+  offsetX = 0,
+  paused = false,
+}: {
+  color?: string;
+  count?: number;
+  spread?: number;
+  baseY?: number;
+  height?: number;
+  offsetX?: number;
+  paused?: boolean;
+}) {
   const meshRef = useRef<THREE.InstancedMesh>(null);
+  const sharedQuadGeo = useMemo(() => getSharedAmbientQuadGeometry(), []);
+  const seeds = useMemo(
+    () =>
+      Array.from({length: count}, (_, i) => ({
+        ang: (i / count) * Math.PI * 2,
+        rad: spread * (0.42 + ((i * 37) % 10) * 0.06),
+        phase: i * 1.13,
+        spd: 0.42 + (i % 3) * 0.14,
+      })),
+    [count, spread],
+  );
+
+  useFrame(({clock, camera}) => {
+    const inst = meshRef.current;
+    if (paused || !inst) return;
+    const t = clock.getElapsedTime();
+    for (let i = 0; i < seeds.length; i++) {
+      const s = seeds[i];
+      const u = (t * s.spd + s.phase) % 1;
+      const wx = offsetX + Math.cos(s.ang + t * 0.55) * s.rad;
+      const wz = Math.sin(s.ang + t * 0.55) * s.rad;
+      const wy = baseY + u * height;
+      const env = Math.sin(u * Math.PI);
+      const sz = Math.max(0.01, (0.1 + (i % 2) * 0.04) * env);
+      dMoteDummy.position.set(wx, wy, wz);
+      dMoteDummy.quaternion.copy(camera.quaternion);
+      dMoteDummy.scale.set(sz, sz, 1);
+      dMoteDummy.updateMatrix();
+      inst.setMatrixAt(i, dMoteDummy.matrix);
+    }
+    inst.instanceMatrix.needsUpdate = true;
+  });
+
+  return (
+    <instancedMesh
+      ref={meshRef}
+      args={[sharedQuadGeo, undefined, count]}
+      frustumCulled={false}>
+      <meshBasicMaterial
+        color={color}
+        toneMapped={false}
+        transparent
+        opacity={0.72}
+        side={THREE.DoubleSide}
+        depthWrite={false}
+      />
+    </instancedMesh>
+  );
+}
+
+function DungeonAmbientParticles({
+  floorKey,
+  paused = false,
+}: {
+  floorKey: 'moss' | 'crypt' | 'caldera';
+  paused?: boolean;
+}) {
+  const meshRef = useRef<THREE.InstancedMesh>(null);
+  const sharedQuadGeo = useMemo(() => getSharedAmbientQuadGeometry(), []);
   const seeds = useMemo(() => {
     const arr: Array<{ox: number; oy: number; oz: number; phase: number; speed: number; scale: number}> = [];
     for (let i = 0; i < DUNGEON_MOTE_COUNT; i++) {
@@ -493,7 +628,7 @@ function DungeonAmbientParticles({floorKey}: {floorKey: 'moss' | 'crypt' | 'cald
         oz: (h3 - 0.5) * 32,
         phase: h1 * Math.PI * 2,
         speed: 0.55 + h2 * 0.85,
-        scale: 0.065 + h3 * 0.055,
+        scale: 0.1 + h3 * 0.075,
       });
     }
     return arr;
@@ -506,7 +641,7 @@ function DungeonAmbientParticles({floorKey}: {floorKey: 'moss' | 'crypt' | 'cald
   }, [floorKey]);
 
   useFrame(({clock, camera}) => {
-    if (!meshRef.current) return;
+    if (paused || !meshRef.current) return;
     const t = clock.getElapsedTime();
     const cx = camera.position.x;
     const cz = camera.position.z - 8;
@@ -519,9 +654,10 @@ function DungeonAmbientParticles({floorKey}: {floorKey: 'moss' | 'crypt' | 'cald
           ? 0.3 + ((((s.oy + t * 1.35 * s.speed) % 4.6) + 4.6) % 4.6)
           : 0.5 + (s.oy % 3.6) + Math.sin(t * 1.3 + s.phase) * 0.32;
       const pulse = 0.7 + 0.35 * Math.sin(t * 4.5 + s.phase);
+      const sz = s.scale * pulse;
       dMoteDummy.position.set(wx, wy, wz);
-      dMoteDummy.rotation.set(0, t + s.phase, 0);
-      dMoteDummy.scale.setScalar(s.scale * pulse);
+      dMoteDummy.quaternion.copy(camera.quaternion);
+      dMoteDummy.scale.set(sz, sz, 1);
       dMoteDummy.updateMatrix();
       meshRef.current.setMatrixAt(i, dMoteDummy.matrix);
     }
@@ -529,13 +665,16 @@ function DungeonAmbientParticles({floorKey}: {floorKey: 'moss' | 'crypt' | 'cald
   });
 
   return (
-    <instancedMesh ref={meshRef} args={[undefined, undefined, DUNGEON_MOTE_COUNT]}>
-      <boxGeometry args={[1, 1, 1]} />
+    <instancedMesh
+      ref={meshRef}
+      args={[sharedQuadGeo, undefined, DUNGEON_MOTE_COUNT]}
+      frustumCulled={false}>
       <meshBasicMaterial
         color={hdrColor}
         toneMapped={false}
         transparent
         opacity={0.85}
+        side={THREE.DoubleSide}
         depthWrite={false}
       />
     </instancedMesh>
@@ -616,6 +755,7 @@ function DungeonFloorSwitch({
   def,
   activated,
   accentColor,
+  resetFlashTimestamp = 0,
   isNearby,
   showLabels,
   isTouch,
@@ -624,22 +764,76 @@ function DungeonFloorSwitch({
   def: InteractableDef;
   activated: boolean;
   accentColor: string;
+  resetFlashTimestamp?: number;
   isNearby: boolean;
   showLabels: boolean;
   isTouch: boolean;
   onSelect: (def: InteractableDef) => void;
 }) {
   const crystalRef = useRef<THREE.Mesh>(null);
+  const padMatRef = useRef<THREE.MeshStandardMaterial>(null);
+  const crystalMatRef = useRef<THREE.MeshStandardMaterial>(null);
+  const runeColor = def.switchColor;
+  const isPuzzleSwitch = Boolean(def.puzzleId && runeColor);
+
+  const padColor = isPuzzleSwitch
+    ? runeColor!
+    : activated
+      ? '#34d399'
+      : '#fde047';
+  const emissiveBase = isPuzzleSwitch
+    ? runeColor!
+    : activated
+      ? '#10b981'
+      : accentColor;
+
   useFrame(({clock}) => {
+    const t = clock.getElapsedTime();
+    const resetAge =
+      isPuzzleSwitch && resetFlashTimestamp > 0
+        ? performance.now() - resetFlashTimestamp
+        : 9999;
+    const isFlashingError = resetAge >= 0 && resetAge < 650;
+
     if (crystalRef.current) {
-      const t = clock.getElapsedTime();
-      crystalRef.current.rotation.y = t * (activated ? 0.8 : 2.4);
+      crystalRef.current.rotation.y = t * (activated ? 1.2 : 2.5);
       crystalRef.current.position.y =
-        (activated ? 0.55 : 1.15) + Math.sin(t * 3.5) * 0.1;
+        (activated ? 0.62 : 1.18) + Math.sin(t * 3.8) * 0.1;
+      crystalRef.current.position.x = isFlashingError
+        ? Math.sin(resetAge * 0.08) * 0.14
+        : 0;
+    }
+    if (padMatRef.current) {
+      if (isFlashingError) {
+        padMatRef.current.color.set('#ef4444');
+        padMatRef.current.emissive.set('#ef4444');
+        padMatRef.current.emissiveIntensity = 2.6;
+      } else {
+        padMatRef.current.color.set(padColor);
+        padMatRef.current.emissive.set(emissiveBase);
+        padMatRef.current.emissiveIntensity = isPuzzleSwitch
+          ? activated
+            ? 2.25
+            : 1.05
+          : activated
+            ? 1.4
+            : 1.9;
+      }
+    }
+    if (crystalMatRef.current) {
+      if (isFlashingError) {
+        crystalMatRef.current.color.set('#fca5a5');
+        crystalMatRef.current.emissive.set('#ef4444');
+        crystalMatRef.current.emissiveIntensity = 2.8;
+      } else {
+        crystalMatRef.current.color.set(
+          activated && isPuzzleSwitch ? '#ffffff' : padColor,
+        );
+        crystalMatRef.current.emissive.set(padColor);
+        crystalMatRef.current.emissiveIntensity = activated ? 2.3 : 1.55;
+      }
     }
   });
-
-  const padColor = activated ? '#34d399' : '#fde047';
 
   return (
     <group
@@ -655,29 +849,428 @@ function DungeonFloorSwitch({
       <mesh position={[0, activated ? 0.12 : 0.24, 0]}>
         <boxGeometry args={[1.9, 0.16, 1.9]} />
         <meshStandardMaterial
+          ref={padMatRef}
           color={padColor}
-          emissive={activated ? '#10b981' : accentColor}
-          emissiveIntensity={activated ? 1.4 : 1.9}
+          emissive={emissiveBase}
+          emissiveIntensity={activated ? 1.8 : 1.4}
+          toneMapped={!isPuzzleSwitch}
           flatShading
         />
       </mesh>
+      {isPuzzleSwitch && (
+        <mesh position={[0, 0.05, 0]} rotation={[-Math.PI / 2, 0, 0]}>
+          <ringGeometry args={[1.38, 1.66, 16]} />
+          <meshBasicMaterial
+            color={activated ? '#ffffff' : runeColor!}
+            toneMapped={false}
+            transparent
+            opacity={activated ? 0.92 : 0.55}
+            side={THREE.DoubleSide}
+          />
+        </mesh>
+      )}
       <mesh ref={crystalRef} position={[0, 1.15, 0]}>
-        <octahedronGeometry args={[0.3, 0]} />
+        <octahedronGeometry args={[0.32, 0]} />
         <meshStandardMaterial
+          ref={crystalMatRef}
           color={padColor}
           emissive={padColor}
           emissiveIntensity={1.6}
+          toneMapped={!isPuzzleSwitch}
           flatShading
         />
       </mesh>
+      {!activated && (
+        <GlintCueParticles
+          color={padColor}
+          count={6}
+          spread={1.35}
+          baseY={0.28}
+          height={1.45}
+        />
+      )}
       {showLabels && isNearby && (
-        <Html position={[0, 2.2, 0]} center zIndexRange={[10, 0]}>
+        <Html position={[0, 2.25, 0]} center zIndexRange={[10, 0]}>
           <DungeonContextPrompt
             name={def.name}
             prompt={getInteractContextPrompt(def, {isTouch, activated})}
           />
         </Html>
       )}
+    </group>
+  );
+}
+
+/**
+ * Ascending 3-Brazier Cue Pedestal (1st -> 2nd -> 3rd height + left-to-right color order)
+ * that unmistakably telegraphs the ordered floor-switch sequence to unlock a dungeon's
+ * optional Relic Vault and flashes crimson on an out-of-order reset.
+ */
+function OrderedCueBrazierGroup({
+  puzzle,
+  position,
+  activatedSwitches,
+  solved,
+  resetFlashTimestamp,
+  paused,
+}: {
+  puzzle: DungeonOrderedPuzzleSpec;
+  position: [number, number];
+  activatedSwitches: string[];
+  solved: boolean;
+  resetFlashTimestamp: number;
+  paused: boolean;
+}) {
+  const flameRefs = useRef<Array<THREE.Mesh | null>>([null, null, null]);
+  const flameMatRefs = useRef<Array<THREE.MeshStandardMaterial | null>>([
+    null,
+    null,
+    null,
+  ]);
+  const heights = [1.05, 1.5, 1.95] as const;
+
+  useFrame(({clock}) => {
+    if (paused) return;
+    const t = clock.getElapsedTime();
+    const resetAge =
+      resetFlashTimestamp > 0 ? performance.now() - resetFlashTimestamp : 9999;
+    const isResetting = resetAge >= 0 && resetAge < 650;
+
+    for (let i = 0; i < puzzle.sequence.length; i++) {
+      const mesh = flameRefs.current[i];
+      const mat = flameMatRefs.current[i];
+      const stepLit = solved || activatedSwitches.includes(puzzle.sequence[i]);
+      const baseColor = puzzle.stepColors[i] ?? '#fde047';
+      if (mesh) {
+        const sc =
+          (stepLit ? 1.24 : 0.86) + Math.sin(t * 7.2 + i * 1.4) * 0.1;
+        mesh.scale.setScalar(sc);
+        mesh.rotation.y = t * (stepLit ? 3.2 : 1.5) + i;
+      }
+      if (mat) {
+        if (isResetting) {
+          mat.color.set('#fca5a5');
+          mat.emissive.set('#ef4444');
+          mat.emissiveIntensity = 3.0;
+        } else {
+          mat.color.set(stepLit ? '#ffffff' : baseColor);
+          mat.emissive.set(baseColor);
+          mat.emissiveIntensity = stepLit ? 2.8 : 1.35;
+        }
+      }
+    }
+  });
+
+  return (
+    <group position={[position[0], 0, position[1]]}>
+      {/* Carved stone cue plinth holding all 3 ascending braziers */}
+      <mesh position={[0, 0.16, 0]} castShadow receiveShadow>
+        <boxGeometry args={[2.95, 0.32, 0.92]} />
+        <meshStandardMaterial color="#1e293b" roughness={0.9} flatShading />
+      </mesh>
+      {puzzle.sequence.map((swId, idx) => {
+        const bx = (idx - 1) * 0.95;
+        const h = heights[idx] ?? 1.4;
+        const col = puzzle.stepColors[idx] ?? '#fde047';
+        const lit = solved || activatedSwitches.includes(swId);
+        return (
+          <group key={`cue-${swId}`} position={[bx, 0, 0]}>
+            {/* Ascending stone pedestal column (1st short -> 2nd mid -> 3rd tall) */}
+            <mesh position={[0, 0.32 + h * 0.5, 0]} castShadow>
+              <cylinderGeometry args={[0.16, 0.22, h, 6]} />
+              <meshStandardMaterial
+                color={lit ? '#475569' : '#334155'}
+                roughness={0.88}
+                flatShading
+              />
+            </mesh>
+            {/* Iron brazier bowl */}
+            <mesh position={[0, 0.36 + h, 0]}>
+              <cylinderGeometry args={[0.3, 0.18, 0.2, 6]} />
+              <meshStandardMaterial
+                color="#0f172a"
+                roughness={0.85}
+                flatShading
+              />
+            </mesh>
+            {/* Glowing colored rune crystal flame */}
+            <mesh
+              ref={(el) => {
+                flameRefs.current[idx] = el;
+              }}
+              position={[0, 0.66 + h, 0]}>
+              <octahedronGeometry args={[0.28, 0]} />
+              <meshStandardMaterial
+                ref={(el) => {
+                  flameMatRefs.current[idx] = el;
+                }}
+                color={lit ? '#ffffff' : col}
+                emissive={col}
+                emissiveIntensity={lit ? 2.8 : 1.35}
+                toneMapped={false}
+                flatShading
+              />
+            </mesh>
+            {/* 1, 2, or 3 tiny luminous order pips embedded on front of each brazier plinth */}
+            {Array.from({length: idx + 1}, (_, pipIdx) => (
+              <mesh
+                key={`pip-${pipIdx}`}
+                position={[
+                  (pipIdx - idx * 0.5) * 0.18,
+                  0.17,
+                  0.48,
+                ]}>
+                <boxGeometry args={[0.1, 0.1, 0.04]} />
+                <meshBasicMaterial
+                  color={lit ? '#ffffff' : col}
+                  toneMapped={false}
+                />
+              </mesh>
+            ))}
+          </group>
+        );
+      })}
+    </group>
+  );
+}
+
+/**
+ * Telegraphed Chamber Floor Hazard:
+ * - Volcanic Caldera 'magma_vent': dormant grate -> expanding pulsing orange-gold heat ring -> active magma geyser.
+ * - Sunken Crypt 'collapsing_tile': cracked slab -> trembling tile with glowing cyan-amber cracks -> sunken dark abyss pit.
+ */
+function DungeonHazardTile({
+  hazard,
+  paused,
+}: {
+  hazard: DungeonHazardSpec;
+  paused: boolean;
+}) {
+  const warnRingRef = useRef<THREE.Mesh>(null);
+  const warnMatRef = useRef<THREE.MeshBasicMaterial>(null);
+  const geyserRef = useRef<THREE.Group>(null);
+  const coreMatRef = useRef<THREE.MeshStandardMaterial>(null);
+  const slabRef = useRef<THREE.Group>(null);
+  const pitRef = useRef<THREE.Mesh>(null);
+
+  useFrame(({clock}) => {
+    if (paused) return;
+    const t = clock.getElapsedTime();
+    const st = evaluateDungeonHazardState(hazard, t);
+
+    if (hazard.kind === 'magma_vent') {
+      if (warnRingRef.current && warnMatRef.current) {
+        if (st.phase === 'safe') {
+          warnRingRef.current.visible = false;
+        } else if (st.phase === 'windup') {
+          warnRingRef.current.visible = true;
+          const sc = 0.62 + st.phaseProgress * 0.58;
+          warnRingRef.current.scale.set(sc, sc, 1);
+          warnRingRef.current.rotation.z = t * 3.5;
+          warnMatRef.current.color.set('#fde047');
+          warnMatRef.current.opacity =
+            0.45 + 0.45 * Math.abs(Math.sin(t * 14));
+        } else {
+          warnRingRef.current.visible = true;
+          const sc = 1.05 + Math.sin(t * 18) * 0.1;
+          warnRingRef.current.scale.set(sc, sc, 1);
+          warnMatRef.current.color.set('#ff5722');
+          warnMatRef.current.opacity = 0.92;
+        }
+      }
+      if (coreMatRef.current) {
+        coreMatRef.current.emissiveIntensity =
+          st.phase === 'active'
+            ? 3.1
+            : st.phase === 'windup'
+              ? 1.1 + st.phaseProgress * 1.4
+              : 0.3;
+      }
+      if (geyserRef.current) {
+        if (st.phase === 'active') {
+          geyserRef.current.visible = true;
+          const env = Math.sin(st.phaseProgress * Math.PI);
+          const hScale = Math.max(0.25, env * 1.15);
+          const wScale = 0.88 + Math.sin(t * 24) * 0.14;
+          geyserRef.current.scale.set(wScale, hScale, wScale);
+          geyserRef.current.rotation.y = t * 5.2;
+        } else {
+          geyserRef.current.visible = false;
+        }
+      }
+    } else {
+      // Sunken Crypt 'collapsing_tile'
+      if (slabRef.current) {
+        if (st.phase === 'safe') {
+          slabRef.current.position.set(0, 0.05, 0);
+          slabRef.current.rotation.set(0, 0, 0);
+          slabRef.current.visible = true;
+        } else if (st.phase === 'windup') {
+          const jitter = (0.04 + st.phaseProgress * 0.08) * Math.sin(t * 52);
+          const jitterZ = (0.04 + st.phaseProgress * 0.07) * Math.cos(t * 46);
+          slabRef.current.position.set(
+            jitter,
+            0.05 - st.phaseProgress * 0.05,
+            jitterZ,
+          );
+          slabRef.current.rotation.set(
+            Math.sin(t * 36) * 0.05 * st.phaseProgress,
+            0,
+            Math.cos(t * 42) * 0.05 * st.phaseProgress,
+          );
+          slabRef.current.visible = true;
+        } else {
+          // Slab dropped away into the dark crypt pit during active window
+          slabRef.current.position.set(0, -0.75, 0);
+          slabRef.current.visible = false;
+        }
+      }
+      if (pitRef.current) {
+        pitRef.current.visible = st.phase === 'active';
+      }
+      if (warnRingRef.current && warnMatRef.current) {
+        if (st.phase === 'safe') {
+          warnRingRef.current.visible = false;
+        } else if (st.phase === 'windup') {
+          warnRingRef.current.visible = true;
+          warnRingRef.current.scale.setScalar(
+            0.94 + Math.sin(t * 16) * 0.05,
+          );
+          warnMatRef.current.color.set('#38bdf8');
+          warnMatRef.current.opacity =
+            0.4 + 0.5 * Math.abs(Math.sin(t * 14));
+        } else {
+          warnRingRef.current.visible = true;
+          warnRingRef.current.scale.setScalar(1.0);
+          warnMatRef.current.color.set('#f43f5e');
+          warnMatRef.current.opacity = 0.9;
+        }
+      }
+    }
+  });
+
+  if (hazard.kind === 'magma_vent') {
+    return (
+      <group position={hazard.position}>
+        {/* Iron lava vent rim embedded cleanly in dungeon floor */}
+        <mesh position={[0, 0.05, 0]} receiveShadow>
+          <cylinderGeometry args={[1.65, 1.85, 0.1, 8]} />
+          <meshStandardMaterial color="#292524" roughness={0.9} flatShading />
+        </mesh>
+        {/* Glowing magma pit core */}
+        <mesh position={[0, 0.08, 0]} rotation={[-Math.PI / 2, 0, 0]}>
+          <circleGeometry args={[1.28, 12]} />
+          <meshStandardMaterial
+            ref={coreMatRef}
+            color="#ea580c"
+            emissive="#ff5722"
+            emissiveIntensity={0.4}
+            toneMapped={false}
+          />
+        </mesh>
+        {/* Crossed dark iron vent grate bars */}
+        <mesh position={[0, 0.11, 0]}>
+          <boxGeometry args={[2.4, 0.06, 0.16]} />
+          <meshStandardMaterial color="#1c1917" roughness={0.85} />
+        </mesh>
+        <mesh position={[0, 0.11, 0]}>
+          <boxGeometry args={[0.16, 0.06, 2.4]} />
+          <meshStandardMaterial color="#1c1917" roughness={0.85} />
+        </mesh>
+        {/* Expanding pulsing telegraph warning ring */}
+        <mesh
+          ref={warnRingRef}
+          visible={false}
+          position={[0, 0.13, 0]}
+          rotation={[-Math.PI / 2, 0, 0]}>
+          <ringGeometry args={[1.55, 2.05, 20]} />
+          <meshBasicMaterial
+            ref={warnMatRef}
+            color="#fde047"
+            toneMapped={false}
+            transparent
+            opacity={0.75}
+            side={THREE.DoubleSide}
+            depthWrite={false}
+          />
+        </mesh>
+        {/* Blazing vertical magma geyser column during active eruption */}
+        <group ref={geyserRef} visible={false} position={[0, 0.1, 0]}>
+          <mesh position={[0, 1.65, 0]}>
+            <cylinderGeometry args={[0.92, 1.32, 3.3, 8]} />
+            <meshStandardMaterial
+              color="#fb923c"
+              emissive="#ff4500"
+              emissiveIntensity={2.6}
+              toneMapped={false}
+              transparent
+              opacity={0.82}
+              flatShading
+            />
+          </mesh>
+          <mesh position={[0, 1.85, 0]}>
+            <cylinderGeometry args={[0.45, 0.72, 3.6, 6]} />
+            <meshBasicMaterial color="#fef08a" toneMapped={false} />
+          </mesh>
+        </group>
+      </group>
+    );
+  }
+
+  // Sunken Crypt Collapsing Ancient Floor Tile
+  return (
+    <group position={hazard.position}>
+      {/* Recessed stone pit frame */}
+      <mesh position={[0, 0.02, 0]} receiveShadow>
+        <boxGeometry args={[4.2, 0.04, 4.2]} />
+        <meshStandardMaterial color="#1e1b2e" roughness={0.95} />
+      </mesh>
+      {/* Swirling dark abyssal recess revealed during active collapse */}
+      <mesh
+        ref={pitRef}
+        visible={false}
+        position={[0, 0.05, 0]}
+        rotation={[-Math.PI / 2, 0, 0]}>
+        <planeGeometry args={[3.7, 3.7]} />
+        <meshBasicMaterial color="#05030f" />
+      </mesh>
+      {/* Movable cracked ancient stone slab */}
+      <group ref={slabRef} position={[0, 0.05, 0]}>
+        <mesh receiveShadow>
+          <boxGeometry args={[3.65, 0.12, 3.65]} />
+          <meshStandardMaterial
+            color="#4b5270"
+            roughness={0.92}
+            flatShading
+          />
+        </mesh>
+        {/* Crisp dark X fracture fissures signaling unstable masonry */}
+        <mesh position={[0, 0.07, 0]} rotation={[0, Math.PI / 4, 0]}>
+          <boxGeometry args={[3.4, 0.02, 0.14]} />
+          <meshBasicMaterial color="#111322" />
+        </mesh>
+        <mesh position={[0, 0.07, 0]} rotation={[0, -Math.PI / 4, 0]}>
+          <boxGeometry args={[3.4, 0.02, 0.14]} />
+          <meshBasicMaterial color="#111322" />
+        </mesh>
+      </group>
+      {/* Glowing warning perimeter border during wind-up tremor & active collapse */}
+      <mesh
+        ref={warnRingRef}
+        visible={false}
+        position={[0, 0.14, 0]}
+        rotation={[-Math.PI / 2, 0, 0]}>
+        <ringGeometry args={[1.75, 2.15, 4]} />
+        <meshBasicMaterial
+          ref={warnMatRef}
+          color="#38bdf8"
+          toneMapped={false}
+          transparent
+          opacity={0.78}
+          side={THREE.DoubleSide}
+          depthWrite={false}
+        />
+      </mesh>
     </group>
   );
 }
@@ -751,6 +1344,7 @@ function DungeonHealingSpring({
   isNearby,
   showLabels,
   isTouch,
+  paused = false,
   onSelect,
 }: {
   def: InteractableDef;
@@ -758,14 +1352,30 @@ function DungeonHealingSpring({
   isNearby: boolean;
   showLabels: boolean;
   isTouch: boolean;
+  paused?: boolean;
   onSelect: (def: InteractableDef) => void;
 }) {
   const lotusRef = useRef<THREE.Mesh>(null);
-  useFrame(({clock}) => {
+  const mistRef = useRef<THREE.Mesh>(null);
+  const sharedQuadGeo = useMemo(() => getSharedAmbientQuadGeometry(), []);
+  const mistTex = useMemo(() => getPixelMistPuffTexture(), []);
+  useFrame(({clock, camera}) => {
+    if (paused) return;
+    const t = clock.getElapsedTime();
     if (lotusRef.current) {
-      const t = clock.getElapsedTime();
       lotusRef.current.position.y = 0.85 + Math.sin(t * 3.0) * 0.14;
       lotusRef.current.rotation.y = t * 1.4;
+    }
+    if (mistRef.current && !used) {
+      const u = (t * 0.35) % 1;
+      mistRef.current.position.set(
+        Math.sin(t * 0.9) * 0.45,
+        0.65 + u * 1.15,
+        Math.cos(t * 0.8) * 0.35,
+      );
+      mistRef.current.quaternion.copy(camera.quaternion);
+      const sc = 0.65 + Math.sin(u * Math.PI) * 0.65;
+      mistRef.current.scale.set(sc * 1.3, sc * 0.9, 1);
     }
   });
   const waterCol = used ? '#475569' : '#38bdf8';
@@ -805,18 +1415,30 @@ function DungeonHealingSpring({
           fogFar={92}
           pixelScale={20}
           speed={1.2}
+          paused={paused}
         />
       )}
       {!used && (
-        <mesh ref={lotusRef} position={[0, 0.85, 0]}>
-          <octahedronGeometry args={[0.32, 0]} />
-          <meshStandardMaterial
-            color="#e0f2fe"
-            emissive="#38bdf8"
-            emissiveIntensity={2.0}
-            flatShading
-          />
-        </mesh>
+        <>
+          <mesh ref={lotusRef} position={[0, 0.85, 0]}>
+            <octahedronGeometry args={[0.32, 0]} />
+            <meshStandardMaterial
+              color="#e0f2fe"
+              emissive="#38bdf8"
+              emissiveIntensity={2.0}
+              flatShading
+            />
+          </mesh>
+          <mesh ref={mistRef} geometry={sharedQuadGeo} position={[0, 0.9, 0]}>
+            <meshBasicMaterial
+              map={mistTex}
+              transparent
+              opacity={0.45}
+              side={THREE.DoubleSide}
+              depthWrite={false}
+            />
+          </mesh>
+        </>
       )}
       {showLabels && isNearby && (
         <Html position={[0, 2.25, 0]} center zIndexRange={[10, 0]}>
@@ -836,7 +1458,6 @@ function DungeonPortalProp({
   isNearby,
   showLabels,
   isTouch,
-  finalBossGateStatus,
   onSelect,
 }: {
   def: InteractableDef;
@@ -844,16 +1465,8 @@ function DungeonPortalProp({
   isNearby: boolean;
   showLabels: boolean;
   isTouch: boolean;
-  finalBossGateStatus?: FinalBossGateStatus;
   onSelect: (def: InteractableDef) => void;
 }) {
-  const portalName = finalBossGateStatus
-    ? finalBossGateStatus.unlocked
-      ? `${def.name} · Final Gate Open`
-      : finalBossGateStatus.allShrinesCleared
-        ? `${def.name} · Promote at Guild Hall`
-        : `${def.name} · Shrines ${finalBossGateStatus.clearedShrinesCount}/${finalBossGateStatus.totalShrines}`
-    : def.name;
   const ringRef = useRef<THREE.Mesh>(null);
   const coreRef = useRef<THREE.Mesh>(null);
   useFrame(({clock}) => {
@@ -897,7 +1510,7 @@ function DungeonPortalProp({
       {showLabels && isNearby && (
         <Html position={[0, 3.35, 0]} center zIndexRange={[10, 0]}>
           <DungeonContextPrompt
-            name={portalName}
+            name={def.name}
             prompt={getInteractContextPrompt(def, {isTouch})}
           />
         </Html>
@@ -911,6 +1524,7 @@ const miniBossPatrolScratch = {x: 0, z: 0, vx: 0, vz: 0};
 function RoamingMiniBossProp({
   dungeonDef,
   inter,
+  canPatrol = true,
   isNearby,
   showLabels,
   isTouch,
@@ -919,6 +1533,7 @@ function RoamingMiniBossProp({
 }: {
   dungeonDef: DungeonDef;
   inter: InteractableDef;
+  canPatrol?: boolean;
   isNearby: boolean;
   showLabels: boolean;
   isTouch: boolean;
@@ -930,27 +1545,34 @@ function RoamingMiniBossProp({
 
   useFrame(({clock}) => {
     if (paused || !grpRef.current) return;
-    getDungeonMiniBossPos(
-      dungeonDef,
-      clock.getElapsedTime(),
-      miniBossPatrolScratch,
-    );
-    const bob =
-      dungeonDef.miniBossPatrol &&
-      (Math.abs(miniBossPatrolScratch.vx) > 0.05 ||
-        Math.abs(miniBossPatrolScratch.vz) > 0.05)
-        ? Math.abs(Math.sin(clock.getElapsedTime() * 8.0)) * 0.14
-        : 0;
-    grpRef.current.position.set(
-      miniBossPatrolScratch.x,
-      bob,
-      miniBossPatrolScratch.z,
-    );
-    if (spriteFlipRef.current && Math.abs(miniBossPatrolScratch.vx) > 0.1) {
-      // MonsterVisual natively faces left (-X); mirror cleanly when patrolling right (+X)
-      spriteFlipRef.current.scale.x = miniBossPatrolScratch.vx > 0 ? -1 : 1;
+    if (canPatrol && dungeonDef.miniBossPatrol) {
+      getDungeonMiniBossPos(
+        dungeonDef,
+        clock.getElapsedTime(),
+        miniBossPatrolScratch,
+      );
+      const bob =
+        Math.abs(miniBossPatrolScratch.vx) > 0.05 ||
+        Math.abs(miniBossPatrolScratch.vz) > 0.05
+          ? Math.abs(Math.sin(clock.getElapsedTime() * 8.0)) * 0.14
+          : 0;
+      grpRef.current.position.set(
+        miniBossPatrolScratch.x,
+        bob,
+        miniBossPatrolScratch.z,
+      );
+      if (spriteFlipRef.current && Math.abs(miniBossPatrolScratch.vx) > 0.1) {
+        // MonsterVisual natively faces left (-X); mirror cleanly when patrolling right (+X)
+        spriteFlipRef.current.scale.x = miniBossPatrolScratch.vx > 0 ? -1 : 1;
+      }
     }
   });
+
+  const archetype = inter.miniBossArchetype ?? dungeonDef.miniBossArchetype;
+  const primaryColor =
+    inter.miniBossPrimaryColor ?? dungeonDef.miniBossPrimaryColor;
+  const accentColor =
+    inter.miniBossAccentColor ?? dungeonDef.miniBossAccentColor;
 
   return (
     <group
@@ -962,10 +1584,10 @@ function RoamingMiniBossProp({
       }}>
       <group ref={spriteFlipRef}>
         <MonsterVisual
-          archetype={dungeonDef.miniBossArchetype}
-          primaryColor={dungeonDef.miniBossPrimaryColor}
-          accentColor={dungeonDef.miniBossAccentColor}
-          scale={1.32}
+          archetype={archetype}
+          primaryColor={primaryColor}
+          accentColor={accentColor}
+          scale={inter.requiredVaultId ? 1.38 : 1.32}
           isTargeted={isNearby}
         />
       </group>
@@ -992,6 +1614,7 @@ export function DungeonEnvironment({
   dungeonId,
   unlockedDungeonDoors,
   activatedSwitches,
+  solvedDungeonVaults,
   openedSecretWalls,
   usedDungeonSprings,
   bossDefeated,
@@ -1002,12 +1625,13 @@ export function DungeonEnvironment({
   showTouchControls = false,
   paused = false,
   gateUnlockEvent = null,
-  finalBossGateStatus,
+  puzzleResetPulse = null,
   onSelectInteractable,
 }: {
   dungeonId: DungeonId;
   unlockedDungeonDoors: string[];
   activatedSwitches: string[];
+  solvedDungeonVaults: string[];
   openedSecretWalls: string[];
   usedDungeonSprings: string[];
   bossDefeated: boolean;
@@ -1018,7 +1642,7 @@ export function DungeonEnvironment({
   showTouchControls?: boolean;
   paused?: boolean;
   gateUnlockEvent?: DungeonGateFocusEvent | null;
-  finalBossGateStatus?: FinalBossGateStatus;
+  puzzleResetPulse?: {dungeonId: DungeonId; timestamp: number} | null;
   onSelectInteractable: (def: InteractableDef) => void;
 }) {
   const dungeonRootRef = useRef<THREE.Group>(null);
@@ -1045,7 +1669,6 @@ export function DungeonEnvironment({
         ? worldTex.dungeonCryptBump
         : worldTex.dungeonCalderaBump;
 
-  const miniBossDefeated = defeatedMiniBosses.includes(def.miniBossId);
   const sealState = getBossSealProgress(
     def,
     activatedSwitches,
@@ -1056,9 +1679,14 @@ export function DungeonEnvironment({
   const wingDoorOpen = def.wingSwitchId
     ? activatedSwitches.includes(def.wingSwitchId)
     : true;
+  const vaultDoorOpen = def.vaultDoor
+    ? solvedDungeonVaults.includes(def.vaultDoor.vaultId)
+    : true;
   const secretWallOpen = def.secretWallId
     ? openedSecretWalls.includes(def.secretWallId)
     : true;
+  const resetFlashTs =
+    puzzleResetPulse?.dungeonId === dungeonId ? puzzleResetPulse.timestamp : 0;
 
   // Precompute all wall blocks, floor tiles, chasm tiles & torch locations from def.grid
   const layout = useMemo(() => {
@@ -1140,6 +1768,13 @@ export function DungeonEnvironment({
         ? gridToWorld(def.secretWallCell[0], def.secretWallCell[1])
         : null,
     [def.secretWallCell],
+  );
+  const vaultDoorPos = useMemo(
+    () =>
+      def.vaultDoor
+        ? gridToWorld(def.vaultDoor.cell[0], def.vaultDoor.cell[1])
+        : null,
+    [def.vaultDoor],
   );
 
   // Per-seal visual crystal colors on the Boss Sanctum Gate
@@ -1243,6 +1878,7 @@ export function DungeonEnvironment({
               fogFar={92}
               pixelScale={2.8}
               speed={0.95}
+              paused={paused}
             />
             {/* Subtle stone lip frame around chasm */}
             <mesh position={[ch.x, -0.02, ch.z]} receiveShadow>
@@ -1358,19 +1994,25 @@ export function DungeonEnvironment({
       </mesh>
 
       {/* Flickering Pooled Point Lights + Visual Dungeon Braziers / Torches + Ambient Spores/Wisps/Embers */}
-      <DungeonAmbientParticles floorKey={def.floorKey} />
+      <DungeonAmbientParticles floorKey={def.floorKey} paused={paused} />
       <DungeonTorchLights
         torches={layout.torches}
         color={def.floorKey === 'caldera' ? '#ff9442' : '#ffbb66'}
+        paused={paused}
       />
       {layout.torches.map((pos, idx) => (
-        <DungeonTorch key={`dt-${idx}`} position={pos} color={def.accentGlow} />
+        <DungeonTorch
+          key={`dt-${idx}`}
+          position={pos}
+          color={def.accentGlow}
+          paused={paused}
+        />
       ))}
 
       {/* ==================================================================== */}
       {/* MULTI-SEAL BOSS SANCTUM GATE (Shows 2 or 3 glowing seal crystals!)   */}
       {/* ==================================================================== */}
-      {!bossDoorOpen ? (
+      {def.isMiniDungeon ? null : !bossDoorOpen ? (
         <RigidBody
           type="fixed"
           position={[bossDoorPos[0], 0, bossDoorPos[1]]}
@@ -1559,6 +2201,111 @@ export function DungeonEnvironment({
         </group>
       )}
 
+      {/* ==================================================================== */}
+      {/* ORDERED-SWITCH PUZZLE CUE BRAZIERS & SEALED OPTIONAL RELIC VAULT GATE */}
+      {/* ==================================================================== */}
+      {def.orderedPuzzle &&
+        def.orderedPuzzle.cuePositions.map((pos, cIdx) => (
+          <OrderedCueBrazierGroup
+            key={`cue-grp-${def.orderedPuzzle!.id}-${cIdx}`}
+            puzzle={def.orderedPuzzle!}
+            position={pos}
+            activatedSwitches={activatedSwitches}
+            solved={vaultDoorOpen}
+            resetFlashTimestamp={resetFlashTs}
+            paused={paused}
+          />
+        ))}
+
+      {def.vaultDoor && vaultDoorPos && !vaultDoorOpen && (
+        <RigidBody
+          type="fixed"
+          position={[vaultDoorPos[0], 0, vaultDoorPos[1]]}
+          colliders={false}>
+          <CuboidCollider
+            args={[S / 2 - 0.12, 2.4, 0.5]}
+            position={[0, 2.4, 0]}
+            friction={0}
+            restitution={0}
+          />
+          {/* Ornate barred Optional Relic Vault gate */}
+          <mesh position={[0, 3.65, 0]} castShadow>
+            <boxGeometry args={[S - 0.08, 0.75, 0.95]} />
+            <meshStandardMaterial
+              color="#251d3d"
+              roughness={0.85}
+              flatShading
+            />
+          </mesh>
+          {[-2.2, -1.1, 0, 1.1, 2.2].map((bx, i) => (
+            <mesh key={`vbar-${i}`} position={[bx, 1.85, 0]} castShadow>
+              <boxGeometry args={[0.24, 3.6, 0.24]} />
+              <meshStandardMaterial
+                color="#475569"
+                metalness={0.6}
+                roughness={0.35}
+              />
+            </mesh>
+          ))}
+          <mesh position={[0, 1.85, 0]}>
+            <boxGeometry args={[S - 0.25, 0.26, 0.28]} />
+            <meshStandardMaterial
+              color="#334155"
+              metalness={0.5}
+              roughness={0.4}
+            />
+          </mesh>
+          {/* 3 Colored Sequence Lock Crystals reflecting live progress (1->2->3) */}
+          {def.orderedPuzzle?.sequence.map((swId, idx) => {
+            const offset = (idx - 1) * 1.35;
+            const col = def.orderedPuzzle!.stepColors[idx] ?? '#fde047';
+            const lit = activatedSwitches.includes(swId);
+            return (
+              <mesh key={`vc-${swId}`} position={[offset, 2.25, 0.36]}>
+                <octahedronGeometry args={[0.36, 0]} />
+                <meshStandardMaterial
+                  color={lit ? '#ffffff' : col}
+                  emissive={col}
+                  emissiveIntensity={lit ? 2.8 : 0.75}
+                  toneMapped={false}
+                  flatShading
+                />
+              </mesh>
+            );
+          })}
+          {showLabels && nearbyId?.includes('vault_door') && (
+            <Html position={[0, 4.35, 0.4]} center zIndexRange={[10, 0]}>
+              <DungeonContextPrompt
+                name={def.vaultDoor.name}
+                prompt={getInteractContextPrompt(
+                  {kind: 'dungeon_vault_door'},
+                  {isTouch: showTouchControls},
+                )}
+              />
+            </Html>
+          )}
+        </RigidBody>
+      )}
+      {def.vaultDoor && vaultDoorPos && vaultDoorOpen && (
+        <group position={[vaultDoorPos[0], 0, vaultDoorPos[1]]}>
+          <mesh position={[0, 3.95, 0]}>
+            <boxGeometry args={[S + 0.1, 0.5, 1.0]} />
+            <meshStandardMaterial
+              color="#251d3d"
+              emissive={def.vaultDoor.accentColor}
+              emissiveIntensity={0.85}
+            />
+          </mesh>
+        </group>
+      )}
+
+      {/* ==================================================================== */}
+      {/* TELEGRAPHED CHAMBER HAZARDS (Magma Vents & Collapsing Ancient Tiles) */}
+      {/* ==================================================================== */}
+      {def.hazards.map((hz) => (
+        <DungeonHazardTile key={hz.id} hazard={hz} paused={paused} />
+      ))}
+
       {/* Gate Unlock Highlight Pulse & Parting Effect when a Floor Switch activates */}
       {gateUnlockEvent && gateUnlockEvent.dungeonId === dungeonId && (
         <DungeonGateUnlockPulse
@@ -1611,6 +2358,16 @@ export function DungeonEnvironment({
               flatShading
             />
           </mesh>
+          {/* Faint drifting golden dust/glint motes telegraphing unbroken secret wall */}
+          <GlintCueParticles
+            color="#fef08a"
+            count={8}
+            spread={1.15}
+            baseY={0.5}
+            height={2.6}
+            offsetX={S / 2 + 0.35}
+            paused={paused}
+          />
           {showLabels && nearbyId?.includes('secret') && (
             <Html position={[0, 4.35, 0]} center zIndexRange={[10, 0]}>
               <DungeonContextPrompt
@@ -1663,13 +2420,16 @@ export function DungeonEnvironment({
         }
 
         if (inter.kind === 'dungeon_switch' && inter.switchId) {
-          const isLit = activatedSwitches.includes(inter.switchId);
+          const isLit =
+            activatedSwitches.includes(inter.switchId) ||
+            Boolean(inter.puzzleId && vaultDoorOpen);
           return (
             <DungeonFloorSwitch
               key={inter.id}
               def={inter}
               activated={isLit}
               accentColor={def.accentGlow}
+              resetFlashTimestamp={inter.puzzleId ? resetFlashTs : 0}
               isNearby={isNearby}
               showLabels={showLabels}
               isTouch={showTouchControls}
@@ -1701,37 +2461,52 @@ export function DungeonEnvironment({
               isNearby={isNearby}
               showLabels={showLabels}
               isTouch={showTouchControls}
+              paused={paused}
               onSelect={onSelectInteractable}
             />
           );
         }
 
         if (inter.kind === 'chest') {
+          const lockedBehindVault = Boolean(
+            inter.requiredVaultId &&
+              !solvedDungeonVaults.includes(inter.requiredVaultId),
+          );
           return (
             <DungeonChest
               key={inter.id}
               def={inter}
               opened={openedChests.includes(inter.id)}
-              isNearby={isNearby}
-              showLabels={showLabels}
+              isNearby={!lockedBehindVault && isNearby}
+              showLabels={!lockedBehindVault && showLabels}
               isTouch={showTouchControls}
-              onSelect={onSelectInteractable}
+              onSelect={(dInter) => {
+                if (!lockedBehindVault) onSelectInteractable(dInter);
+              }}
             />
           );
         }
 
         if (inter.kind === 'dungeon_miniboss') {
-          if (miniBossDefeated) return null;
+          const mbId = inter.miniBossId ?? def.miniBossId;
+          if (defeatedMiniBosses.includes(mbId)) return null;
+          const lockedBehindVault = Boolean(
+            inter.requiredVaultId &&
+              !solvedDungeonVaults.includes(inter.requiredVaultId),
+          );
           return (
             <RoamingMiniBossProp
               key={inter.id}
               dungeonDef={def}
               inter={inter}
-              isNearby={isNearby}
-              showLabels={showLabels}
+              canPatrol={mbId === def.miniBossId}
+              isNearby={!lockedBehindVault && isNearby}
+              showLabels={!lockedBehindVault && showLabels}
               isTouch={showTouchControls}
               paused={paused}
-              onSelect={onSelectInteractable}
+              onSelect={(dInter) => {
+                if (!lockedBehindVault) onSelectInteractable(dInter);
+              }}
             />
           );
         }
@@ -1778,7 +2553,6 @@ export function DungeonEnvironment({
               isNearby={isNearby}
               showLabels={showLabels}
               isTouch={showTouchControls}
-              finalBossGateStatus={finalBossGateStatus}
               onSelect={onSelectInteractable}
             />
           );

@@ -2,6 +2,19 @@
 /* eslint-disable */
 import React from 'react';
 import * as THREE from 'three';
+import {
+  type BaseBodyBuild,
+  type BaseWalkDir,
+  type BaseWalkFrame,
+  buildFourToneRamp,
+  getBaseSpriteSheetAtlas,
+  pickBaseToneColumnForSkin,
+  stampRemappedBaseSheetFrame,
+} from './baseSpriteSheet';
+import {
+  buildSheetMonsterFrame,
+  MONSTER_SHEET_MAP,
+} from './monsterSpriteSheet';
 import type {ElementType, EnemyArchetype, HeroClassId} from './types';
 import {createSeededRandom} from './utils';
 
@@ -49,6 +62,7 @@ export function makePixelTexture(
   texture.generateMipmaps = false;
   texture.anisotropy = 1;
   texture.colorSpace = THREE.SRGBColorSpace;
+  texture.userData.__sharedPooled = true;
   if (repeatX !== 1 || repeatY !== 1) {
     texture.wrapS = THREE.RepeatWrapping;
     texture.wrapT = THREE.RepeatWrapping;
@@ -176,6 +190,7 @@ export function getSoftOvalShadowTexture(): THREE.CanvasTexture {
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.userData.__allowLinear = true;
+  tex.userData.__sharedPooled = true;
   tex.needsUpdate = true;
   cachedOvalShadowTex = tex;
   return tex;
@@ -370,10 +385,13 @@ function stampArt(
 }
 
 // ============================================================================
-// DETAILED 16-BIT RETRO RPG HERO SPRITES (24x32 proportions, facing RIGHT)
+// BASE.PNG-DRIVEN 16-BIT HERO SPRITES (Overworld 4-Dir Walk + Battle 3/4 Stance)
 // ============================================================================
 
+export type HeroSpriteFacing = BaseWalkDir;
+
 export interface PixelAnimSet {
+  // Battle 3/4 stance frames (derived from `base.png` Rows 6-7 + class/promotion overlays)
   idleA: THREE.CanvasTexture;
   idleB: THREE.CanvasTexture;
   walkA: THREE.CanvasTexture;
@@ -382,15 +400,171 @@ export interface PixelAnimSet {
   kneelA: THREE.CanvasTexture;
   kneelB: THREE.CanvasTexture;
   guard: THREE.CanvasTexture;
+  // Overworld directional walk cycles (derived from `base.png` Rows 0-5 + class/promotion overlays)
+  downIdle: THREE.CanvasTexture;
+  downWalkA: THREE.CanvasTexture;
+  downWalkB: THREE.CanvasTexture;
+  upIdle: THREE.CanvasTexture;
+  upWalkA: THREE.CanvasTexture;
+  upWalkB: THREE.CanvasTexture;
+  sideIdle: THREE.CanvasTexture;
+  sideWalkA: THREE.CanvasTexture;
+  sideWalkB: THREE.CanvasTexture;
   portraitUrl: string;
   actionPortraitUrl: string;
 }
 
+const MAX_HERO_CACHE_ENTRIES = 64;
 const heroCache = new Map<string, PixelAnimSet>();
 
-function drawHeroFrame(
+function disposeHeroAnimSet(set: PixelAnimSet): void {
+  const unique = new Set<THREE.CanvasTexture>([
+    set.idleA,
+    set.idleB,
+    set.walkA,
+    set.walkB,
+    set.action,
+    set.kneelA,
+    set.kneelB,
+    set.guard,
+    set.downIdle,
+    set.downWalkA,
+    set.downWalkB,
+    set.upIdle,
+    set.upWalkA,
+    set.upWalkB,
+    set.sideIdle,
+    set.sideWalkA,
+    set.sideWalkB,
+  ]);
+  unique.forEach((tex) => {
+    try {
+      tex.dispose();
+    } catch {
+      // Ignore already-disposed textures.
+    }
+  });
+}
+
+function getHeroBaseBuild(classId: HeroClassId): BaseBodyBuild {
+  return classId === 'fighter' ||
+    classId === 'paladin' ||
+    classId === 'ranger'
+    ? 'sturdy'
+    : 'slim';
+}
+
+function getHeroPaletteColors(opts: {
+  classId: HeroClassId;
+  tunic: string;
+  pants: string;
+  armorId: string | null;
+  promoted: boolean;
+}) {
+  const {classId, tunic, pants, armorId, promoted} = opts;
+  let torsoCol = tunic;
+  let legsCol = pants;
+  let bootsCol = '#7c4a21';
+
+  if (classId === 'fighter') {
+    if (promoted) {
+      // Knight: gleaming steel-slate plate with hero's tunicColor surcoat/cape accents
+      torsoCol = '#cbd5e1';
+      legsCol = '#64748b';
+      bootsCol = '#e2e8f0';
+    } else if (armorId === 'iron_plate' || armorId === 'mithril_mail') {
+      torsoCol = '#94a3b8';
+    }
+  } else if (classId === 'mage') {
+    // Archmage: rich royal-trimmed robe preserving hero's tunicColor accent
+    torsoCol = promoted ? shadeHex(tunic, 0.78) : tunic;
+    legsCol = promoted ? '#172554' : shadeHex(tunic, 0.78);
+    bootsCol = '#5c3618';
+  } else if (classId === 'cleric') {
+    torsoCol = '#f8fafc';
+    legsCol = '#e2e8f0';
+    bootsCol = promoted ? '#d9a432' : '#7c4a21';
+  } else if (classId === 'rogue') {
+    torsoCol = promoted ? '#272459' : tunic;
+    legsCol = promoted ? '#18163a' : pants;
+    bootsCol = promoted ? '#475569' : '#45240e';
+  } else if (classId === 'paladin') {
+    torsoCol = promoted ? '#f8fafc' : '#cbd5e1';
+    legsCol = promoted ? '#e2e8f0' : pants;
+    bootsCol = promoted ? '#f5c451' : '#94a3b8';
+  } else if (classId === 'ranger') {
+    torsoCol = promoted ? '#15803d' : tunic;
+    legsCol = promoted ? '#064e3b' : pants;
+    bootsCol = '#7c4a21';
+  }
+
+  return {torsoCol, legsCol, bootsCol};
+}
+
+function buildCommonHeroPal(opts: {
+  classId: HeroClassId;
+  skin: string;
+  tunic: string;
+  pants: string;
+}): Record<string, string> {
+  const {classId, skin, tunic, pants} = opts;
+  const hair = PIXEL_HAIR_COLORS[classId];
+  return {
+    k: INK,
+    s: skin,
+    S: shadeHex(skin, 1.14),
+    d: shadeHex(skin, 0.78),
+    e: PIXEL_EYE_COLORS[classId],
+    w: '#ffffff',
+    W: '#ffffff',
+    t: tunic,
+    T: shadeHex(tunic, 1.24),
+    u: shadeHex(tunic, 0.68),
+    p: pants,
+    P: shadeHex(pants, 1.18),
+    q: shadeHex(pants, 0.72),
+    h: hair,
+    H: shadeHex(hair, 1.32),
+    j: shadeHex(hair, 0.68),
+    g: '#f5c451',
+    G: '#fef08a',
+    o: '#a16207',
+    m: '#cbd5e1',
+    M: '#f8fafc',
+    n: '#64748b',
+    b: '#7c4a21',
+    B: '#b0723b',
+    v: '#45240e',
+    r: '#dc2626',
+    R: '#f87171',
+    x: '#7f1d1d',
+    c: '#2563eb',
+    C: '#60a5fa',
+    z: '#172554',
+    a: '#f8fafc',
+    A: '#e2e8f0',
+    i: '#94a3b8',
+    f: '#15803d',
+    F: '#34d399',
+    l: '#064e3b',
+    y: '#fde047',
+    Q: '#38bdf8',
+    E: '#c084fc',
+    D: '#1e1b4b',
+    N: '#312e81',
+    V: '#110c1e',
+  };
+}
+
+/**
+ * Draws a unified, high-readability 32x32 battle hero sprite directly on top of
+ * the sliced `base.png` overworld-proportioned side body (ensuring battle heroes
+ * closely match their overworld proportions, palette, and 4-tone shading!) with
+ * unmistakable base & promoted class outfits, capes, headgear, shields & weapons.
+ */
+function drawHeroBattleFrameFromBase(
   px: (x: number, y: number, color: string) => void,
-  _rect: (x: number, y: number, rw: number, rh: number, color: string) => void,
+  rect: (x: number, y: number, rw: number, rh: number, color: string) => void,
   opts: {
     classId: HeroClassId;
     skin: string;
@@ -399,804 +573,94 @@ function drawHeroFrame(
     weaponId: string | null;
     armorId: string | null;
     promoted: boolean;
-    frame:
-      | 'idleA'
-      | 'idleB'
-      | 'walkA'
-      | 'walkB'
-      | 'action'
-      | 'kneelA'
-      | 'kneelB'
-      | 'guard';
+    frame: 'idleA' | 'idleB' | 'action' | 'kneelA' | 'kneelB' | 'guard';
   },
 ) {
   const {classId, skin, tunic, pants, weaponId, armorId, promoted, frame} = opts;
+  const build = getHeroBaseBuild(classId);
+  const tone = pickBaseToneColumnForSkin(skin);
+  const {torsoCol, legsCol, bootsCol} = getHeroPaletteColors({
+    classId,
+    tunic,
+    pants,
+    armorId,
+    promoted,
+  });
+  const basePal = buildCommonHeroPal({classId, skin, tunic, pants});
 
-  const skinHi = shadeHex(skin, 1.12);
-  const skinSh = shadeHex(skin, 0.78);
-  const tunicHi = shadeHex(tunic, 1.24);
-  const tunicSh = shadeHex(tunic, 0.68);
-  const pantsHi = shadeHex(pants, 1.18);
-  const pantsSh = shadeHex(pants, 0.72);
-  const hair = PIXEL_HAIR_COLORS[classId];
-  const hairHi = shadeHex(hair, 1.32);
-  const hairSh = shadeHex(hair, 0.68);
-  const eye = PIXEL_EYE_COLORS[classId];
-
-  // Subtle breathing bob, low-HP kneeling crouch, braced guard stance, & lunge offsets inside 28x32 canvas
   const isKneel = frame === 'kneelA' || frame === 'kneelB';
   const isGuard = frame === 'guard';
+  const isAct = frame === 'action';
   const bob =
     frame === 'kneelB'
-      ? 5
-      : frame === 'kneelA'
-        ? 4
-        : frame === 'idleB' || isGuard
-          ? 1
-          : 0;
-  const ox = frame === 'action' ? 2 : isKneel || isGuard ? 0 : 1;
-  const oy = bob;
-  const sway = frame === 'walkA' || frame === 'action' ? -1 : 0;
-  const isAct = frame === 'action';
+      ? 1
+      : frame === 'idleB' || isGuard
+        ? 1
+        : 0;
+  // Compact chibi-heroic anchor inside 32x32 canvas: feet sit cleanly at y=30..31,
+  // leaving generous 10px headroom for tall Archmage hats, Knight plumes, & Templar crowns!
+  const squish = frame === 'kneelB' ? 3 : frame === 'kneelA' ? 2 : 0;
+  const ox = isAct ? 9 : isGuard ? 7 : 8;
+  const oy = 14 + bob; // 16px overworld side body occupies y=14..29 (kneel shifts upper body down)
+  const hy = oy + squish;
+  const sway = isAct ? -1 : frame === 'idleB' ? 1 : 0;
 
-  // Common 16-bit palette tokens shared across ASCII sprite layers
-  const basePal: Record<string, string> = {
-    k: INK,
-    s: skin,
-    S: skinHi,
-    d: skinSh,
-    e: eye,
-    w: '#ffffff',
-    W: '#ffffff',
-    t: tunic,
-    T: tunicHi,
-    u: tunicSh,
-    p: pants,
-    P: pantsHi,
-    q: pantsSh,
-    h: hair,
-    H: hairHi,
-    j: hairSh,
-    g: '#f5c451', // gold mid
-    G: '#fef08a', // gold hi
-    o: '#a16207', // gold shadow
-    m: '#cbd5e1', // silver/steel mid
-    M: '#f8fafc', // silver hi
-    n: '#64748b', // silver shadow
-    b: '#7c4a21', // leather/wood mid
-    B: '#b0723b', // leather/wood hi
-    v: '#45240e', // leather/wood shadow
-    r: '#dc2626', // crimson mid
-    R: '#f87171', // crimson hi
-    x: '#7f1d1d', // crimson shadow
-    c: '#2563eb', // royal blue mid
-    C: '#60a5fa', // royal blue hi
-    z: '#172554', // navy shadow
-    a: '#f8fafc', // ivory white hi
-    A: '#e2e8f0', // ivory white mid
-    i: '#94a3b8', // ivory white shadow
-    f: '#15803d', // forest green mid
-    F: '#34d399', // emerald hi
-    l: '#064e3b', // forest shadow
-    y: '#fde047', // bright glowing yellow
-    Q: '#38bdf8', // arcane cyan
-    E: '#c084fc', // shadow purple
-    D: '#1e1b4b', // dark shinobi indigo
-    N: '#312e81', // shinobi mid indigo
-    V: '#110c1e', // deep mage face shadow
-  };
+  // Choose the exact `base.png` overworld side walk/stand frame for authentic proportion match:
+  // - idleA/idleB -> side stand (frame 1)
+  // - action -> forward stride lunge (frame 0)
+  // - guard / kneel -> braced wide stance (frame 2)
+  const owFrame: BaseWalkFrame = isAct ? 0 : isGuard || isKneel ? 2 : 1;
 
-  // Helper for standard tapered humanoid legs & shaped RPG boots (y = 22..31)
-  const drawArticulatedLegs = (
-    legMid: string,
-    legSh: string,
-    bootMid: string,
-    bootHi: string,
-    bootSh: string,
-  ) => {
-    const lp: Record<string, string> = {
-      k: INK,
-      L: legMid,
-      l: legSh,
-      b: bootMid,
-      B: bootHi,
-      v: bootSh,
-    };
-    const rows = isKneel
-      ? [
-          '...................',
-          '...................',
-          '....kLLkk..kLLk....',
-          '...kllLLk..kLLk....',
-          '..kBbkllk..kBbbk...',
-          '..kbbvkkk..kbbvk...',
-          '..kkkkkkk..kkkkk...',
-          '...................',
-        ]
-      : isGuard
-        ? [
-            '....kLLk...kLLk....',
-            '....kllk...kLLk....',
-            '...kllk.....kLLk...',
-            '...kBbk.....kBbk...',
-            '..kBbbk.....kBbbk..',
-            '..kbbvk.....kbbvk..',
-            '..kkkkk.....kkkkk..',
-            '...................',
-          ]
-        : frame === 'walkA'
-          ? [
-              '.....kLLk..kLLk....',
-              '....kLLk....kLLk...',
-              '...kllk......kLLk..',
-              '...kBbk......kBbk..',
-              '..kBbbk......kBbbk.',
-              '..kbbvk.......kbbvk',
-              '..kkkk........kkkkk',
-              '...................',
-            ]
-          : frame === 'walkB'
-            ? [
-                '......kLLkkLLk.....',
-                '......kllkkLLk.....',
-                '.......kllkLLk.....',
-                '......kBbk.kBbk....',
-                '......kBbbkkBbbk...',
-                '......kbbvk.kbbvk..',
-                '......kkkk..kkkk...',
-                '...................',
-              ]
-            : frame === 'action'
-              ? [
-                  '....kLLk...kLLk....',
-                  '...kLLk.....kLLk...',
-                  '..kllk.......kLLk..',
-                  '..kBbk.......kBbk..',
-                  '.kBbbk.......kBbbk.',
-                  '.kbbvk........kbbvk',
-                  '.kkkk.........kkkkk',
-                  '...................',
-                ]
-              : [
-                  '.....kLLk.kLLk.....',
-                  '.....kllk.kLLk.....',
-                  '.....kllk.kLLk.....',
-                  '.....kBbk.kBbk.....',
-                  '....kBbbk.kBbbk....',
-                  '....kbbvk.kbbvk....',
-                  '....kkkk..kkkkk....',
-                  '...................',
-                ];
-    stampArt(px, 2 + ox, 24, rows, lp);
-  };
-
-  // Helper for flowing full-length robe skirt hem (Mage / Archmage / Cleric / High Priest)
-  const drawFlowingRobeHem = (
-    robeMid: string,
-    robeHi: string,
-    robeSh: string,
-    trimCol: string,
-    trimStyle: 'band' | 'triangles' | 'gold',
-  ) => {
-    const rp: Record<string, string> = {
-      k: INK,
-      r: robeMid,
-      R: robeHi,
-      s: robeSh,
-      t: trimCol,
-      g: '#f5c451',
-      G: '#fef08a',
-      b: '#5c3618',
-    };
-    const stride = frame === 'walkA' ? 1 : frame === 'walkB' ? -1 : 0;
-    const rows = isKneel
-      ? trimStyle === 'triangles'
-        ? [
-            '...................',
-            '...................',
-            '....kRRRRrrsssk....',
-            '...kRRtrrrtrsssk...',
-            '..kRtttrrtttrsssk..',
-            '..ktttrrtttrttssk..',
-            '..kkkkkkkkkkkkkkk..',
-            '...................',
-          ]
-        : trimStyle === 'gold'
-          ? [
-              '...................',
-              '...................',
-              '....kRRRggrsssk....',
-              '...kRRrrGgrrsssk...',
-              '..kRRrrrGgrrrsssk..',
-              '..kGGGGgGggGGGGsk..',
-              '..kkkkkkkkkkkkkkk..',
-              '...................',
-            ]
-          : [
-              '...................',
-              '...................',
-              '....kRRRRrrsssk....',
-              '...kRRrrrrrrsssk...',
-              '..kRRrrrrrrrrsssk..',
-              '..kttttttttttttsk..',
-              '..kkkkkkkkkkkkkkk..',
-              '...................',
-            ]
-      : trimStyle === 'triangles'
-        ? [
-            '.....kRRRRrrssk....',
-            '....kRRRrrrrsssk...',
-            '....kRRtrrrtrssk...',
-            '...kRtttrrtttrssk..',
-            '...ktttrrtttrttsk..',
-            '...kkkkkkkkkkkkkk..',
-            '....kbbk....kbbk...',
-            '....kkkk....kkkk...',
-          ]
-        : trimStyle === 'gold'
-          ? [
-              '.....kRRRggrssk....',
-              '....kRRRrGgrsssk...',
-              '....kRRrrGgrrssk...',
-              '...kRRrrrGgrrrssk..',
-              '...kGGGGgGggGGGGk..',
-              '...kkkkkkkkkkkkkk..',
-              '....kbbk....kbbk...',
-              '....kkkk....kkkk...',
-            ]
-          : [
-              '.....kRRRRrrssk....',
-              '....kRRRrrrrsssk...',
-              '....kRRrrrrrrssk...',
-              '...kRRrrrrrrrrssk..',
-              '...kttttttttttttk..',
-              '...kkkkkkkkkkkkkk..',
-              '....kbbk....kbbk...',
-              '....kkkk....kkkk...',
-            ];
-    stampArt(
-      px,
-      1 + ox + (stride === 1 ? -1 : 0),
-      23,
-      rows,
-      rp,
-    );
-  };
-
-  // Helper for crisp rounded 16-bit side-profile face (non-Mage classes)
-  const drawHeroFace = (x0: number, y0: number, palOverride?: Record<string, string>) => {
-    const fp = palOverride ? {...basePal, ...palOverride} : basePal;
-    stampArt(
-      px,
-      x0,
-      y0,
-      [
-        '..kkkkkk..',
-        '.kSSSSssk.',
-        '.kSSsSswk.',
-        '.kSssskek.',
-        '.kSssssek.',
-        '..kdssssk.',
-        '...kkkkk..',
-      ],
-      fp,
-    );
-  };
-
-  // ==========================================================================
-  // 1. FIGHTER -> KNIGHT
-  // ==========================================================================
-  if (classId === 'fighter') {
-    if (!promoted) {
-      // --- FIGHTER: Crimson tunic, silver pauldrons, spiky hair, sword ---
-      drawArticulatedLegs(pants, pantsSh, '#7c4a21', '#b0723b', '#45240e');
-      // Back arm
-      stampArt(px, 6 + ox, 16 + oy, ['ksk', 'kdk', 'kkk'], basePal);
-      // Crimson tunic torso + gleaming silver pauldrons + leather belt
+  // =========================================================================
+  // 1. REAR CAPE / MANTLE / QUIVER / OFF-HAND BLADE (Behind Hero Silhouette)
+  // =========================================================================
+  if (promoted) {
+    if (classId === 'fighter') {
+      // Knight: billowing crimson-and-gold shoulder cape
       stampArt(
         px,
-        5 + ox,
-        14 + oy,
+        ox - 6 + sway,
+        hy + 7,
         [
-          '..kMMk..kMMk.',
-          '.kMmmkTTkMmmk',
-          '.kmnkTTTTkmnk',
-          '..kkTTTTttkk.',
-          '...kTTttttk..',
-          '...kbbGbbbk..',
-          '...kttuuutk..',
-          '...kttttttk..',
-          '....kkkkkk...',
-        ],
-        basePal,
-      );
-      // Rounded face + iconic spiky hair (no helm!)
-      drawHeroFace(6 + ox, 7 + oy);
-      stampArt(
-        px,
-        4 + ox,
-        2 + oy,
-        [
-          '....kk..kk...',
-          '...kHHkkHHk..',
-          '..kHHHhHHhhk.',
-          '.kHHhhhhhhhk.',
-          '..khhHHhhhHk.',
-          '..kjjhhhh..k.',
-          '...kjjh......',
-        ],
-        basePal,
-      );
-      // Front gauntlet & crisp steel sword (vertical ready vs horizontal battle slash)
-      const bladeMid =
-        weaponId === 'silver_fang'
-          ? '#38bdf8'
-          : weaponId === 'iron_blade'
-            ? '#e2e8f0'
-            : '#cbd5e1';
-      const swPal = {...basePal, W: '#ffffff', B: bladeMid};
-      if (isAct) {
-        stampArt(
-          px,
-          12 + ox,
-          14 + oy,
-          [
-            '....kk........',
-            '...kGk........',
-            'kskkGkkkkkkkk.',
-            'kdkkGWBBBBBBWk',
-            '...kGknnnnnnkk',
-            '...kGk........',
-            '....kk........',
-          ],
-          swPal,
-        );
-      } else {
-        stampArt(
-          px,
-          14 + ox,
-          7 + oy,
-          [
-            '...k..',
-            '..kWk.',
-            '..kBk.',
-            '..kWk.',
-            '..kBk.',
-            '..kBk.',
-            '..kBk.',
-            '..kBk.',
-            '.kGGgk',
-            'kskGkk',
-            'kdkb..',
-            '.kkk..',
-          ],
-          swPal,
-        );
-      }
-    } else {
-      // --- KNIGHT (Promoted): Blue-and-silver 3-tone plate armor, flowing red cape, broadsword ---
-      // Flowing crimson royal cape billowing behind (3-tone R/r/x folds)
-      stampArt(
-        px,
-        1 + ox + sway,
-        14 + oy,
-        [
-          '....kkkk..',
-          '...kRRrk..',
+          '....kkkkk.',
+          '...kRRrrk.',
           '..kRRrrrk.',
-          '.kRRrrrrk.',
-          '.kRrrrrxk.',
-          'kRrrrrxxk.',
-          'krrrxxxxk.',
-          'krrxxxxxk.',
+          '.kRRrrrxk.',
+          'kRRrrrxxk.',
+          'kRrrrxxxk.',
           'kggxxxxxk.',
           '.kGGggxxk.',
           '..kkkkkkk.',
         ],
         basePal,
       );
-      // Blue-and-silver armored legs & sabatons
-      drawArticulatedLegs('#2563eb', '#172554', '#cbd5e1', '#f8fafc', '#64748b');
-      // Gleaming 3-tone blue-and-silver plate torso (C/c/z & M/m/n) + royal pauldrons
+    } else if (classId === 'mage') {
+      // Archmage: ornate layered midnight-and-gold arcane mantle
       stampArt(
         px,
-        5 + ox,
-        14 + oy,
+        ox - 5 + sway,
+        hy + 7,
         [
-          '.kMMmk..kMMmk',
-          'kMMmmkCCkMMmnk',
-          'kmmnkCCcckmnnk',
-          '.kkkCMMMmckkk.',
-          '...kCcMmnzk...',
-          '...kmmGGnok...',
-          '...kcczzczk...',
-          '...kMmccmnk...',
-          '....kkkkkk....',
-        ],
-        basePal,
-      );
-      // Rounded face + gleaming 3-tone silver-blue knight crest & flowing crimson plume
-      drawHeroFace(6 + ox, 7 + oy);
-      stampArt(
-        px,
-        4 + ox,
-        1 + oy,
-        [
-          '...kkkk......',
-          '..kRRrxk.....',
-          '.kRRrrkkMMk..',
-          '..krxkMMMmmk.',
-          '..kkMMCCcmnk.',
-          '...kMMgGomnk.',
-          '...kmnk..knk.',
-        ],
-        basePal,
-      );
-      // Broadsword (wide gleaming steel-and-gold blade!)
-      const bsPal = {...basePal, W: '#ffffff', B: '#e0f2fe', Q: '#38bdf8'};
-      if (isAct) {
-        stampArt(
-          px,
-          12 + ox,
-          13 + oy,
-          [
-            '...kk.........',
-            '..kGGk........',
-            '.kGGkkkkkkkkk.',
-            'kMkGWBBBBBBWWk',
-            'knkGWQQQQQWWk.',
-            '..kGGkkkkkkkk.',
-            '...kk.........',
-          ],
-          bsPal,
-        );
-      } else {
-        stampArt(
-          px,
-          14 + ox,
-          5 + oy,
-          [
-            '...kk..',
-            '..kWWk.',
-            '..kWBk.',
-            '..kQBk.',
-            '..kWBk.',
-            '..kQBk.',
-            '..kWBk.',
-            '..kQBk.',
-            '..kWBk.',
-            '.kGGGGk',
-            'kMkGGkk',
-            'knkbbk.',
-            '.kkkk..',
-          ],
-          bsPal,
-        );
-      }
-    }
-    return;
-  }
-
-  // ==========================================================================
-  // 2. MAGE -> ARCHMAGE
-  // ==========================================================================
-  if (classId === 'mage') {
-    if (!promoted) {
-      // --- MAGE: Royal-blue robe, wide pointed wizard hat, shadowed face w/ glowing yellow eyes ---
-      drawFlowingRobeHem(tunic, tunicHi, tunicSh, '#f5c451', 'band');
-      // Royal-blue robe torso + gold belt sash
-      stampArt(
-        px,
-        5 + ox,
-        15 + oy,
-        [
-          '...kTTTTk....',
-          '..kTTttttk...',
-          '..kTTtttttk..',
-          '..kTttttttk..',
-          '..kggGGGGgk..',
-          '..ktttuuuuk..',
-          '..kttttuuuk..',
-          '...kkkkkkk...',
-        ],
-        basePal,
-      );
-      // Shadowed face with glowing yellow eyes
-      stampArt(
-        px,
-        6 + ox,
-        8 + oy,
-        [
-          '..kkkkkk..',
-          '.kVVVVVVk.',
-          '.kVVyVywk.',
-          '.kVVyVyyk.',
-          '.kVVVVVVk.',
-          '..kkkkkk..',
-        ],
-        basePal,
-      );
-      // Classic wide-brimmed pointed wizard hat (3-tone T/t/u folds & gold band)
-      stampArt(
-        px,
-        2 + ox,
-        1 + oy,
-        [
-          '....kkk........',
-          '...kTTuk.......',
-          '..kTTttuk......',
-          '...kTTttuk.....',
-          '....kTTttuk....',
-          '...kTTTtttuuk..',
-          '..kTGGggggook..',
-          'kkTTTTttttuuukk',
-          'ktttttuuuuuuuuk',
-          '.kkkkkkkkkkkkk.',
-        ],
-        basePal,
-      );
-      // Wooden mage rod / staff (raises forward on action)
-      const orbCol =
-        weaponId === 'star_scepter'
-          ? '#c084fc'
-          : weaponId === 'oak_staff'
-            ? '#4ade80'
-            : '#38bdf8';
-      const stPal = {...basePal, O: orbCol};
-      if (isAct) {
-        stampArt(
-          px,
-          13 + ox,
-          11 + oy,
-          [
-            '.....kkk..',
-            '....kWOk..',
-            '....kOOk..',
-            '....kkkk..',
-            '...kBbk...',
-            '..kBbk....',
-            'kskbk.....',
-            'kdkb......',
-          ],
-          stPal,
-        );
-      } else {
-        stampArt(
-          px,
-          15 + ox,
-          11 + oy,
-          [
-            '.kkk.',
-            'kWOk.',
-            'kOOk.',
-            '.kBk.',
-            '.kbk.',
-            'kskbk',
-            '.kbk.',
-            '.kvk.',
-            '.kbk.',
-            '.kvk.',
-            '.kbk.',
-            '.kvk.',
-            '..k..',
-          ],
-          stPal,
-        );
-      }
-    } else {
-      // --- ARCHMAGE (Promoted): Ornate navy-and-gold robe, taller pointed hat, glowing crystal staff ---
-      // Ornate 3-tone navy-and-gold mantle flowing behind (C/c/z + G/g/o)
-      stampArt(
-        px,
-        2 + ox + sway,
-        14 + oy,
-        [
-          '...kkkk..',
+          '...kkkkk.',
           '..kGGcck.',
           '.kGcczzk.',
-          '.kcczzzk.',
-          'kCczzzzk.',
+          'kCcczzzk.',
           'kczGGzzk.',
           'kGGggozk.',
           '.kkkkkkk.',
         ],
         basePal,
       );
-      drawFlowingRobeHem('#1e3a8a', '#2563eb', '#131d42', '#f5c451', 'gold');
-      // Ornate 3-tone navy-and-gold trimmed robe torso
+    } else if (classId === 'cleric') {
+      // High Priest: flowing white-and-gold ceremonial mantle
       stampArt(
         px,
-        5 + ox,
-        14 + oy,
+        ox - 5 + sway,
+        hy + 7,
         [
-          '..kGGggGGk...',
-          '.kGccGGczok..',
-          '.kcczGGzzzk..',
-          '..kczGGzzk...',
-          '..kGGGggok...',
-          '..kccGGzzk...',
-          '..kczGGzzk...',
-          '...kkkkkk....',
-        ],
-        basePal,
-      );
-      // Shadowed face with radiant golden eyes
-      stampArt(
-        px,
-        6 + ox,
-        9 + oy,
-        [
-          '..kkkkkk..',
-          '.kVVVVVVk.',
-          '.kVVwVwyk.',
-          '.kVVyVyyk.',
-          '.kVVVVVVk.',
-          '..kkkkkk..',
-        ],
-        basePal,
-      );
-      // Taller ornate pointed Archmage hat with 3-tone navy-blue shading, gold filigree & star
-      stampArt(
-        px,
-        2 + ox,
-        0 + oy,
-        [
-          '....kkk........',
-          '...kGcck.......',
-          '..kCcGczk......',
-          '...kCcczzk.....',
-          '....kCcQzzk....',
-          '...kCcGGGozk...',
-          '..kCcczzzzzzk..',
-          '.kGGGGggggoook.',
-          'kkCCcczzzzzzzkk',
-          'kGGGGgggggoooGk',
-          '.kkkkkkkkkkkkk.',
-        ],
-        basePal,
-      );
-      // Tall glowing crystal staff!
-      const crPal = {...basePal, W: '#ffffff', Q: '#38bdf8', C: '#a5f3fc'};
-      if (isAct) {
-        stampArt(
-          px,
-          13 + ox,
-          7 + oy,
-          [
-            '....kWk...',
-            '...kWCWk..',
-            '..kWQWQk..',
-            '...kQWk...',
-            '...kGGk...',
-            '..kGgk....',
-            '.kGgk.....',
-            'kskgk.....',
-            'kdkk......',
-          ],
-          crPal,
-        );
-      } else {
-        stampArt(
-          px,
-          15 + ox,
-          6 + oy,
-          [
-            '..kWk..',
-            '.kWCWk.',
-            'kWQWQWk',
-            '.kQMQk.',
-            '..kGk..',
-            '.kGGgk.',
-            '..kgk..',
-            'kskgk..',
-            '..kgk..',
-            '..kok..',
-            '..kgk..',
-            '..kok..',
-            '..kgk..',
-            '..kok..',
-            '...k...',
-          ],
-          crPal,
-        );
-      }
-    }
-    return;
-  }
-
-  // ==========================================================================
-  // 3. CLERIC -> HIGH PRIEST
-  // ==========================================================================
-  if (classId === 'cleric') {
-    if (!promoted) {
-      // --- CLERIC: White robe with iconic red triangular trim & soft white hood ---
-      drawFlowingRobeHem('#f8fafc', '#ffffff', '#cbd5e1', '#dc2626', 'triangles');
-      // White robe torso with red triangular collar trim
-      stampArt(
-        px,
-        5 + ox,
-        15 + oy,
-        [
-          '..karrarrk...',
-          '..kaaaAAak...',
-          '..kAAAaaik...',
-          '..kAAAaaik...',
-          '..krrRRrrk...',
-          '..kAAAaaik...',
-          '..kAAaaaik...',
-          '...kkkkkk....',
-        ],
-        basePal,
-      );
-      // Gentle face framed inside a 3-tone shaded white hood (a/A/i) with red triangular trim
-      drawHeroFace(6 + ox, 7 + oy);
-      stampArt(
-        px,
-        4 + ox,
-        4 + oy,
-        [
-          '...kkkkkkk...',
-          '..kaaaAAAAk..',
-          '.kaaAAiiAArk.',
-          '.kaAi....krk.',
-          '.kAAi.....k..',
-          '.kAiik.......',
-          '.kAir........',
-          '..kk.........',
-        ],
-        basePal,
-      );
-      // Cleric wooden/silver staff
-      if (isAct) {
-        stampArt(
-          px,
-          13 + ox,
-          11 + oy,
-          [
-            '....kGk...',
-            '...kGwGk..',
-            '....kGk...',
-            '...kBbk...',
-            '..kBbk....',
-            'kskbk.....',
-            'kdkk......',
-          ],
-          basePal,
-        );
-      } else {
-        stampArt(
-          px,
-          15 + ox,
-          11 + oy,
-          [
-            '.kGk.',
-            'kGwGk',
-            '.kGk.',
-            '.kBk.',
-            '.kbk.',
-            'kskbk',
-            '.kbk.',
-            '.kvk.',
-            '.kbk.',
-            '.kvk.',
-            '.kbk.',
-            '..k..',
-          ],
-          basePal,
-        );
-      }
-    } else {
-      // --- HIGH PRIEST (Promoted): White-and-gold ceremonial vestments, ornate circlet, radiant staff ---
-      // Flowing white-and-gold ceremonial mantle behind
-      stampArt(
-        px,
-        2 + ox + sway,
-        14 + oy,
-        [
-          '...kkkk..',
+          '...kkkkk.',
           '..kAAaak.',
           '.kAAaaik.',
-          '.kAaaGGk.',
           'kAaaGGik.',
           'kAAaGGik.',
           'kGGgggik.',
@@ -1204,74 +668,575 @@ function drawHeroFrame(
         ],
         basePal,
       );
-      drawFlowingRobeHem('#f8fafc', '#ffffff', '#cbd5e1', '#f5c451', 'gold');
-      // White-and-gold ceremonial vestments with crimson-gold stole
+    } else if (classId === 'rogue') {
+      // Assassin: whipping crimson scarf/capelet + reverse off-hand curved blade
       stampArt(
         px,
-        5 + ox,
-        14 + oy,
+        ox - 7 + sway,
+        hy + 5,
         [
-          '..kGGaaGGk...',
-          '.kGaGGraGGk..',
-          '.kAAaGrAAik..',
-          '..kAaGrAik...',
-          '..kGGGGGGk...',
-          '..kAAGrAik...',
-          '..kAAGrAik...',
-          '...kkkkkk....',
+          '....kkkkkk',
+          '..kkRRrrrk',
+          '.kRRrrxxxk',
+          'kRRrxxk.kk',
+          'krrxk.....',
+          '.kk.......',
         ],
         basePal,
       );
-      // Hood lowered: flowing golden hair + ornate golden circlet with sapphire gem
-      drawHeroFace(6 + ox, 7 + oy);
+      // Off-hand reverse shadow blade visible behind hip
       stampArt(
         px,
-        4 + ox,
-        3 + oy,
+        ox - 5,
+        hy + 10,
         [
-          '....kkkk.....',
-          '...kGQQGk....',
-          '..kGGGGGGk...',
-          '.kHHhHHhhhk..',
-          '.kHHh....hkk.',
-          '.khhj........',
-          '..kjj........',
-          '..kj.........',
+          '...kk..',
+          '..kWWk.',
+          '.kEBBk.',
+          'kWEEk..',
+          '.kkk...',
+        ],
+        {...basePal, W: '#ffffff', B: '#e879f9'},
+      );
+    } else if (classId === 'paladin') {
+      // Templar: royal-blue & gold shoulder cape
+      stampArt(
+        px,
+        ox - 6 + sway,
+        hy + 7,
+        [
+          '...kkkkk.',
+          '..kGGCCk.',
+          '.kGCCCcck',
+          'kCCCcczzk',
+          'kCcczzzzk',
+          'kGGggzzzk',
+          '.kkkkkkkk',
         ],
         basePal,
       );
-      // Radiant golden staff blazing with holy light!
-      if (isAct) {
-        stampArt(
-          px,
-          13 + ox,
-          7 + oy,
-          [
-            '....kWk...',
-            '...kWGWk..',
-            '..kWGyGWk.',
-            '...kWGWk..',
-            '...kGGk...',
-            '..kGgk....',
-            'kskgk.....',
-            'kdkk......',
-          ],
-          basePal,
-        );
-      } else {
-        stampArt(
-          px,
-          15 + ox,
-          6 + oy,
-          [
+    } else if (classId === 'ranger') {
+      // Marksman: billowing hooded emerald cloak
+      stampArt(
+        px,
+        ox - 6 + sway,
+        hy + 6,
+        [
+          '....kkkkk.',
+          '...kFFffk.',
+          '..kFFfffk.',
+          '.kFFffllk.',
+          'kFffflllk.',
+          'kfffllllk.',
+          'kGGgglllk.',
+          '.kkkkkkkk.',
+        ],
+        basePal,
+      );
+    }
+  } else {
+    if (classId === 'ranger') {
+      // Base Ranger: leather quiver with white feathered arrows slung on back
+      stampArt(
+        px,
+        ox - 2,
+        hy + 4,
+        [
+          'kWk..',
+          'kWkk.',
+          '.kBbk',
+          '..kbk',
+          '..kvk',
+          '...kk',
+        ],
+        basePal,
+      );
+    } else if (classId === 'rogue') {
+      // Base Rogue: fluttering headband & neck-scarf tails
+      stampArt(
+        px,
+        ox - 4 + sway,
+        hy + 2,
+        [
+          '...kk..',
+          '..kTTkk',
+          '.kTtkk.',
+          'kttk...',
+        ],
+        basePal,
+      );
+    }
+  }
+
+  // =========================================================================
+  // 2. STAMP PALETTE-REMAPPED `base.png` SIDE BODY (Exact Overworld Match!)
+  // =========================================================================
+  const headRamp =
+    classId === 'mage'
+      ? {hi: '#1e1b4b', light: '#181438', mid: '#120e29', shade: '#0b081a'}
+      : buildFourToneRamp(skin);
+  stampRemappedBaseSheetFrame(px, {
+    frameSpec: {
+      kind: 'overworld',
+      build,
+      dir: 'side',
+      frame: owFrame,
+      tone,
+    },
+    destX: ox,
+    destY: oy,
+    outlineColor: INK,
+    headRamp,
+    torsoRamp: buildFourToneRamp(torsoCol),
+    legsRamp: buildFourToneRamp(legsCol),
+    bootsRamp: buildFourToneRamp(bootsCol),
+    eyeColor: classId === 'mage' ? '#fde047' : '#ffffff',
+    squishBottomRows: squish,
+  });
+
+  // Ground sturdy 2px RPG boots cleanly to y=29..30 on both idle and kneel
+  if (!isKneel) {
+    const bootHi = shadeHex(bootsCol, 1.18);
+    const bootDark = shadeHex(bootsCol, 0.72);
+    const lx = isAct ? ox + 2 : ox + 4;
+    const rx = isAct ? ox + 10 : ox + 8;
+    rect(lx, 28, 4, 3, INK);
+    rect(lx + 1, 29, 2, 1, bootHi);
+    rect(rx, 28, 4, 3, INK);
+    rect(rx + 1, 29, 2, 1, bootDark);
+  }
+
+  // =========================================================================
+  // 3. CLASS & PROMOTION TORSO / ROBE / ARMOR / BELT / TABARD DETAILS
+  // =========================================================================
+  if (classId === 'fighter') {
+    if (!promoted) {
+      // Base Fighter: tunic + distinct steel pauldrons + diagonal leather belt strap
+      rect(ox + 2, hy + 7, 4, 3, INK);
+      rect(ox + 3, hy + 8, 2, 1, '#e2e8f0');
+      rect(ox + 9, hy + 7, 4, 3, INK);
+      rect(ox + 10, hy + 8, 2, 1, '#f8fafc');
+      // Leather cross-strap & gold belt buckle
+      px(ox + 5, hy + 9, '#7c4a21');
+      px(ox + 6, hy + 10, '#7c4a21');
+      rect(ox + 4, hy + 11, 8, 2, '#45240e');
+      rect(ox + 7, hy + 11, 2, 2, '#f5c451');
+    } else {
+      // Promoted Knight: gleaming steel breastplate + hero tunicColor surcoat sash + heavy pauldrons
+      rect(ox + 1, hy + 7, 5, 4, INK);
+      rect(ox + 2, hy + 8, 3, 2, '#f8fafc');
+      px(ox + 2, hy + 8, '#ffffff');
+      rect(ox + 9, hy + 7, 5, 4, INK);
+      rect(ox + 10, hy + 8, 3, 2, '#cbd5e1');
+      px(ox + 10, hy + 8, '#fde047');
+      // Hero's tunicColor royal surcoat accent across chest & waist
+      rect(ox + 5, hy + 9, 5, 5, tunic);
+      rect(ox + 6, hy + 10, 3, 2, shadeHex(tunic, 1.24));
+      rect(ox + 4, hy + 11, 8, 2, '#f5c451');
+      px(ox + 7, hy + 11, '#ffffff');
+    }
+  } else if (classId === 'mage') {
+    // Flowing full-length robe hem (Base: gold band; Archmage: layered gold filigree trim)
+    const hemY = isKneel ? hy + 12 : hy + 12;
+    const hemH = isKneel ? 4 : 5;
+    rect(ox + 2, hemY, 11, hemH, INK);
+    rect(ox + 3, hemY, 9, hemH - 1, torsoCol);
+    rect(ox + 3, hemY, 4, Math.max(1, hemH - 2), shadeHex(torsoCol, 1.2));
+    if (promoted) {
+      // Archmage layered gold trim + central arcane gold stole
+      rect(ox + 6, hy + 8, 3, hemH + 3, '#f5c451');
+      px(ox + 7, hy + 9, '#fef08a');
+      rect(ox + 3, hemY + hemH - 2, 9, 1, '#fde047');
+      // Gold shoulder mantle clasp
+      rect(ox + 3, hy + 8, 9, 2, '#f5c451');
+      px(ox + 7, hy + 8, '#38bdf8');
+    } else {
+      rect(ox + 3, hy + 11, 9, 1, '#f5c451');
+      rect(ox + 3, hemY + hemH - 2, 9, 1, '#f5c451');
+    }
+    // Glowing golden eyes inside shadowed mage face
+    rect(ox + 9, hy + 4, 2, 2, '#fde047');
+    px(ox + 10, hy + 4, '#ffffff');
+  } else if (classId === 'cleric') {
+    // Flowing ivory vestment skirt
+    const hemH = isKneel ? 4 : 5;
+    rect(ox + 2, hy + 12, 11, hemH, INK);
+    rect(ox + 3, hy + 12, 9, hemH - 1, '#f8fafc');
+    rect(ox + 8, hy + 12, 4, hemH - 1, '#cbd5e1');
+    if (!promoted) {
+      // Base Cleric: unmistakable crimson triangular hem & collar trim + tunicColor sash
+      rect(ox + 3, hy + 8, 9, 1, '#dc2626');
+      rect(ox + 3, hy + 11, 9, 1, tunic);
+      px(ox + 4, hy + 12 + hemH - 2, '#dc2626');
+      px(ox + 7, hy + 12 + hemH - 2, '#dc2626');
+      px(ox + 10, hy + 12 + hemH - 2, '#dc2626');
+      rect(ox + 3, hy + 12 + hemH - 1, 9, 1, '#b91c1c');
+    } else {
+      // Promoted High Priest: gold filigree stole, crimson-gold vestments & radiant hem
+      rect(ox + 3, hy + 8, 9, 2, '#f5c451');
+      rect(ox + 6, hy + 8, 3, hemH + 3, '#dc2626');
+      rect(ox + 7, hy + 9, 1, hemH + 1, '#fde047');
+      rect(ox + 3, hy + 12 + hemH - 2, 9, 1, '#fde047');
+    }
+  } else if (classId === 'rogue') {
+    if (!promoted) {
+      // Base Rogue: agile tunic/vest + dark leather belt + neck scarf
+      rect(ox + 4, hy + 8, 7, 1, shadeHex(tunic, 1.28));
+      rect(ox + 4, hy + 11, 8, 2, '#45240e');
+      px(ox + 7, hy + 11, '#f5c451');
+      px(ox + 9, hy + 11, '#cbd5e1');
+    } else {
+      // Promoted Assassin: crimson scarf collar, dark shinobi face mask & segmented armor
+      rect(ox + 3, hy + 7, 9, 2, '#dc2626');
+      rect(ox + 4, hy + 7, 5, 1, '#f87171');
+      // Masked lower face + glowing violet assassin eye
+      rect(ox + 6, hy + 5, 6, 2, '#1e1b4b');
+      px(ox + 10, hy + 4, '#e879f9');
+      // Silver bracer & tunicColor sash
+      rect(ox + 4, hy + 11, 8, 2, tunic);
+      px(ox + 7, hy + 11, '#fde047');
+    }
+  } else if (classId === 'paladin') {
+    if (!promoted) {
+      // Base Paladin: gleaming steel shoulder pauldrons + hero tunicColor tabard & gold cross
+      rect(ox + 2, hy + 7, 4, 3, INK);
+      rect(ox + 3, hy + 8, 2, 1, '#f8fafc');
+      rect(ox + 9, hy + 7, 4, 3, INK);
+      rect(ox + 10, hy + 8, 2, 1, '#e2e8f0');
+      rect(ox + 5, hy + 9, 5, 6, tunic);
+      rect(ox + 7, hy + 10, 1, 4, '#fde047');
+      rect(ox + 6, hy + 11, 3, 1, '#fde047');
+    } else {
+      // Promoted Templar: gilded white-and-gold holy plate pauldrons + holy tabard
+      rect(ox + 1, hy + 7, 5, 4, INK);
+      rect(ox + 2, hy + 8, 3, 2, '#fde047');
+      px(ox + 2, hy + 8, '#ffffff');
+      rect(ox + 9, hy + 7, 5, 4, INK);
+      rect(ox + 10, hy + 8, 3, 2, '#f5c451');
+      rect(ox + 5, hy + 9, 5, 6, '#f8fafc');
+      rect(ox + 7, hy + 9, 1, 5, '#f5c451');
+      rect(ox + 5, hy + 11, 5, 1, '#f5c451');
+      px(ox + 7, hy + 11, '#38bdf8');
+    }
+  } else {
+    // Ranger -> Marksman
+    if (!promoted) {
+      // Base Ranger: tunic + diagonal leather quiver strap & belt
+      px(ox + 5, hy + 8, '#7c4a21');
+      px(ox + 6, hy + 9, '#b0723b');
+      px(ox + 7, hy + 10, '#7c4a21');
+      rect(ox + 4, hy + 11, 8, 2, '#45240e');
+      rect(ox + 7, hy + 11, 2, 1, '#f5c451');
+    } else {
+      // Promoted Marksman: reinforced studded leather cuirass + emerald cloak shoulder clasps
+      rect(ox + 2, hy + 7, 10, 3, INK);
+      rect(ox + 3, hy + 8, 8, 1, '#34d399');
+      rect(ox + 6, hy + 8, 2, 1, '#fde047');
+      rect(ox + 4, hy + 10, 7, 3, '#7c4a21');
+      px(ox + 5, hy + 10, '#b0723b');
+      px(ox + 8, hy + 10, '#f5c451');
+      rect(ox + 4, hy + 12, 8, 1, '#f5c451');
+    }
+  }
+
+  // =========================================================================
+  // 4. HEADGEAR / HAIR / HELM / HAT / HOOD (Anchored to `base.png` Head)
+  // =========================================================================
+  if (classId === 'fighter') {
+    if (!promoted) {
+      // Spiky heroic fighter hair
+      stampArt(
+        px,
+        ox + 1,
+        hy - 4,
+        [
+          '...kk..kk...',
+          '..kHHkkHHk..',
+          '.kHHHhHHhhk.',
+          '.kHHhhhhhhk.',
+          '..kjjh..kkk.',
+        ],
+        basePal,
+      );
+    } else {
+      // Knight: gleaming steel-and-gold crested helm with flowing crimson plume
+      stampArt(
+        px,
+        ox - 1,
+        hy - 6,
+        [
+          '..kkkk.......',
+          '.kRRrxk......',
+          'kRRrrkkMMk...',
+          '.krxkMMMmmk..',
+          '..kkMMCCcmnk.',
+          '...kMMgGomnk.',
+          '...kmnk..kkk.',
+        ],
+        basePal,
+      );
+    }
+  } else if (classId === 'mage') {
+    if (!promoted) {
+      // Base Mage: classic wide-brimmed pointed wizard hat
+      stampArt(
+        px,
+        ox - 1,
+        hy - 6,
+        [
+          '....kkk........',
+          '...kTTuk.......',
+          '..kTTttuk......',
+          '...kTTttuk.....',
+          '..kTTTtttuuk...',
+          '.kTGGggggook...',
+          'kkTTTTttttuuukk',
+          '.kkkkkkkkkkkkk.',
+        ],
+        basePal,
+      );
+    } else {
+      // Promoted Archmage: taller ornate gold-filigree & star wizard hat!
+      stampArt(
+        px,
+        ox - 1,
+        hy - 8,
+        [
+          '....kkk........',
+          '...kGcck.......',
+          '..kCcGczk......',
+          '...kCcQzzk.....',
+          '..kCcGGGozk....',
+          '.kCcczzzzzzk...',
+          '.kGGGGggggoook.',
+          'kkCCcczzzzzzzkk',
+          'kGGGGgggggoooGk',
+          '.kkkkkkkkkkkkk.',
+        ],
+        basePal,
+      );
+    }
+  } else if (classId === 'cleric') {
+    if (!promoted) {
+      // Base Cleric: soft white hood/cowl with crimson edge wrapping head & nape
+      stampArt(
+        px,
+        ox + 1,
+        hy - 2,
+        [
+          '..kkkkkkkk..',
+          '.kaaaAAAAak.',
+          'kaaAAiiAArk.',
+          'kaAi....krk.',
+          'kAAi.....kk.',
+          'kAir........',
+        ],
+        basePal,
+      );
+    } else {
+      // Promoted High Priest: ornate golden mitre/circlet crown with sapphire gem & flowing hair
+      stampArt(
+        px,
+        ox + 1,
+        hy - 4,
+        [
+          '...kkkk.....',
+          '..kGQQGk....',
+          '.kGGGGGGk...',
+          'kHHhHHhhhk..',
+          'kHHh....hkk.',
+          'khhj........',
+        ],
+        basePal,
+      );
+    }
+  } else if (classId === 'rogue') {
+    if (!promoted) {
+      // Base Rogue: swept dark hair + colored headband
+      stampArt(
+        px,
+        ox + 2,
+        hy - 2,
+        [
+          '..kkkkkk...',
+          '.kHHhhjjk..',
+          '.kTTTtttuk.',
+          '.khjk...kk.',
+        ],
+        basePal,
+      );
+    } else {
+      // Promoted Assassin: sleek hooded shinobi cowl with silver-gold forehead plate
+      stampArt(
+        px,
+        ox + 1,
+        hy - 3,
+        [
+          '..kkkkkkkk..',
+          '.kEENNDDNNk.',
+          'kEENNDDNNDk.',
+          'kNDkMmGGnok.',
+          'kDk.....kkk.',
+        ],
+        basePal,
+      );
+    }
+  } else if (classId === 'paladin') {
+    if (!promoted) {
+      // Base Paladin: noble hair + silver steel browband
+      stampArt(
+        px,
+        ox + 2,
+        hy - 2,
+        [
+          '..kkkkkk...',
+          '.kHHhhjjk..',
+          '.kMMMmmnnk.',
+          '.khjk...kk.',
+        ],
+        basePal,
+      );
+    } else {
+      // Promoted Templar: gleaming winged golden crown-helm
+      stampArt(
+        px,
+        ox + 1,
+        hy - 5,
+        [
+          '.kW.....Wk..',
+          'kWGkGgkGWk..',
+          '.kGGGGgook..',
+          '.kHHhhjjhk..',
+          '..khjk..kk..',
+        ],
+        basePal,
+      );
+    }
+  } else {
+    // Ranger -> Marksman
+    if (!promoted) {
+      // Base Ranger: classic feathered ranger cap
+      stampArt(
+        px,
+        ox,
+        hy - 4,
+        [
+          '..kRk........',
+          '.kRGk.kkkk...',
+          '..kGkTTTtuk..',
+          '..kTTTtttuuk.',
+          '...kHjk..kkk.',
+        ],
+        basePal,
+      );
+    } else {
+      // Promoted Marksman: deep emerald ranger hood with gold trim
+      stampArt(
+        px,
+        ox + 1,
+        hy - 3,
+        [
+          '..kkkkkkkk..',
+          '.kFFFffflfk.',
+          'kFFffllGGfk.',
+          'kFFl....kfk.',
+          'kfll.....kk.',
+        ],
+        basePal,
+      );
+    }
+  }
+
+  // =========================================================================
+  // 5. HELD CLASS WEAPON & SHIELD (Prominent, Crisp, Unclipped Inside 32x32)
+  // =========================================================================
+  const weaponDropY = isKneel ? 2 : 0;
+  if (classId === 'fighter') {
+    const bladeMid = promoted
+      ? '#e0f2fe'
+      : weaponId === 'silver_fang'
+        ? '#38bdf8'
+        : '#cbd5e1';
+    const swPal = {...basePal, W: '#ffffff', B: bladeMid};
+    if (isAct) {
+      stampArt(
+        px,
+        ox + 10,
+        hy + 6,
+        promoted
+          ? [
+              '...kk..........',
+              '..kGGk.........',
+              '.kGGkkkkkkkkkk.',
+              'kMkGWBBBBBBBWWk',
+              'knkGWQQQQQQWWk.',
+              '..kGGkkkkkkkkk.',
+              '...kk..........',
+            ]
+          : [
+              '...kk........',
+              '..kGk........',
+              'kkGkkkkkkkk..',
+              'kGGWBBBBBBWk.',
+              '..kGknnnnnkk.',
+              '...kk........',
+            ],
+        swPal,
+      );
+    } else {
+      stampArt(
+        px,
+        ox + 13,
+        hy - (promoted ? 3 : 1) + weaponDropY,
+        promoted
+          ? [
+              '..kk..',
+              '.kWWk.',
+              '.kWBk.',
+              '.kQBk.',
+              '.kWBk.',
+              '.kQBk.',
+              '.kWBk.',
+              '.kQBk.',
+              '.kWBk.',
+              'kGGGGk',
+              '.kGGk.',
+              '.kbbk.',
+            ]
+          : [
+              '..k..',
+              '.kWk.',
+              '.kBk.',
+              '.kWk.',
+              '.kBk.',
+              '.kBk.',
+              '.kBk.',
+              'kGGgk',
+              '.kbk.',
+            ],
+        swPal,
+      );
+    }
+  } else if (classId === 'mage') {
+    const orbCol = promoted
+      ? '#38bdf8'
+      : weaponId === 'star_scepter'
+        ? '#c084fc'
+        : weaponId === 'oak_staff'
+          ? '#4ade80'
+          : '#38bdf8';
+    const stPal = {...basePal, O: orbCol, C: '#bae6fd'};
+    stampArt(
+      px,
+      ox + (isAct ? 13 : 14),
+      hy - (promoted ? 2 : 0) + weaponDropY,
+      promoted
+        ? [
             '..kWk..',
-            '.kWGWk.',
-            'kWGyGWk',
-            '.kWGWk.',
-            '..kGk..',
-            '.kGggk.',
-            '..kgk..',
-            'kskgk..',
+            '.kWCWk.',
+            'kWOWOWk',
+            '.kQOk..',
+            '.kGGk..',
             '..kgk..',
             '..kok..',
             '..kgk..',
@@ -1279,611 +1244,402 @@ function drawHeroFrame(
             '..kgk..',
             '..kok..',
             '...k...',
-          ],
-          basePal,
-        );
-      }
-    }
-    return;
-  }
-
-  // ==========================================================================
-  // 4. ROGUE -> ASSASSIN
-  // ==========================================================================
-  if (classId === 'rogue') {
-    if (!promoted) {
-      // --- ROGUE: Sleek dark-blue/purple tunic, headband w/ tails, steel dagger ---
-      // Headband ribbons fluttering behind
-      stampArt(
-        px,
-        2 + ox + sway,
-        7 + oy,
-        [
-          '..kk..',
-          '.kttkk',
-          'ktk.k.',
-          '.k....',
-        ],
-        basePal,
-      );
-      drawArticulatedLegs('#1e1b4b', '#0f172a', '#45240e', '#7c4a21', '#271408');
-      // Sleek dark-blue/purple tunic + angled belt
-      stampArt(
-        px,
-        5 + ox,
-        15 + oy,
-        [
-          '...kTTTTk....',
-          '..kTTttttk...',
-          '..kTttbbtk...',
-          '..kttbbttk...',
-          '..kbbGGbbk...',
-          '..kttuuutk...',
-          '...kttttk....',
-          '....kkkk.....',
-        ],
-        basePal,
-      );
-      // Rounded face + 3-tone swept dark hair (H/h/j) + headband (T/t/u)
-      drawHeroFace(6 + ox, 7 + oy);
-      stampArt(
-        px,
-        5 + ox,
-        4 + oy,
-        [
-          '..kkkkkk...',
-          '.kHHhhjjk..',
-          '.kTTTtttuk.',
-          '.khjk...kk.',
-          '.kjk.......',
-        ],
-        basePal,
-      );
-      // Curved steel dagger held forward
-      const dgPal = {...basePal, W: '#ffffff', B: weaponId === 'silver_fang' ? '#38bdf8' : '#e2e8f0'};
-      if (isAct) {
-        stampArt(
-          px,
-          13 + ox,
-          15 + oy,
-          [
-            '....kkk...',
-            'kskkGWBWk.',
-            'kdkkGknkk.',
-            '....kk....',
-          ],
-          dgPal,
-        );
-      } else {
-        stampArt(
-          px,
-          14 + ox,
-          12 + oy,
-          [
-            '..kk..',
-            '.kWk..',
-            '.kBk..',
-            '.kBk..',
-            'kGGgk.',
-            'kskbk.',
-            'kdkk..',
-          ],
-          dgPal,
-        );
-      }
-    } else {
-      // --- ASSASSIN (Promoted): Dark shinobi armor, flowing scarf, twin curved blades ---
-      // Long dramatic crimson scarf whipping behind + back reverse curved blade!
-      stampArt(
-        px,
-        0 + ox + sway,
-        12 + oy,
-        [
-          '....kkkkk..',
-          '..kkRRrrrk.',
-          '.kRRrrxxxk.',
-          'kRRrxxk.kk.',
-          'krrxk......',
-          '.kk........',
-        ],
-        basePal,
-      );
-      // Off-hand reverse curved blade behind hip/arm
-      stampArt(
-        px,
-        1 + ox,
-        17 + oy,
-        [
-          '...kk...',
-          '..kWWk..',
-          '.kEBBk..',
-          'kWEEk...',
-          '.kkk....',
-        ],
-        {...basePal, W: '#ffffff', B: '#e2e8f0'},
-      );
-      // Dark shinobi armored legs & shin guards
-      drawArticulatedLegs('#1e1b4b', '#0f172a', '#312e81', '#64748b', '#0f172a');
-      // Dark shinobi 3-tone segmented armor (E/N/D) + 3-tone crimson scarf collar (R/r/x) + silver guards
-      stampArt(
-        px,
-        5 + ox,
-        14 + oy,
-        [
-          '..kRRrrxxk...',
-          '.kMNkENkmnk..',
-          '.kmnkNDkmnk..',
-          '..kkENDDkk...',
-          '...kNmMDk....',
-          '...kRrGxk....',
-          '...kNNDDk....',
-          '....kkkk.....',
-        ],
-        basePal,
-      );
-      // Masked shinobi face with sharp glowing violet eyes & 3-tone shaded cowl
-      stampArt(
-        px,
-        6 + ox,
-        7 + oy,
-        [
-          '..kkkkkk..',
-          '.kENNNDDk.',
-          '.kENsSswk.',
-          '.kDNsskek.',
-          '.kDRrrrsk.',
-          '..krrxxk..',
-          '...kkkk...',
-        ],
-        basePal,
-      );
-      stampArt(
-        px,
-        5 + ox,
-        4 + oy,
-        [
-          '..kkkkkk...',
-          '.kEENNDDk..',
-          '.kMmGGnok..',
-          '.kNDk..kk..',
-        ],
-        basePal,
-      );
-      // Twin curved blades flashing forward!
-      const twPal = {...basePal, W: '#ffffff', B: '#e879f9', Q: '#f5d0fe'};
-      if (isAct) {
-        stampArt(
-          px,
-          12 + ox,
-          12 + oy,
-          [
-            '.....kkk...',
-            '....kWQQk..',
-            '...kWBBk...',
-            'kskkGkk....',
-            'kdkkGkkkk..',
-            '...kWBBBBk.',
-            '....kQWWk..',
-            '.....kkk...',
-          ],
-          twPal,
-        );
-      } else {
-        stampArt(
-          px,
-          14 + ox,
-          10 + oy,
-          [
-            '...kk..',
-            '..kWWk.',
-            '..kQBk.',
-            '.kWBk..',
-            '.kQBk..',
-            'kGGgk..',
-            'kskbk..',
-            'kdkk...',
-          ],
-          twPal,
-        );
-      }
-    }
-    return;
-  }
-
-  // ==========================================================================
-  // 5. PALADIN -> TEMPLAR
-  // ==========================================================================
-  if (classId === 'paladin') {
-    if (!promoted) {
-      // --- PALADIN: Steel armor, royal-blue tabard, steel sword, kite shield ---
-      drawArticulatedLegs('#94a3b8', '#475569', '#cbd5e1', '#f8fafc', '#64748b');
-      // Steel plate torso with royal-blue tabard & gold emblem
-      stampArt(
-        px,
-        5 + ox,
-        14 + oy,
-        [
-          '.kMMmk..kMMmk',
-          'kMMmmkTTkMMmmk',
-          'kmmnkTTTTkmmnk',
-          '.kkkTTGGTTkkk.',
-          '...kTTGGTTk...',
-          '...kmmGGmmk...',
-          '...kttuuutk...',
-          '...kttGGutk...',
-          '....kkkkkk....',
-        ],
-        basePal,
-      );
-      // Noble face + 3-tone blonde hair (H/h/j) & shaded silver browband (M/m/n)
-      drawHeroFace(6 + ox, 7 + oy);
-      stampArt(
-        px,
-        5 + ox,
-        4 + oy,
-        [
-          '..kkkkkk...',
-          '.kHHhhjjk..',
-          '.kMMMmmnnk.',
-          '.khjk...kk.',
-          '.kjj.......',
-        ],
-        basePal,
-      );
-      // Steel sword raised behind/forward + prominent kite shield on front arm
-      if (isAct) {
-        stampArt(
-          px,
-          13 + ox,
-          13 + oy,
-          [
-            '...kGk.......',
-            '..kGGkkkkkkk.',
-            'kMkGMWMMMMMWk',
-            'knkGGknnnnnkk',
-            '...kGk.......',
-          ],
-          basePal,
-        );
-      } else {
-        stampArt(
-          px,
-          15 + ox,
-          8 + oy,
-          [
+          ]
+        : [
+            '.kkk.',
+            'kWOk.',
+            'kOOk.',
+            '.kGk.',
+            '.kbk.',
+            '.kvk.',
+            '.kbk.',
+            '.kvk.',
+            '.kbk.',
             '..k..',
-            '.kMk.',
-            '.kWk.',
-            '.kMk.',
-            '.kMk.',
-            '.kMk.',
-            'kGGgk',
-            '.kGk.',
           ],
-          basePal,
-        );
-      }
-      // Classic steel-and-blue Kite Shield
-      stampArt(
-        px,
-        11 + ox,
-        16 + oy,
-        [
-          'kkkkkk.',
-          'kMMMMk.',
-          'kMTTMk.',
-          'kMTGMk.',
-          'kMTTMk.',
-          '.kMTk..',
-          '..kk...',
-        ],
-        basePal,
-      );
-    } else {
-      // --- TEMPLAR (Promoted): Gilded white-and-gold holy plate, shoulder cape, winged shield ---
-      // Flowing royal-blue & gold shoulder cape
-      stampArt(
-        px,
-        1 + ox + sway,
-        14 + oy,
-        [
-          '...kkkkk..',
-          '..kGGCCk..',
-          '.kGCCCcck.',
-          '.kCCCcczk.',
-          'kCCcczzzk.',
-          'kCcczzzzk.',
-          'kggzzzzzk.',
-          'kGGggzzzk.',
-          '.kkkkkkkk.',
-        ],
-        basePal,
-      );
-      // White-and-gold holy greaves
-      drawArticulatedLegs('#f8fafc', '#94a3b8', '#f5c451', '#fef08a', '#a16207');
-      // Gilded white-and-gold holy plate torso
-      stampArt(
-        px,
-        5 + ox,
-        14 + oy,
-        [
-          '.kGGgk..kGGgk',
-          'kGGaakAAkGGaak',
-          'kgAAkAGGAkAAgk',
-          '.kkkAAGAAkkk..',
-          '...kAAGAAk....',
-          '...kGGGGGGk...',
-          '...kAAggAAk...',
-          '...kGGaaGGk...',
-          '....kkkkkk....',
-        ],
-        basePal,
-      );
-      // Rounded face + golden winged brow-crown & 3-tone sunlit hair (H/h/j)
-      drawHeroFace(6 + ox, 7 + oy);
-      stampArt(
-        px,
-        4 + ox,
-        2 + oy,
-        [
-          '..kW....Wk...',
-          '.kWGkGgkGWk..',
-          '..kGGGgook...',
-          '..kHHhhjjk...',
-          '..khjk..kk...',
-        ],
-        {...basePal, W: '#ffffff'},
-      );
-      // Radiant holy blade
-      if (isAct) {
-        stampArt(
-          px,
-          13 + ox,
-          12 + oy,
-          [
-            '...kGk........',
-            '..kGGkkkkkkkk.',
-            'kGkGWWGGGGGGWk',
-            'kokGWWyyyyyWWk',
-            '..kGGkkkkkkkk.',
-            '...kGk........',
-          ],
-          {...basePal, W: '#ffffff'},
-        );
-      } else {
-        stampArt(
-          px,
-          16 + ox,
-          6 + oy,
-          [
-            '..k..',
-            '.kWk.',
-            '.kGk.',
-            '.kWk.',
-            '.kGk.',
-            '.kWk.',
-            '.kGk.',
-            'kGGGk',
-            '.kGk.',
-          ],
-          {...basePal, W: '#ffffff'},
-        );
-      }
-      // Ornate Winged Shield!
-      stampArt(
-        px,
-        10 + ox,
-        15 + oy,
-        [
-          'kWk....kWk',
-          'kWGkkkkGWk',
-          '.kGGMMGGk.',
-          '.kGMQGMGk.',
-          '.kGMMMMGk.',
-          '..kGQQGk..',
-          '...kGGk...',
-          '....kk....',
-        ],
-        {...basePal, W: '#ffffff'},
-      );
-    }
-    return;
-  }
-
-  // ==========================================================================
-  // 6. RANGER -> MARKSMAN
-  // ==========================================================================
-  if (!promoted) {
-    // --- RANGER: Forest-green tunic, feathered cap, quiver, wooden bow ---
-    // Leather quiver & feathered arrows slung on back
-    stampArt(
-      px,
-      4 + ox,
-      11 + oy,
-      [
-        'kWk..',
-        'kWkk.',
-        '.kBbk',
-        '..kbk',
-        '..kvk',
-        '...kk',
-      ],
-      {...basePal, W: '#ffffff'},
+      stPal,
     );
-    drawArticulatedLegs(pants, pantsSh, '#7c4a21', '#b0723b', '#45240e');
-    // Forest-green tunic with diagonal leather quiver strap & belt
+  } else if (classId === 'cleric') {
     stampArt(
       px,
-      5 + ox,
-      15 + oy,
-      [
-        '...kTTTTk....',
-        '..kTbbtttk...',
-        '..kTTbbttk...',
-        '..kTttbbtk...',
-        '..kbbGGbbk...',
-        '..kttuuutk...',
-        '...kttttk....',
-        '....kkkk.....',
-      ],
+      ox + (isAct ? 13 : 14),
+      hy - (promoted ? 2 : 0) + weaponDropY,
+      promoted
+        ? [
+            '..kWk..',
+            '.kWGWk.',
+            'kWGyGWk',
+            '.kWGWk.',
+            '.kGGk..',
+            '..kgk..',
+            '..kok..',
+            '..kgk..',
+            '..kok..',
+            '..kgk..',
+            '...k...',
+          ]
+        : [
+            '.kGk.',
+            'kGwGk',
+            '.kGk.',
+            '.kBk.',
+            '.kbk.',
+            '.kvk.',
+            '.kbk.',
+            '.kvk.',
+            '..k..',
+          ],
       basePal,
     );
-    // Rounded face + 3-tone feathered ranger cap (T/t/u) & 3-tone hair (H/h/j)
-    drawHeroFace(6 + ox, 7 + oy);
-    stampArt(
-      px,
-      3 + ox,
-      2 + oy,
-      [
-        '..kRk........',
-        '.kRGk........',
-        '..kGk.kkkk...',
-        '...kkTTTtuk..',
-        '..kTTTtttuuk.',
-        '..ktttuuuuuk.',
-        '...kHjk..kkk.',
-      ],
-      basePal,
-    );
-    // Curved wooden bow (draws arrow taut on action!)
+  } else if (classId === 'rogue') {
+    const dgPal = {
+      ...basePal,
+      W: '#ffffff',
+      B: promoted ? '#e879f9' : '#e2e8f0',
+      Q: '#f5d0fe',
+    };
     if (isAct) {
       stampArt(
         px,
-        12 + ox,
-        11 + oy,
-        [
-          '....kk....',
-          '...kBbk...',
-          '..kw.kbk..',
-          '..kw..kbk.',
-          'kskwGGkkWk',
-          '..kw..kbk.',
-          '..kw.kbk..',
-          '...kBbk...',
-          '....kk....',
-        ],
-        {...basePal, W: '#ffffff'},
+        ox + 12,
+        hy + 5,
+        promoted
+          ? [
+              '....kkk...',
+              '...kWQQk..',
+              '..kWBBk...',
+              'kkGkk.....',
+              'kkGkkkk...',
+              '..kWBBBBk.',
+              '...kQWWk..',
+            ]
+          : ['...kkk..', 'kkGWBWk.', 'kkGknkk.', '...kk...'],
+        dgPal,
       );
     } else {
       stampArt(
         px,
-        14 + ox,
-        11 + oy,
-        [
-          '..kk..',
-          '.kBbk.',
-          'kw.kbk',
-          'kw.kbk',
-          'kskkbk',
-          'kw.kbk',
-          'kw.kbk',
-          '.kBbk.',
-          '..kk..',
-        ],
-        basePal,
+        ox + 13,
+        hy + 4 + weaponDropY,
+        promoted
+          ? [
+              '..kk..',
+              '.kWWk.',
+              '.kQBk.',
+              'kWBk..',
+              'kGGgk.',
+              '.kbk..',
+            ]
+          : ['.kk.', 'kWk.', 'kBk.', 'kGGk', '.kbk'],
+        dgPal,
       );
+    }
+  } else if (classId === 'paladin') {
+    // Sword raised + Prominent Kite Shield (Base) or Ornate Winged Shield (Templar)
+    stampArt(
+      px,
+      ox + 14,
+      hy - (promoted ? 2 : 0) + weaponDropY,
+      promoted
+        ? ['.k.', 'kWk', 'kGk', 'kWk', 'kGk', 'kWk', 'kGGk']
+        : ['.k.', 'kWk', 'kMk', 'kWk', 'kMk', 'kGGk'],
+      basePal,
+    );
+    stampArt(
+      px,
+      ox + (isGuard ? 11 : 10),
+      hy + 7 + (isKneel ? 1 : 0),
+      promoted
+        ? [
+            'kWk....kWk',
+            'kWGkkkkGWk',
+            '.kGGMMGGk.',
+            '.kGMQGMGk.',
+            '.kGMMMMGk.',
+            '..kGQQGk..',
+            '...kGGk...',
+            '....kk....',
+          ]
+        : [
+            'kkkkkkk',
+            'kMMMMMk',
+            'kMTTTMk',
+            'kMTGTMk',
+            'kMTTTMk',
+            '.kMTMk.',
+            '..kkk..',
+          ],
+      basePal,
+    );
+  } else {
+    // Ranger wooden bow / Marksman tall ornate gilded longbow
+    const lbPal = {...basePal, W: '#ffffff', Q: '#38bdf8'};
+    stampArt(
+      px,
+      ox + (isAct ? 11 : 13),
+      hy + (promoted ? 1 : 3) + weaponDropY,
+      promoted
+        ? [
+            '..kGk..',
+            '.kGBGk.',
+            'kQ..kBk',
+            'kQ..kGk',
+            isAct ? 'kQWWQWk' : 'kQ..kBk',
+            'kQ..kGk',
+            'kQ..kBk',
+            '.kGBGk.',
+            '..kGk..',
+          ]
+        : [
+            '..kk..',
+            '.kBbk.',
+            'kw.kbk',
+            isAct ? 'kGGkWk' : 'kw.kbk',
+            'kw.kbk',
+            '.kBbk.',
+            '..kk..',
+          ],
+      lbPal,
+    );
+  }
+}
+
+/**
+ * Draws a directional overworld hero frame (24x28) directly from `base.png`
+ * Rows 0-5 (Sturdy/Slim x Down/Side/Up x 3 walk frames), remapped onto the
+ * hero's skin, tunic/armor, and pants/boots, with matching base & promoted
+ * class outfits (pauldrons, robes, hood, scarf, kite/winged shield, quiver/bow).
+ */
+function drawHeroOverworldFrameFromBase(
+  px: (x: number, y: number, color: string) => void,
+  rect: (x: number, y: number, rw: number, rh: number, color: string) => void,
+  opts: {
+    classId: HeroClassId;
+    skin: string;
+    tunic: string;
+    pants: string;
+    armorId: string | null;
+    promoted: boolean;
+    dir: BaseWalkDir;
+    walkFrame: BaseWalkFrame;
+  },
+) {
+  const {classId, skin, tunic, pants, armorId, promoted, dir, walkFrame} = opts;
+  const build = getHeroBaseBuild(classId);
+  const tone = pickBaseToneColumnForSkin(skin);
+  const {torsoCol, legsCol, bootsCol} = getHeroPaletteColors({
+    classId,
+    tunic,
+    pants,
+    armorId,
+    promoted,
+  });
+  const basePal = buildCommonHeroPal({classId, skin, tunic, pants});
+
+  const ox = 4;
+  const oy = 11;
+  const stepBob = walkFrame === 1 ? 1 : 0;
+
+  const capeCol =
+    classId === 'fighter'
+      ? '#dc2626'
+      : classId === 'paladin'
+        ? '#2563eb'
+        : classId === 'ranger'
+          ? '#15803d'
+          : classId === 'rogue'
+            ? '#b91c1c'
+            : classId === 'cleric'
+              ? '#f8fafc'
+              : '#1e3a8a';
+
+  if (promoted && dir !== 'up') {
+    const capeX = dir === 'side' ? ox - 1 : ox + 2;
+    const capeW = dir === 'side' ? 6 : 12;
+    rect(capeX, oy + 8 + stepBob, capeW, 7, INK);
+    rect(capeX + 1, oy + 9 + stepBob, capeW - 2, 5, capeCol);
+    rect(capeX + 1, oy + 13 + stepBob, capeW - 2, 1, '#f5c451');
+  } else if (!promoted && classId === 'ranger' && dir === 'side') {
+    // Base Ranger quiver peeking behind shoulder on side walk
+    rect(ox + 1, oy + 6 + stepBob, 3, 5, INK);
+    px(ox + 2, oy + 6 + stepBob, '#ffffff');
+    rect(ox + 2, oy + 7 + stepBob, 1, 3, '#7c4a21');
+  }
+
+  const headRamp =
+    classId === 'mage' && dir !== 'up'
+      ? {hi: '#1e1b4b', light: '#181438', mid: '#120e29', shade: '#0b081a'}
+      : buildFourToneRamp(skin);
+  stampRemappedBaseSheetFrame(px, {
+    frameSpec: {kind: 'overworld', build, dir, frame: walkFrame, tone},
+    destX: ox,
+    destY: oy,
+    outlineColor: INK,
+    headRamp,
+    torsoRamp: buildFourToneRamp(torsoCol),
+    legsRamp: buildFourToneRamp(legsCol),
+    bootsRamp: buildFourToneRamp(bootsCol),
+    eyeColor: classId === 'mage' ? '#fde047' : '#ffffff',
+  });
+
+  if (dir === 'up') {
+    if (promoted) {
+      rect(ox + 3, oy + 8 + stepBob, 10, 7, INK);
+      rect(ox + 4, oy + 9 + stepBob, 8, 5, capeCol);
+      rect(ox + 4, oy + 13 + stepBob, 8, 1, '#f5c451');
+    } else if (classId === 'ranger') {
+      rect(ox + 9, oy + 7 + stepBob, 4, 6, INK);
+      rect(ox + 10, oy + 8 + stepBob, 2, 4, '#7c4a21');
+      px(ox + 10, oy + 7 + stepBob, '#ffffff');
     }
   } else {
-    // --- MARKSMAN (Promoted): Hooded emerald cloak, reinforced leather armor, ornate longbow ---
-    // Flowing emerald cloak billowing behind
-    stampArt(
-      px,
-      1 + ox + sway,
-      13 + oy,
-      [
-        '....kkkkk..',
-        '...kFFffk..',
-        '..kFFffffk.',
-        '.kFFfffflk.',
-        '.kFffffllk.',
-        'kFfffflllk.',
-        'kffflllllk.',
-        'kggflllllk.',
-        '.kGGgglllk.',
-        '..kkkkkkkk.',
-      ],
-      basePal,
-    );
-    // Reinforced hunter boots & dark emerald greaves
-    drawArticulatedLegs('#064e3b', '#022c22', '#7c4a21', '#b0723b', '#45240e');
-    // Reinforced studded leather armor under emerald cloak clasps
-    stampArt(
-      px,
-      5 + ox,
-      14 + oy,
-      [
-        '..kFFggFFk...',
-        '.kFFkBBkFFk..',
-        '.kffkBGBkffk.',
-        '..kkBbbBkk...',
-        '...kBBbBk....',
-        '...kGGgGk....',
-        '...kbbvvk....',
-        '...kFFffk....',
-        '....kkkk.....',
-      ],
-      basePal,
-    );
-    // Shadowed 3-tone emerald hood (F/f/l) framing sharp face & golden hood trim
-    drawHeroFace(6 + ox, 7 + oy);
-    stampArt(
-      px,
-      4 + ox,
-      3 + oy,
-      [
-        '...kkkkkkk...',
-        '..kFFFffflk..',
-        '.kFFffllGGfk.',
-        '.kFFl....kfk.',
-        '.kFfl.....k..',
-        '.kfllk.......',
-        '..kll........',
-      ],
-      basePal,
-    );
-    // Tall ornate gilded longbow drawing a luminous cyan-gold arrow!
-    const lbPal = {...basePal, W: '#ffffff', Q: '#38bdf8'};
-    if (isAct) {
+    // Matching class torso & gear details on Overworld Down & Side views!
+    if (classId === 'mage' || classId === 'cleric') {
+      const trim = classId === 'cleric' && !promoted ? '#dc2626' : '#f5c451';
+      rect(ox + 4, oy + 12 + stepBob, 8, 1, trim);
+      if (promoted) {
+        rect(ox + 7, oy + 9 + stepBob, 2, 4, classId === 'cleric' ? '#dc2626' : '#f5c451');
+      }
+      if (classId === 'mage' && dir === 'down') {
+        px(ox + 6, oy + 5 + stepBob, '#fde047');
+        px(ox + 9, oy + 5 + stepBob, '#fde047');
+      } else if (classId === 'mage' && dir === 'side') {
+        px(ox + 11, oy + 5 + stepBob, '#fde047');
+      }
+    } else if (classId === 'fighter') {
+      // Pauldrons + belt matching Battle Fighter/Knight
+      const pCol = promoted ? '#f8fafc' : '#cbd5e1';
+      rect(ox + 2, oy + 8 + stepBob, 3, 2, pCol);
+      rect(ox + 11, oy + 8 + stepBob, 3, 2, pCol);
+      if (promoted) {
+        rect(ox + 6, oy + 9 + stepBob, 4, 3, tunic);
+      }
+      rect(ox + 5, oy + 11 + stepBob, 6, 1, promoted ? '#f5c451' : '#45240e');
+      rect(ox + 7, oy + 11 + stepBob, 2, 1, '#fde047');
+    } else if (classId === 'paladin') {
+      // Pauldrons + tabard + side kite/winged shield matching Battle Paladin/Templar
+      const pCol = promoted ? '#fde047' : '#e2e8f0';
+      rect(ox + 2, oy + 8 + stepBob, 3, 2, pCol);
+      rect(ox + 11, oy + 8 + stepBob, 3, 2, pCol);
+      rect(ox + 6, oy + 9 + stepBob, 4, 4, promoted ? '#f8fafc' : tunic);
+      rect(ox + 7, oy + 9 + stepBob, 2, 3, '#fde047');
+      if (dir === 'side') {
+        rect(ox + 10, oy + 9 + stepBob, 4, 5, INK);
+        rect(ox + 11, oy + 10 + stepBob, 2, 3, promoted ? '#fde047' : '#cbd5e1');
+      }
+    } else if (classId === 'rogue') {
+      if (promoted) {
+        rect(ox + 4, oy + 8 + stepBob, 8, 2, '#dc2626');
+        if (dir === 'down') {
+          rect(ox + 5, oy + 6 + stepBob, 6, 2, '#1e1b4b');
+        }
+      } else {
+        rect(ox + 5, oy + 11 + stepBob, 6, 1, '#45240e');
+        px(ox + 7, oy + 11 + stepBob, '#f5c451');
+      }
+    } else {
+      // Ranger / Marksman belt & shoulder trim
+      if (promoted) {
+        rect(ox + 4, oy + 8 + stepBob, 8, 2, '#34d399');
+        px(ox + 7, oy + 8 + stepBob, '#fde047');
+      }
+      rect(ox + 5, oy + 11 + stepBob, 6, 1, '#45240e');
+      rect(ox + 7, oy + 11 + stepBob, 2, 1, '#f5c451');
+    }
+  }
+
+  const hy = oy + stepBob;
+  if (classId === 'fighter') {
+    if (!promoted) {
       stampArt(
         px,
-        12 + ox,
-        8 + oy,
-        [
-          '....kGk....',
-          '...kGBGk...',
-          '..kQ..kBk..',
-          '..kQ...kGk.',
-          '..kQ...kBk.',
-          'kskQWWQQWWk',
-          '..kQ...kBk.',
-          '..kQ...kGk.',
-          '..kQ..kBk..',
-          '...kGBGk...',
-          '....kGk....',
-        ],
-        lbPal,
+        ox + 2,
+        hy - 4,
+        ['...kk..kk...', '..kHHkkHHk..', '.kHHHhHHhhk.', '.kjjh..khhk.'],
+        basePal,
       );
     } else {
       stampArt(
         px,
-        14 + ox,
-        8 + oy,
-        [
-          '..kGk..',
-          '.kGBGk.',
-          'kQ..kBk',
-          'kQ..kGk',
-          'kQ..kBk',
-          'ksk.kGk',
-          'kQ..kBk',
-          'kQ..kGk',
-          'kQ..kBk',
-          '.kGBGk.',
-          '..kGk..',
-        ],
-        lbPal,
+        ox + 2,
+        hy - 5,
+        ['...kRRrk....', '..kRRrrrk...', '.kMMMCCmmk..', '.kmnGGGGmnk.'],
+        basePal,
       );
     }
+  } else if (classId === 'mage') {
+    stampArt(
+      px,
+      ox + 1,
+      hy - (promoted ? 6 : 5),
+      promoted
+        ? [
+            '.....kkk......',
+            '....kGcck.....',
+            '...kCcQzzk....',
+            '..kCcGGGozk...',
+            '.kGGGGggoook..',
+            'kkCCcczzzzzkk.',
+            '.kkkkkkkkkkk..',
+          ]
+        : [
+            '.....kkk......',
+            '....kTTuk.....',
+            '...kTTttuk....',
+            '..kTGGggook...',
+            'kkTTTTttuuukk.',
+            '.kkkkkkkkkkk..',
+          ],
+      basePal,
+    );
+  } else if (classId === 'cleric') {
+    if (!promoted) {
+      stampArt(
+        px,
+        ox + 2,
+        hy - 2,
+        ['..kkkkkkkk..', '.kaaaAAAAak.', '.kaAr..rAik.', '.kAik..kAik.'],
+        basePal,
+      );
+    } else {
+      stampArt(
+        px,
+        ox + 2,
+        hy - 3,
+        ['...kGQQGk...', '..kGGGGGGk..', '.kHHhHHhhhk.', '.khhj..jhhk.'],
+        basePal,
+      );
+    }
+  } else if (classId === 'rogue') {
+    stampArt(
+      px,
+      ox + 2,
+      hy - 2,
+      promoted
+        ? ['..kkkkkkkk..', '.kEENNDDNNk.', '.kMmGGGGmnk.']
+        : ['..kkkkkkkk..', '.kHHhhjjhhk.', '.kTTTtttutk.'],
+      basePal,
+    );
+  } else if (classId === 'paladin') {
+    stampArt(
+      px,
+      ox + 2,
+      hy - (promoted ? 4 : 2),
+      promoted
+        ? ['.kWk....kWk.', '.kWGkGgkGWk.', '..kGGGgook..', '..kHHhhjjk..']
+        : ['..kkkkkkkk..', '.kHHhhjjhhk.', '.kMMMmmnnmk.'],
+      basePal,
+    );
+  } else {
+    stampArt(
+      px,
+      ox + 2,
+      hy - 4,
+      promoted
+        ? ['..kkkkkkkk..', '.kFFFffflfk.', '.kFFlGGflfk.', '.kfll..kffk.']
+        : ['..kRk.......', '.kRGkkkkk...', '.kTTTtttuuk.', '..kHjk.khk..'],
+      basePal,
+    );
   }
 }
 
@@ -1896,23 +1652,21 @@ export function getHeroPixelSprites(
   armorId: string | null = null,
   promoted = false,
 ): PixelAnimSet {
-  const key = `v4|${classId}|${skinColor}|${tunicColor}|${pantsColor}|${weaponId ?? ''}|${armorId ?? ''}|${promoted ? 'P' : 'B'}`;
-  const cached = heroCache.get(key);
-  if (cached) return cached;
+  getBaseSpriteSheetAtlas();
 
-  const make = (
-    frame:
-      | 'idleA'
-      | 'idleB'
-      | 'walkA'
-      | 'walkB'
-      | 'action'
-      | 'kneelA'
-      | 'kneelB'
-      | 'guard',
+  const key = `base_v6|${classId}|${skinColor}|${tunicColor}|${pantsColor}|${weaponId ?? ''}|${armorId ?? ''}|${promoted ? 'P' : 'B'}`;
+  const cached = heroCache.get(key);
+  if (cached) {
+    heroCache.delete(key);
+    heroCache.set(key, cached);
+    return cached;
+  }
+
+  const makeBattle = (
+    frame: 'idleA' | 'idleB' | 'action' | 'kneelA' | 'kneelB' | 'guard',
   ) =>
-    makeCharacterPixelTexture(28, 32, (px, rect) =>
-      drawHeroFrame(px, rect, {
+    makeCharacterPixelTexture(32, 32, (px, rect) =>
+      drawHeroBattleFrameFromBase(px, rect, {
         classId,
         skin: skinColor,
         tunic: tunicColor,
@@ -1924,170 +1678,245 @@ export function getHeroPixelSprites(
       }),
     );
 
-  const idleA = make('idleA');
-  const actionFrame = make('action');
+  const makeOverworld = (dir: BaseWalkDir, walkFrame: BaseWalkFrame) =>
+    makeCharacterPixelTexture(24, 28, (px, rect) =>
+      drawHeroOverworldFrameFromBase(px, rect, {
+        classId,
+        skin: skinColor,
+        tunic: tunicColor,
+        pants: pantsColor,
+        armorId,
+        promoted,
+        dir,
+        walkFrame,
+      }),
+    );
 
-  // Create a crisp 20x20 close-up bust portrait directly from the 28x32 sprite
+  const idleA = makeBattle('idleA');
+  const idleB = makeBattle('idleB');
+  const actionFrame = makeBattle('action');
+  const kneelA = makeBattle('kneelA');
+  const kneelB = makeBattle('kneelB');
+  const guardFrame = makeBattle('guard');
+
+  const downIdle = makeOverworld('down', 1);
+  const downWalkA = makeOverworld('down', 0);
+  const downWalkB = makeOverworld('down', 2);
+  const upIdle = makeOverworld('up', 1);
+  const upWalkA = makeOverworld('up', 0);
+  const upWalkB = makeOverworld('up', 2);
+  const sideIdle = makeOverworld('side', 1);
+  const sideWalkA = makeOverworld('side', 0);
+  const sideWalkB = makeOverworld('side', 2);
+
+  // Crisp 22x22 close-up bust portrait cropped cleanly from the unified 32x32 hero sprite
   const portraitCanvas = document.createElement('canvas');
-  portraitCanvas.width = 20;
-  portraitCanvas.height = 20;
+  portraitCanvas.width = 22;
+  portraitCanvas.height = 22;
   const pCtx = portraitCanvas.getContext('2d')!;
   pCtx.imageSmoothingEnabled = false;
   const srcImg = idleA.texture.image as HTMLCanvasElement;
-  pCtx.drawImage(srcImg, 2, 0, 20, 20, 0, 0, 20, 20);
+  pCtx.drawImage(srcImg, 5, 6, 22, 22, 0, 0, 22, 22);
 
-  // Create a crisp 28x22 upper-body action-pose crop for dramatic Level-4 Cut-In banners
+  // Crisp 30x24 upper-body action-pose crop for dramatic Level-4 Cut-In banners
   const actionCropCanvas = document.createElement('canvas');
-  actionCropCanvas.width = 28;
-  actionCropCanvas.height = 22;
+  actionCropCanvas.width = 30;
+  actionCropCanvas.height = 24;
   const aCtx = actionCropCanvas.getContext('2d')!;
   aCtx.imageSmoothingEnabled = false;
   const actImg = actionFrame.texture.image as HTMLCanvasElement;
-  aCtx.drawImage(actImg, 0, 0, 28, 22, 0, 0, 28, 22);
+  aCtx.drawImage(actImg, 2, 6, 30, 24, 0, 0, 30, 24);
 
   const set: PixelAnimSet = {
     idleA: idleA.texture,
-    idleB: make('idleB').texture,
-    walkA: make('walkA').texture,
-    walkB: make('walkB').texture,
+    idleB: idleB.texture,
+    walkA: sideWalkA.texture,
+    walkB: sideWalkB.texture,
     action: actionFrame.texture,
-    kneelA: make('kneelA').texture,
-    kneelB: make('kneelB').texture,
-    guard: make('guard').texture,
+    kneelA: kneelA.texture,
+    kneelB: kneelB.texture,
+    guard: guardFrame.texture,
+    downIdle: downIdle.texture,
+    downWalkA: downWalkA.texture,
+    downWalkB: downWalkB.texture,
+    upIdle: upIdle.texture,
+    upWalkA: upWalkA.texture,
+    upWalkB: upWalkB.texture,
+    sideIdle: sideIdle.texture,
+    sideWalkA: sideWalkA.texture,
+    sideWalkB: sideWalkB.texture,
     portraitUrl: portraitCanvas.toDataURL(),
     actionPortraitUrl: actionCropCanvas.toDataURL(),
   };
+
   heroCache.set(key, set);
+  while (heroCache.size > MAX_HERO_CACHE_ENTRIES) {
+    const oldestKey = heroCache.keys().next().value;
+    if (!oldestKey) break;
+    const oldest = heroCache.get(oldestKey);
+    heroCache.delete(oldestKey);
+    if (oldest) disposeHeroAnimSet(oldest);
+  }
   return set;
 }
 
 // ============================================================================
-// NPC & VILLAGER PIXEL SPRITES (24x28 crisp pixel townsfolk)
+// BASE.PNG-DRIVEN TOWNSPEOPLE, NPC & VILLAGER PIXEL SPRITES (24x28 4-Dir Walk)
 // ============================================================================
 
-const npcCache = new Map<
-  string,
-  {
-    idleA: THREE.CanvasTexture;
-    walkA: THREE.CanvasTexture;
-    walkB: THREE.CanvasTexture;
-    portraitUrl: string;
-  }
->();
+export type NpcSpriteRole =
+  | 'mayor'
+  | 'inn'
+  | 'armory'
+  | 'apothecary'
+  | 'guard'
+  | 'guild_master'
+  | 'villager';
+
+export interface NpcPixelSet {
+  idleA: THREE.CanvasTexture;
+  walkA: THREE.CanvasTexture;
+  walkB: THREE.CanvasTexture;
+  downIdle: THREE.CanvasTexture;
+  downWalkA: THREE.CanvasTexture;
+  downWalkB: THREE.CanvasTexture;
+  sideIdle: THREE.CanvasTexture;
+  sideWalkA: THREE.CanvasTexture;
+  sideWalkB: THREE.CanvasTexture;
+  upIdle: THREE.CanvasTexture;
+  upWalkA: THREE.CanvasTexture;
+  upWalkB: THREE.CanvasTexture;
+  portraitUrl: string;
+}
+
+const MAX_NPC_CACHE_ENTRIES = 48;
+const npcCache = new Map<string, NpcPixelSet>();
+
+function disposeNpcPixelSet(set: NpcPixelSet): void {
+  const unique = new Set<THREE.CanvasTexture>([
+    set.idleA,
+    set.walkA,
+    set.walkB,
+    set.downIdle,
+    set.downWalkA,
+    set.downWalkB,
+    set.sideIdle,
+    set.sideWalkA,
+    set.sideWalkB,
+    set.upIdle,
+    set.upWalkA,
+    set.upWalkB,
+  ]);
+  unique.forEach((tex) => {
+    try {
+      tex.dispose();
+    } catch {
+      // Ignore already-disposed textures.
+    }
+  });
+}
 
 export function getNpcPixelSprites(
   skin: string,
   clothes: string,
   pants: string,
-  role:
-    | 'mayor'
-    | 'inn'
-    | 'armory'
-    | 'apothecary'
-    | 'guard'
-    | 'guild_master'
-    | 'villager',
-) {
-  const key = `${skin}|${clothes}|${pants}|${role}`;
+  role: NpcSpriteRole,
+): NpcPixelSet {
+  getBaseSpriteSheetAtlas();
+  const key = `base_v5|${skin}|${clothes}|${pants}|${role}`;
   const hit = npcCache.get(key);
-  if (hit) return hit;
+  if (hit) {
+    npcCache.delete(key);
+    npcCache.set(key, hit);
+    return hit;
+  }
 
-  const drawNpc = (step: 0 | 1 | 2) =>
+  const build: BaseBodyBuild =
+    role === 'mayor' ||
+    role === 'armory' ||
+    role === 'guard' ||
+    role === 'guild_master'
+      ? 'sturdy'
+      : 'slim';
+  const tone = pickBaseToneColumnForSkin(skin);
+  const headRamp = buildFourToneRamp(skin);
+  const torsoRamp = buildFourToneRamp(clothes);
+  const legsRamp = buildFourToneRamp(pants);
+  const bootsRamp = buildFourToneRamp(role === 'guard' ? '#64748b' : '#5e3c22');
+
+  const drawNpc = (dir: BaseWalkDir, walkFrame: BaseWalkFrame) =>
     makeCharacterPixelTexture(24, 28, (px, rect) => {
-      const clothesHi = shadeHex(clothes, 1.24);
-      const clothesSh = shadeHex(clothes, 0.78);
-      const clothesDeep = shadeHex(clothes, 0.58);
-      const skinHi = shadeHex(skin, 1.12);
-      const skinSh = shadeHex(skin, 0.8);
-      const pantsHi = shadeHex(pants, 1.16);
-      const bob = step === 0 ? 0 : 1;
-      const lx = step === 1 ? 8 : step === 2 ? 11 : 9;
-      const rx = step === 1 ? 13 : step === 2 ? 10 : 12;
+      const ox = 4;
+      const oy = 11;
+      const bob = walkFrame === 1 ? 1 : 0;
+      const clothesSh = shadeHex(clothes, 0.72);
+      const clothesDeep = shadeHex(clothes, 0.54);
 
-      // Shaded legs & leather boots
-      rect(lx, 21, 3, 6, INK);
-      rect(lx + 1, 21, 1, 3, pantsHi);
-      rect(lx + 1, 24, 1, 2, '#6b4527');
-      rect(rx, 21, 3, 6, INK);
-      rect(rx + 1, 21, 1, 3, pants);
-      rect(rx + 1, 24, 1, 2, '#4f321c');
-
-      // Shoulder cape / mantle for Mayor & Guild Master (4-tone draped folds)
-      if (role === 'mayor' || role === 'guild_master') {
-        rect(5, 13 + bob, 14, 9, INK);
-        rect(6, 14 + bob, 12, 7, clothesSh);
-        rect(6, 14 + bob, 5, 6, clothes);
-        rect(14, 15 + bob, 4, 6, clothesDeep);
+      if ((role === 'mayor' || role === 'guild_master') && dir !== 'up') {
+        rect(ox + 2, oy + 8 + bob, 12, 7, INK);
+        rect(ox + 3, oy + 9 + bob, 10, 5, clothesSh);
+        rect(ox + 9, oy + 10 + bob, 4, 4, clothesDeep);
       }
 
-      // Layered 4-tone tunic, sleeves & belt
-      rect(7, 13 + bob, 10, 9, INK);
-      rect(8, 14 + bob, 8, 7, clothes);
-      rect(8, 14 + bob, 5, 2, clothesHi);
-      rect(13, 15 + bob, 3, 4, clothesSh);
-      rect(8, 19 + bob, 8, 2, clothesDeep);
-      // Leather belt & buckle
-      rect(8, 18 + bob, 8, 1, '#54351d');
-      rect(11, 18 + bob, 2, 1, '#e8bc54');
-      // Hands at sides
-      rect(6, 16 + bob, 2, 3, INK);
-      px(6, 17 + bob, skin);
-      rect(16, 16 + bob, 2, 3, INK);
-      px(17, 17 + bob, skinSh);
+      stampRemappedBaseSheetFrame(px, {
+        frameSpec: {kind: 'overworld', build, dir, frame: walkFrame, tone},
+        destX: ox,
+        destY: oy,
+        outlineColor: INK,
+        headRamp,
+        torsoRamp,
+        legsRamp,
+        bootsRamp,
+      });
 
-      if (role === 'inn' || role === 'apothecary') {
-        rect(9, 16 + bob, 6, 5, '#ede2c7');
-        rect(9, 16 + bob, 3, 4, '#faf3e1');
-        rect(13, 17 + bob, 2, 4, '#cbbba0');
-      } else if (role === 'armory') {
-        rect(9, 15 + bob, 6, 6, '#4c453e');
-        rect(9, 15 + bob, 3, 4, '#665e56');
-        rect(13, 16 + bob, 2, 5, '#332e29');
+      if (dir === 'up') {
+        if (role === 'mayor' || role === 'guild_master') {
+          rect(ox + 3, oy + 8 + bob, 10, 7, INK);
+          rect(ox + 4, oy + 9 + bob, 8, 5, clothesSh);
+          rect(ox + 4, oy + 13 + bob, 8, 1, '#e6b84c');
+        }
+      } else {
+        if (role === 'inn' || role === 'apothecary') {
+          rect(ox + 5, oy + 10 + bob, 6, 4, '#ede2c7');
+          rect(ox + 5, oy + 10 + bob, 3, 3, '#faf3e1');
+        } else if (role === 'armory') {
+          rect(ox + 5, oy + 9 + bob, 6, 5, '#4c453e');
+          rect(ox + 5, oy + 9 + bob, 3, 3, '#665e56');
+        } else if (role === 'guild_master') {
+          rect(ox + 5, oy + 9 + bob, 6, 5, '#d9a432');
+          rect(ox + 6, oy + 10 + bob, 4, 3, '#593685');
+        }
+        rect(ox + 5, oy + 11 + bob, 6, 1, '#54351d');
+        rect(ox + 7, oy + 11 + bob, 2, 1, '#e8bc54');
       }
 
-      // Sculpted 3-tone head & shaded face
-      rect(7, 5 + bob, 10, 9, INK);
-      rect(8, 6 + bob, 8, 7, skin);
-      rect(8, 6 + bob, 4, 3, skinHi);
-      rect(8, 11 + bob, 8, 2, skinSh);
-      rect(14, 7 + bob, 2, 5, skinSh);
-      // Expressive eyes
-      rect(10, 9 + bob, 2, 2, INK);
-      px(10, 9 + bob, '#ffffff');
-      rect(13, 9 + bob, 2, 2, INK);
-      px(13, 9 + bob, '#ffffff');
-
-      // Multi-toned Hair / Hat / Crown
       if (role === 'mayor') {
-        rect(6, 3 + bob, 12, 3, INK);
-        rect(7, 4 + bob, 10, 2, '#28457a');
-        rect(8, 2 + bob, 8, 2, '#365a96');
-        rect(9, 1 + bob, 4, 2, '#5178b5');
-        rect(8, 4 + bob, 8, 1, '#e6b84c');
+        rect(ox + 2, oy - 1 + bob, 12, 3, INK);
+        rect(ox + 3, oy + bob, 10, 2, '#28457a');
+        rect(ox + 4, oy - 2 + bob, 8, 2, '#365a96');
+        rect(ox + 5, oy - 3 + bob, 4, 2, '#5178b5');
+        rect(ox + 4, oy + bob, 8, 1, '#e6b84c');
       } else if (role === 'guild_master') {
-        rect(7, 2 + bob, 10, 4, INK);
-        rect(8, 3 + bob, 8, 2, '#d9a432');
-        rect(8, 3 + bob, 4, 1, '#fce37c');
-        px(9, 2 + bob, '#fce37c');
-        px(12, 2 + bob, '#ffffff');
-        px(14, 2 + bob, '#fce37c');
-        rect(9, 14 + bob, 6, 6, '#d9a432');
-        rect(10, 15 + bob, 4, 4, '#593685');
-        // Ceremonial Guild Staff
-        rect(18, 6 + bob, 2, 20, INK);
-        rect(18, 7 + bob, 1, 18, '#c98e32');
-        rect(17, 3 + bob, 4, 4, INK);
-        rect(18, 4 + bob, 2, 2, '#56b4e3');
-        px(18, 4 + bob, '#ffffff');
+        rect(ox + 3, oy - 2 + bob, 10, 4, INK);
+        rect(ox + 4, oy - 1 + bob, 8, 2, '#d9a432');
+        rect(ox + 4, oy - 1 + bob, 4, 1, '#fce37c');
+        px(ox + 5, oy - 2 + bob, '#fce37c');
+        px(ox + 8, oy - 2 + bob, '#ffffff');
+        px(ox + 10, oy - 2 + bob, '#fce37c');
+        rect(ox + 14, oy + 4 + bob, 2, 13, INK);
+        rect(ox + 14, oy + 5 + bob, 1, 11, '#c98e32');
+        rect(ox + 13, oy + 1 + bob, 4, 4, INK);
+        rect(ox + 14, oy + 2 + bob, 2, 2, '#56b4e3');
+        px(ox + 14, oy + 2 + bob, '#ffffff');
       } else if (role === 'guard') {
-        rect(7, 3 + bob, 10, 4, INK);
-        rect(8, 4 + bob, 8, 2, '#8b95a1');
-        rect(8, 4 + bob, 4, 1, '#cbd4de');
-        rect(11, 2 + bob, 2, 2, '#b83935');
-        rect(18, 4 + bob, 2, 22, INK);
-        rect(18, 6 + bob, 1, 19, '#694324');
-        rect(17, 2 + bob, 3, 4, '#c5cfd9');
-        px(17, 2 + bob, '#ffffff');
+        rect(ox + 3, oy - 1 + bob, 10, 4, INK);
+        rect(ox + 4, oy + bob, 8, 2, '#8b95a1');
+        rect(ox + 4, oy + bob, 4, 1, '#cbd4de');
+        rect(ox + 7, oy - 2 + bob, 2, 2, '#b83935');
+        rect(ox + 14, oy + 2 + bob, 2, 15, INK);
+        rect(ox + 14, oy + 4 + bob, 1, 12, '#694324');
+        rect(ox + 13, oy + bob, 3, 4, '#c5cfd9');
+        px(ox + 13, oy + bob, '#ffffff');
       } else {
         const hairCol =
           role === 'inn'
@@ -2099,23 +1928,63 @@ export function getNpcPixelSprites(
                 : '#6e4526';
         const hairHi = shadeHex(hairCol, 1.32);
         const hairSh = shadeHex(hairCol, 0.72);
-        rect(6, 4 + bob, 12, 4, INK);
-        rect(7, 5 + bob, 10, 2, hairCol);
-        rect(7, 5 + bob, 5, 1, hairHi);
-        rect(13, 6 + bob, 4, 1, hairSh);
-        rect(7, 7 + bob, 2, 3, hairSh);
-        rect(15, 7 + bob, 2, 3, hairSh);
+        rect(ox + 2, oy - 1 + bob, 12, 4, INK);
+        rect(ox + 3, oy + bob, 10, 2, hairCol);
+        rect(ox + 3, oy + bob, 5, 1, hairHi);
+        rect(ox + 9, oy + 1 + bob, 4, 1, hairSh);
+        if (dir === 'up') {
+          rect(ox + 3, oy + 2 + bob, 10, 4, hairCol);
+          rect(ox + 3, oy + 4 + bob, 10, 2, hairSh);
+        } else {
+          rect(ox + 3, oy + 2 + bob, 2, 2, hairSh);
+          rect(ox + 11, oy + 2 + bob, 2, 2, hairSh);
+        }
       }
     });
 
-  const idle = drawNpc(0);
-  const set = {
-    idleA: idle.texture,
-    walkA: drawNpc(1).texture,
-    walkB: drawNpc(2).texture,
-    portraitUrl: idle.dataUrl,
+  const downIdle = drawNpc('down', 1);
+  const downWalkA = drawNpc('down', 0);
+  const downWalkB = drawNpc('down', 2);
+  const sideIdle = drawNpc('side', 1);
+  const sideWalkA = drawNpc('side', 0);
+  const sideWalkB = drawNpc('side', 2);
+  const upIdle = drawNpc('up', 1);
+  const upWalkA = drawNpc('up', 0);
+  const upWalkB = drawNpc('up', 2);
+
+  // Close-up 20x20 NPC bust portrait cropped cleanly from the `base.png`-derived front idle
+  const portraitCanvas = document.createElement('canvas');
+  portraitCanvas.width = 20;
+  portraitCanvas.height = 20;
+  const pCtx = portraitCanvas.getContext('2d')!;
+  pCtx.imageSmoothingEnabled = false;
+  const srcImg = downIdle.texture.image as HTMLCanvasElement;
+  pCtx.drawImage(srcImg, 2, 6, 20, 20, 0, 0, 20, 20);
+
+  const set: NpcPixelSet = {
+    idleA: downIdle.texture,
+    walkA: sideWalkA.texture,
+    walkB: sideWalkB.texture,
+    downIdle: downIdle.texture,
+    downWalkA: downWalkA.texture,
+    downWalkB: downWalkB.texture,
+    sideIdle: sideIdle.texture,
+    sideWalkA: sideWalkA.texture,
+    sideWalkB: sideWalkB.texture,
+    upIdle: upIdle.texture,
+    upWalkA: upWalkA.texture,
+    upWalkB: upWalkB.texture,
+    portraitUrl: portraitCanvas.toDataURL(),
   };
+
   npcCache.set(key, set);
+  while (npcCache.size > MAX_NPC_CACHE_ENTRIES) {
+    const oldestKey = npcCache.keys().next().value;
+    if (!oldestKey) break;
+    const oldest = npcCache.get(oldestKey);
+    npcCache.delete(oldestKey);
+    if (oldest) disposeNpcPixelSet(oldest);
+  }
   return set;
 }
 
@@ -2740,6 +2609,99 @@ function drawMonsterCanvas(
       rect(14 + stride, 20, 1, 6, colDark);
       rect(19 - stride, 20, 3, 7, ink);
       rect(20 - stride, 20, 1, 6, colDeep);
+    } else if (archetype === 'mimic') {
+      // Gilded Mimic — Classic toothed golden treasure chest monster facing left (28x28)
+      const chomp = phase === 1 ? 2 : phase === 3 ? -1 : 0;
+      // Hinged gilded upper lid gaping open with glowing eyes inside
+      rect(4, 3 - chomp, 20, 9, ink);
+      rect(5, 4 - chomp, 18, 7, col);
+      rect(5, 4 - chomp, 18, 2, colHi);
+      rect(5, 5 - chomp, 18, 1, acc); // bright gold strap
+      rect(8, 3 - chomp, 2, 8, acc);
+      rect(18, 3 - chomp, 2, 8, acc);
+      rect(8, 3 - chomp, 1, 7, accHi);
+      // Glowing crimson predator eyes peeking from under the lid
+      rect(7, 8 - chomp, 4, 3, ink);
+      rect(8, 9 - chomp, 2, 2, '#ff2e63');
+      px(8, 9 - chomp, '#ffffff');
+      rect(14, 8 - chomp, 4, 3, ink);
+      rect(15, 9 - chomp, 2, 2, '#ff2e63');
+      px(15, 9 - chomp, '#ffffff');
+      // Jagged ivory upper fangs
+      px(6, 12 - chomp, '#ffffff');
+      px(10, 12 - chomp, '#ffffff');
+      px(14, 12 - chomp, '#ffffff');
+      px(18, 12 - chomp, '#ffffff');
+      px(21, 12 - chomp, '#ffffff');
+      // Cavernous crimson maw + whipping tongue
+      rect(4, 11, 20, 7, ink);
+      rect(5, 12, 18, 5, '#7f1d1d');
+      rect(6, 13, 14, 3, '#b91c1c');
+      rect(2, 15 + chomp, 9, 3, ink);
+      rect(3, 16 + chomp, 7, 1, '#f43f5e');
+      px(3, 16 + chomp, '#fda4af');
+      // Lower jagged ivory fangs
+      px(7, 15, '#ffffff');
+      px(11, 15, '#ffffff');
+      px(15, 15, '#ffffff');
+      px(19, 15, '#ffffff');
+      // Heavy timber & gold-banded chest base
+      rect(4, 17, 20, 9, ink);
+      rect(5, 18, 18, 7, col);
+      rect(5, 18, 18, 2, colHi);
+      rect(5, 23, 18, 2, colDeep);
+      rect(8, 17, 2, 9, acc);
+      rect(18, 17, 2, 9, acc);
+      rect(12, 17, 4, 4, accHi);
+      rect(13, 18, 2, 2, '#b45309');
+    } else if (archetype === 'crypt_acolyte') {
+      // Crypt Acolyte — Hooded healer/support cultist carrying a glowing emerald-gold staff (28x28)
+      const hover = phase === 1 ? -1 : phase === 3 ? 1 : 0;
+      // Billowing violet-obsidian hooded robe
+      rect(10, 4 + hover, 11, 8, ink);
+      rect(11, 5 + hover, 9, 6, col);
+      rect(11, 5 + hover, 5, 3, colHi);
+      // Shadowed face & glowing emerald healer eyes
+      rect(10, 7 + hover, 7, 4, ink);
+      px(11, 8 + hover, accHi);
+      px(14, 8 + hover, accHi);
+      // Ornate gold mantle & flowing vestments
+      rect(8, 12 + hover, 14, 13, ink);
+      rect(9, 13 + hover, 12, 11, col);
+      rect(9, 13 + hover, 5, 9, colHi);
+      rect(17, 15 + hover, 4, 9, colDeep);
+      rect(12, 13 + hover, 4, 10, '#f5c451');
+      rect(13, 14 + hover, 2, 8, '#fef08a');
+      rect(9, 22 + hover, 12, 2, acc);
+      // Glowing Emerald Regen Staff held forward-left
+      rect(3, 5 + hover, 4, 21, ink);
+      rect(4, 9 + hover, 2, 16, '#7c4a21');
+      rect(2, 2 + hover, 6, 6, ink);
+      rect(3, 3 + hover, 4, 4, acc);
+      px(3, 3 + hover, '#ffffff');
+      px(5, 5 + hover, accHi);
+      // Tiny orbiting healing cross motes
+      px(1, 3 - hover, '#4ade80');
+      px(8, 2 + hover, '#bbf7d0');
+    } else if (archetype === 'abyssal_crystal') {
+      // Abyssal Crystal — Floating obsidian-magenta ward crystal protecting Overlord (28x28)
+      const fl = phase === 1 ? -2 : phase === 3 ? 1 : 0;
+      rect(11, 2 + fl, 6, 5, ink);
+      rect(8, 6 + fl, 12, 12, ink);
+      rect(11, 17 + fl, 6, 6, ink);
+      // Faceted crystalline body
+      rect(12, 3 + fl, 4, 4, accHi);
+      rect(9, 7 + fl, 10, 10, col);
+      rect(9, 7 + fl, 5, 8, acc);
+      rect(10, 8 + fl, 3, 5, accHi);
+      rect(10, 8 + fl, 2, 3, '#ffffff');
+      rect(12, 18 + fl, 4, 4, colDark);
+      // Orbiting rune shard sparks
+      rect(3, 10 - fl, 3, 3, accHi);
+      px(4, 11 - fl, '#ffffff');
+      rect(22, 13 + fl, 3, 3, acc);
+      px(23, 14 + fl, '#ffffff');
+      rect(12, 24, 4, 2, '#d946ef');
     }
   }, isHit);
 }
@@ -2749,6 +2711,24 @@ export function getMonsterPixelSprites(
   primary: string,
   accent: string,
 ): MonsterPixelSet {
+  const sheetRef = MONSTER_SHEET_MAP[archetype];
+  if (sheetRef) {
+    const key = `sheet64|${archetype}|${sheetRef.col},${sheetRef.row}`;
+    const cached = monsterCache.get(key);
+    if (cached) return cached;
+
+    const idleA = buildSheetMonsterFrame(sheetRef, 0);
+    const set: MonsterPixelSet = {
+      idleA: idleA.texture,
+      idleB: buildSheetMonsterFrame(sheetRef, 1).texture,
+      idleC: buildSheetMonsterFrame(sheetRef, 3).texture,
+      hit: buildSheetMonsterFrame(sheetRef, 2).texture,
+      portraitUrl: idleA.dataUrl,
+    };
+    monsterCache.set(key, set);
+    return set;
+  }
+
   const key = `v3|${archetype}|${primary}|${accent}`;
   const cached = monsterCache.get(key);
   if (cached) return cached;
@@ -2910,6 +2890,9 @@ export interface PixelWorldAssets {
   cobbleBump: THREE.CanvasTexture;
   roadTex: THREE.CanvasTexture;
   roadBump: THREE.CanvasTexture;
+  roadFillTex: THREE.CanvasTexture;
+  roadFillBump: THREE.CanvasTexture;
+  roadVergeTex: THREE.CanvasTexture;
   ruinsFloorTex: THREE.CanvasTexture;
   ruinsBump: THREE.CanvasTexture;
   ridgeFloorTex: THREE.CanvasTexture;
@@ -3179,105 +3162,189 @@ export function getPixelWorldAssets(): PixelWorldAssets {
     8,
   );
 
-  // 3. WARM OCHRE DIRT ROADS (64x64 worn earth, umber cart ruts, stepping stones & mossy verges)
-  const roadTex = makePixelTexture(
+  // 3. SEAMLESS WARM OCHRE DIRT ROADS (64x64 isotropic packed earth, wrapping cleanly across all edges!)
+  // Zero baked-in green stripes or directional bars so straights, curves, T-junctions & aprons merge seamlessly.
+  const drawSeamlessRoadFill = (
+    px: (x: number, y: number, col: string) => void,
+  ) => {
+    for (let y = 0; y < 64; y++) {
+      for (let x = 0; x < 64; x++) {
+        px(x, y, '#856541');
+      }
+    }
+    const rng = createSeededRandom(303);
+    // Soft organic wrapping ochre mounds & damp umber hollows
+    for (let i = 0; i < 28; i++) {
+      const cx = Math.floor(rng() * 64);
+      const cy = Math.floor(rng() * 64);
+      const rx = 4 + Math.floor(rng() * 7);
+      const ry = 4 + Math.floor(rng() * 7);
+      const col =
+        i % 3 === 0 ? '#96754d' : i % 3 === 1 ? '#745636' : '#7d5f3c';
+      for (let dy = -ry; dy <= ry; dy++) {
+        for (let dx = -rx; dx <= rx; dx++) {
+          const d = (dx * dx) / (rx * rx) + (dy * dy) / (ry * ry);
+          if (d <= 1.0 && (d < 0.6 || ((cx + dx + cy + dy) & 1) === 0)) {
+            px((cx + dx + 64) % 64, (cy + dy + 64) % 64, col);
+          }
+        }
+      }
+    }
+    // Fine gritty warm ochre & sienna dither
+    for (let i = 0; i < 820; i++) {
+      const x = Math.floor(rng() * 64);
+      const y = Math.floor(rng() * 64);
+      const r = rng();
+      px(
+        x,
+        y,
+        r < 0.34
+          ? '#997950'
+          : r < 0.66
+            ? '#705334'
+            : r < 0.88
+              ? '#5e452a'
+              : '#ab8a5d',
+      );
+    }
+    // Subtle scattered weathered cobbles & sunlit pebbles (wrapping cleanly)
+    for (let i = 0; i < 22; i++) {
+      const x = Math.floor(rng() * 64);
+      const y = Math.floor(rng() * 64);
+      const pw = rng() < 0.35 ? 3 : 2;
+      for (let dx = 0; dx < pw; dx++) {
+        px((x + dx) % 64, y, dx === 0 ? '#9c9280' : '#807768');
+        px((x + dx) % 64, (y + 1) % 64, '#736a5c');
+        px((x + dx) % 64, (y + 2) % 64, '#47392a');
+      }
+    }
+  };
+
+  const roadFillTex = makePixelTexture(
+    64,
+    64,
+    (px) => drawSeamlessRoadFill(px),
+    1,
+    1,
+  ).texture;
+  roadFillTex.wrapS = THREE.RepeatWrapping;
+  roadFillTex.wrapT = THREE.RepeatWrapping;
+  roadFillTex.needsUpdate = true;
+
+  const roadFillBump = makePixelBumpTexture(
     64,
     64,
     (px, rect) => {
-      rect(0, 0, 64, 64, '#7d5f3d');
+      rect(0, 0, 64, 64, 138);
       const rng = createSeededRandom(303);
-      // Warm ochre soil mounds & shaded umber troughs
-      for (let i = 0; i < 20; i++) {
-        const cx = 6 + Math.floor(rng() * 52);
+      for (let i = 0; i < 28; i++) {
+        const cx = Math.floor(rng() * 64);
         const cy = Math.floor(rng() * 64);
-        const rw = 4 + Math.floor(rng() * 9);
-        const rh = 4 + Math.floor(rng() * 10);
-        rect(
-          cx,
-          cy,
-          rw,
-          rh,
-          rng() < 0.48 ? '#8f6f49' : '#694e31',
+        const rx = 4 + Math.floor(rng() * 7);
+        const ry = 4 + Math.floor(rng() * 7);
+        const lum = i % 3 === 0 ? 166 : i % 3 === 1 ? 108 : 132;
+        for (let dy = -ry; dy <= ry; dy++) {
+          for (let dx = -rx; dx <= rx; dx++) {
+            const d = (dx * dx) / (rx * rx) + (dy * dy) / (ry * ry);
+            if (d <= 1.0) {
+              px((cx + dx + 64) % 64, (cy + dy + 64) % 64, lum);
+            }
+          }
+        }
+      }
+      for (let i = 0; i < 650; i++) {
+        px(
+          Math.floor(rng() * 64),
+          Math.floor(rng() * 64),
+          94 + Math.floor(rng() * 84),
         );
       }
-      // Twin recessed wagon-wheel ruts meandering gently
-      for (let y = 0; y < 64; y++) {
-        const drift = Math.round(Math.sin((y / 64) * Math.PI * 2) * 1.4);
-        rect(14 + drift, y, 6, 1, '#5d4429');
-        rect(15 + drift, y, 3, 1, '#4f3922');
-        rect(44 + drift, y, 6, 1, '#5d4429');
-        rect(45 + drift, y, 3, 1, '#4f3922');
-      }
-      // Fine gritty warm ochre & sienna dither
-      for (let i = 0; i < 760; i++) {
+      for (let i = 0; i < 22; i++) {
         const x = Math.floor(rng() * 64);
         const y = Math.floor(rng() * 64);
-        const r = rng();
-        px(
-          x,
-          y,
-          r < 0.34
-            ? '#94744c'
-            : r < 0.68
-              ? '#6b5032'
-              : r < 0.88
-                ? '#574027'
-                : '#a8875b',
-        );
-      }
-      // Scattered embedded slate cobbles & sunlit pebbles
-      for (let i = 0; i < 26; i++) {
-        const x = 6 + Math.floor(rng() * 52);
-        const y = Math.floor(rng() * 61);
-        const pw = 2 + (rng() < 0.3 ? 1 : 0);
-        rect(x, y, pw, 2, '#7d7567');
-        px(x, y, '#99907f');
-        rect(x, y + 2, pw, 1, '#423628');
-      }
-      // Organic mossy turf verges encroaching unevenly along road edges
-      for (let y = 0; y < 64; y++) {
-        const lEdge = 3 + Math.floor((Math.sin(y * 0.22) * 0.5 + 0.5) * 3);
-        const rEdge = 3 + Math.floor((Math.cos(y * 0.19 + 1.1) * 0.5 + 0.5) * 3);
-        rect(0, y, lEdge, 1, y % 2 === 0 ? '#3e522e' : '#4a5f36');
-        px(lEdge, y, '#596b3d');
-        rect(64 - rEdge, y, rEdge, 1, y % 2 === 0 ? '#3e522e' : '#4a5f36');
-        px(63 - rEdge, y, '#596b3d');
+        const pw = rng() < 0.35 ? 3 : 2;
+        for (let dx = 0; dx < pw; dx++) {
+          px((x + dx) % 64, y, 232);
+          px((x + dx) % 64, (y + 1) % 64, 210);
+        }
       }
     },
     1,
-    16,
+    1,
+  );
+  roadFillBump.wrapS = THREE.RepeatWrapping;
+  roadFillBump.wrapT = THREE.RepeatWrapping;
+  roadFillBump.needsUpdate = true;
+
+  // Transitional olive-earth road verge border texture (Layer 1 below Layer 2 roadFillTex)
+  // Softens dirt-to-meadow edges around straights, curved corners & junctions cleanly.
+  const roadVergeTex = makePixelTexture(
+    64,
+    64,
+    (px, rect) => {
+      rect(0, 0, 64, 64, '#505734');
+      const rng = createSeededRandom(317);
+      for (let i = 0; i < 24; i++) {
+        const cx = Math.floor(rng() * 64);
+        const cy = Math.floor(rng() * 64);
+        const rx = 4 + Math.floor(rng() * 6);
+        const ry = 4 + Math.floor(rng() * 6);
+        const col = i % 2 === 0 ? '#63563a' : '#404f2d';
+        for (let dy = -ry; dy <= ry; dy++) {
+          for (let dx = -rx; dx <= rx; dx++) {
+            const d = (dx * dx) / (rx * rx) + (dy * dy) / (ry * ry);
+            if (d <= 1.0 && (d < 0.55 || ((cx + dx + cy + dy) & 1) === 0)) {
+              px((cx + dx + 64) % 64, (cy + dy + 64) % 64, col);
+            }
+          }
+        }
+      }
+      for (let i = 0; i < 720; i++) {
+        const r = rng();
+        px(
+          Math.floor(rng() * 64),
+          Math.floor(rng() * 64),
+          r < 0.38 ? '#69583a' : r < 0.72 ? '#455430' : '#58663a',
+        );
+      }
+    },
+    1,
+    1,
+  ).texture;
+  roadVergeTex.wrapS = THREE.RepeatWrapping;
+  roadVergeTex.wrapT = THREE.RepeatWrapping;
+  roadVergeTex.needsUpdate = true;
+
+  // Legacy battle-clearing & fallback alias (repeat 3x3, clean seamless dirt with no baked green stripes)
+  const roadTex = makePixelTexture(
+    64,
+    64,
+    (px) => drawSeamlessRoadFill(px),
+    3,
+    3,
   ).texture;
 
   const roadBump = makePixelBumpTexture(
     64,
     64,
     (px, rect) => {
-      rect(0, 0, 64, 64, 146);
+      rect(0, 0, 64, 64, 138);
       const rng = createSeededRandom(303);
-      for (let y = 0; y < 64; y++) {
-        const drift = Math.round(Math.sin((y / 64) * Math.PI * 2) * 1.4);
-        rect(14 + drift, y, 6, 1, 74); // deep recessed wheel ruts
-        rect(15 + drift, y, 3, 1, 48);
-        rect(44 + drift, y, 6, 1, 74);
-        rect(45 + drift, y, 3, 1, 48);
-      }
       for (let i = 0; i < 650; i++) {
         px(
           Math.floor(rng() * 64),
           Math.floor(rng() * 64),
-          92 + Math.floor(rng() * 88),
+          94 + Math.floor(rng() * 88),
         );
       }
-      for (let i = 0; i < 26; i++) {
-        const x = 6 + Math.floor(rng() * 52);
-        const y = Math.floor(rng() * 61);
-        rect(x, y, 2, 2, 236); // raised cobble stones
+      for (let i = 0; i < 22; i++) {
+        const x = Math.floor(rng() * 64);
+        const y = Math.floor(rng() * 64);
+        rect(x, y, 2, 2, 232);
       }
-      rect(0, 0, 4, 64, 178);
-      rect(60, 0, 4, 64, 178);
     },
-    1,
-    16,
+    3,
+    3,
   );
 
   // 4. WHISPERING RUINS (64x64) — MOODY MOSS & HALF-BURIED WEATHERED SLATE FLAGSTONES
@@ -4394,6 +4461,9 @@ export function getPixelWorldAssets(): PixelWorldAssets {
     cobbleBump,
     roadTex,
     roadBump,
+    roadFillTex,
+    roadFillBump,
+    roadVergeTex,
     ruinsFloorTex,
     ruinsBump,
     ridgeFloorTex,
@@ -5619,5 +5689,426 @@ export function PixelVictoryCrownIcon({size = 16}: {size?: number}) {
     </svg>
   );
 }
+
+/**
+ * Crisp 16-bit golden coin icon for the Tactical Top HUD Bar and Inspector header.
+ */
+export function PixelCoinIcon({size = 13}: {size?: number}) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 10 10"
+      shapeRendering="crispEdges"
+      aria-hidden="true"
+      className="shrink-0 drop-shadow-[0_1px_0_rgba(5,9,30,0.9)]">
+      <rect x="3" y="0" width="4" height="1" fill="#060a1f" />
+      <rect x="1" y="1" width="8" height="8" fill="#060a1f" />
+      <rect x="0" y="3" width="10" height="4" fill="#060a1f" />
+      <rect x="3" y="9" width="4" height="1" fill="#060a1f" />
+      <rect x="3" y="1" width="4" height="8" fill="#f5c451" />
+      <rect x="1" y="3" width="8" height="4" fill="#f5c451" />
+      <rect x="2" y="2" width="6" height="6" fill="#fde047" />
+      <rect x="2" y="2" width="4" height="2" fill="#fef08a" />
+      <rect x="4" y="3" width="2" height="4" fill="#b45309" />
+      <rect x="4" y="3" width="1" height="3" fill="#ffffff" />
+      <rect x="6" y="6" width="2" height="2" fill="#d97706" />
+    </svg>
+  );
+}
+
+/**
+ * Crisp 16-bit location beacon / diamond compass pin for the Top HUD location pill.
+ */
+export function PixelCompassPinIcon({size = 13}: {size?: number}) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 10 10"
+      shapeRendering="crispEdges"
+      aria-hidden="true"
+      className="shrink-0 drop-shadow-[0_1px_0_rgba(5,9,30,0.9)]">
+      <rect x="3" y="0" width="4" height="1" fill="#060a1f" />
+      <rect x="1" y="1" width="8" height="5" fill="#060a1f" />
+      <rect x="2" y="6" width="6" height="2" fill="#060a1f" />
+      <rect x="3" y="8" width="4" height="1" fill="#060a1f" />
+      <rect x="4" y="9" width="2" height="1" fill="#060a1f" />
+      <rect x="3" y="1" width="4" height="5" fill="#fde047" />
+      <rect x="2" y="2" width="6" height="4" fill="#f5c451" />
+      <rect x="3" y="6" width="4" height="2" fill="#d97706" />
+      <rect x="4" y="8" width="2" height="1" fill="#b45309" />
+      <rect x="4" y="2" width="2" height="2" fill="#1d4ed8" />
+      <rect x="4" y="2" width="1" height="1" fill="#ffffff" />
+    </svg>
+  );
+}
+
+/**
+ * Crisp 16-bit tri-fold parchment Realm Map icon shared by the Top HUD and World Map modal.
+ */
+export function PixelMapIcon({size = 13}: {size?: number}) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 12 12"
+      shapeRendering="crispEdges"
+      aria-hidden="true"
+      className="shrink-0">
+      <rect x="0" y="1" width="12" height="10" fill="#060a1f" />
+      <rect x="1" y="2" width="3" height="8" fill="#fef3c7" />
+      <rect x="4" y="3" width="4" height="7" fill="#e6cfa0" />
+      <rect x="8" y="2" width="3" height="8" fill="#fef3c7" />
+      <rect x="4" y="2" width="1" height="8" fill="#b45309" />
+      <rect x="7" y="2" width="1" height="8" fill="#b45309" />
+      <rect x="2" y="4" width="2" height="3" fill="#22c55e" />
+      <rect x="5" y="4" width="2" height="2" fill="#38bdf8" />
+      <rect x="8" y="6" width="2" height="2" fill="#22c55e" />
+      <rect x="5" y="6" width="2" height="2" fill="#ef4444" />
+      <rect x="5" y="5" width="2" height="1" fill="#fde047" />
+    </svg>
+  );
+}
+
+/**
+ * Crisp 16-bit pixel menu bars icon for the Top HUD Menu trigger.
+ */
+export function PixelMenuBarsIcon({size = 12}: {size?: number}) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 10 10"
+      shapeRendering="crispEdges"
+      aria-hidden="true"
+      className="shrink-0">
+      <rect x="0" y="1" width="10" height="2" fill="#060a1f" />
+      <rect x="1" y="1" width="8" height="1" fill="#fde047" />
+      <rect x="0" y="4" width="10" height="2" fill="#060a1f" />
+      <rect x="1" y="4" width="8" height="1" fill="#ffffff" />
+      <rect x="0" y="7" width="10" height="2" fill="#060a1f" />
+      <rect x="1" y="7" width="8" height="1" fill="#ffffff" />
+    </svg>
+  );
+}
+
+/**
+ * Crisp 16-bit pixel shrine crystal icon for World Progress & Stats cards.
+ */
+export function PixelShrineIcon({size = 14}: {size?: number}) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 12 12"
+      shapeRendering="crispEdges"
+      aria-hidden="true"
+      className="shrink-0">
+      <rect x="5" y="0" width="2" height="1" fill="#060a1f" />
+      <rect x="3" y="1" width="6" height="8" fill="#060a1f" />
+      <rect x="2" y="9" width="8" height="3" fill="#060a1f" />
+      <rect x="5" y="1" width="2" height="2" fill="#fef08a" />
+      <rect x="4" y="2" width="4" height="6" fill="#38bdf8" />
+      <rect x="4" y="2" width="2" height="4" fill="#bae6fd" />
+      <rect x="6" y="4" width="2" height="4" fill="#0284c7" />
+      <rect x="3" y="9" width="6" height="2" fill="#cbd5e1" />
+      <rect x="3" y="9" width="6" height="1" fill="#fde047" />
+    </svg>
+  );
+}
+
+/**
+ * Crisp 16-bit bounty scroll & star emblem for Active Bounty HUD and Inspector cards.
+ */
+export function PixelBountyStarIcon({size = 13}: {size?: number}) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 10 10"
+      shapeRendering="crispEdges"
+      aria-hidden="true"
+      className="shrink-0 drop-shadow-[0_1px_0_rgba(5,9,30,0.9)]">
+      <rect x="4" y="0" width="2" height="10" fill="#060a1f" />
+      <rect x="0" y="4" width="10" height="2" fill="#060a1f" />
+      <rect x="2" y="2" width="6" height="6" fill="#060a1f" />
+      <rect x="4" y="1" width="2" height="8" fill="#fde047" />
+      <rect x="1" y="4" width="8" height="2" fill="#fde047" />
+      <rect x="3" y="3" width="4" height="4" fill="#fef08a" />
+      <rect x="4" y="4" width="2" height="2" fill="#ffffff" />
+    </svg>
+  );
+}
+
+/**
+ * Crisp 16-bit weapon slot icon (WPN) for the High-Contrast Guild Ledger.
+ */
+export function PixelWeaponSlotIcon({size = 13}: {size?: number}) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 10 10"
+      shapeRendering="crispEdges"
+      aria-hidden="true"
+      className="shrink-0">
+      <rect x="6" y="0" width="4" height="4" fill="#060a1f" />
+      <rect x="4" y="2" width="4" height="4" fill="#060a1f" />
+      <rect x="2" y="4" width="4" height="4" fill="#060a1f" />
+      <rect x="0" y="6" width="4" height="4" fill="#060a1f" />
+      <rect x="7" y="1" width="2" height="2" fill="#ffffff" />
+      <rect x="5" y="3" width="2" height="2" fill="#e2e8f0" />
+      <rect x="3" y="5" width="2" height="2" fill="#cbd5e1" />
+      <rect x="2" y="4" width="1" height="3" fill="#fde047" />
+      <rect x="3" y="7" width="3" height="1" fill="#fde047" />
+      <rect x="1" y="7" width="2" height="2" fill="#b45309" />
+    </svg>
+  );
+}
+
+/**
+ * Crisp 16-bit armor slot icon (ARM) for the High-Contrast Guild Ledger.
+ */
+export function PixelArmorSlotIcon({size = 13}: {size?: number}) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 10 10"
+      shapeRendering="crispEdges"
+      aria-hidden="true"
+      className="shrink-0">
+      <rect x="1" y="0" width="8" height="9" fill="#060a1f" />
+      <rect x="2" y="1" width="2" height="2" fill="#bae6fd" />
+      <rect x="6" y="1" width="2" height="2" fill="#7dd3fc" />
+      <rect x="2" y="3" width="6" height="5" fill="#38bdf8" />
+      <rect x="3" y="3" width="4" height="2" fill="#e0f2fe" />
+      <rect x="4" y="5" width="2" height="3" fill="#0284c7" />
+      <rect x="2" y="7" width="6" height="1" fill="#fde047" />
+    </svg>
+  );
+}
+
+/**
+ * Crisp 16-bit relic slot icon (RLC) for the High-Contrast Guild Ledger.
+ */
+export function PixelRelicSlotIcon({size = 13}: {size?: number}) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 10 10"
+      shapeRendering="crispEdges"
+      aria-hidden="true"
+      className="shrink-0">
+      <rect x="3" y="0" width="4" height="2" fill="#060a1f" />
+      <rect x="2" y="2" width="6" height="6" fill="#060a1f" />
+      <rect x="3" y="8" width="4" height="2" fill="#060a1f" />
+      <rect x="4" y="1" width="2" height="1" fill="#fde047" />
+      <rect x="3" y="3" width="4" height="4" fill="#34d399" />
+      <rect x="3" y="3" width="2" height="2" fill="#d1fae5" />
+      <rect x="5" y="5" width="2" height="2" fill="#059669" />
+      <rect x="4" y="8" width="2" height="1" fill="#fde047" />
+    </svg>
+  );
+}
+
+/**
+ * Crisp 16-bit healing heart-plus emblem for the HEAL ALL action button.
+ */
+export function PixelHealHeartIcon({size = 13}: {size?: number}) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 10 10"
+      shapeRendering="crispEdges"
+      aria-hidden="true"
+      className="shrink-0">
+      <rect x="1" y="1" width="3" height="2" fill="#060a1f" />
+      <rect x="6" y="1" width="3" height="2" fill="#060a1f" />
+      <rect x="0" y="2" width="10" height="4" fill="#060a1f" />
+      <rect x="1" y="6" width="8" height="2" fill="#060a1f" />
+      <rect x="3" y="8" width="4" height="2" fill="#060a1f" />
+      <rect x="2" y="2" width="2" height="2" fill="#4ade80" />
+      <rect x="6" y="2" width="2" height="2" fill="#4ade80" />
+      <rect x="1" y="3" width="8" height="3" fill="#22c55e" />
+      <rect x="2" y="6" width="6" height="1" fill="#16a34a" />
+      <rect x="4" y="7" width="2" height="2" fill="#15803d" />
+      <rect x="4" y="3" width="2" height="4" fill="#ffffff" />
+      <rect x="3" y="4" width="4" height="2" fill="#ffffff" />
+    </svg>
+  );
+}
+
+/**
+ * Crisp 16-bit treasure chest icon for the Realm Map header counter.
+ */
+export function PixelChestIcon({size = 12}: {size?: number}) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 10 10"
+      shapeRendering="crispEdges"
+      aria-hidden="true"
+      className="shrink-0">
+      <rect x="0" y="1" width="10" height="8" fill="#060a1f" />
+      <rect x="1" y="2" width="8" height="2" fill="#d97706" />
+      <rect x="1" y="2" width="8" height="1" fill="#f59e0b" />
+      <rect x="1" y="4" width="8" height="1" fill="#fde047" />
+      <rect x="1" y="5" width="8" height="3" fill="#92400e" />
+      <rect x="4" y="4" width="2" height="2" fill="#fef08a" />
+      <rect x="4" y="5" width="2" height="1" fill="#b45309" />
+    </svg>
+  );
+}
+
+/**
+ * Crisp 16-bit glowing Lore Monolith tablet icon for the Realm Map header counter.
+ */
+export function PixelLoreIcon({size = 12}: {size?: number}) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 10 10"
+      shapeRendering="crispEdges"
+      aria-hidden="true"
+      className="shrink-0">
+      <rect x="2" y="0" width="6" height="10" fill="#060a1f" />
+      <rect x="1" y="8" width="8" height="2" fill="#060a1f" />
+      <rect x="3" y="1" width="4" height="7" fill="#475569" />
+      <rect x="3" y="1" width="2" height="7" fill="#64748b" />
+      <rect x="4" y="2" width="2" height="5" fill="#38bdf8" />
+      <rect x="4" y="3" width="1" height="3" fill="#e0f2fe" />
+      <rect x="2" y="8" width="6" height="1" fill="#94a3b8" />
+    </svg>
+  );
+}
+
+/**
+ * Crisp 16-bit crackling campfire icon for Realm Map camp fast-travel buttons.
+ */
+export function PixelCampfireIcon({size = 12}: {size?: number}) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 10 10"
+      shapeRendering="crispEdges"
+      aria-hidden="true"
+      className="shrink-0">
+      <rect x="4" y="0" width="2" height="2" fill="#fde047" />
+      <rect x="3" y="2" width="4" height="2" fill="#fb923c" />
+      <rect x="2" y="4" width="6" height="3" fill="#ef4444" />
+      <rect x="4" y="4" width="2" height="2" fill="#fef08a" />
+      <rect x="1" y="7" width="8" height="2" fill="#7c4a21" />
+      <rect x="2" y="8" width="6" height="1" fill="#45240e" />
+    </svg>
+  );
+}
+
+/**
+ * Crisp 16-bit Auto-Battle crossed-spark icon for the Battle Turn Order strip.
+ */
+export function PixelAutoBattleIcon({size = 11}: {size?: number}) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 10 10"
+      shapeRendering="crispEdges"
+      aria-hidden="true"
+      className="shrink-0">
+      <rect x="2" y="1" width="6" height="2" fill="#060a1f" />
+      <rect x="1" y="2" width="2" height="5" fill="#060a1f" />
+      <rect x="7" y="3" width="2" height="5" fill="#060a1f" />
+      <rect x="2" y="7" width="6" height="2" fill="#060a1f" />
+      <rect x="3" y="1" width="4" height="1" fill="#fde047" />
+      <rect x="6" y="1" width="2" height="2" fill="#fef08a" />
+      <rect x="2" y="2" width="1" height="4" fill="#38bdf8" />
+      <rect x="7" y="4" width="1" height="4" fill="#38bdf8" />
+      <rect x="3" y="8" width="4" height="1" fill="#fde047" />
+      <rect x="2" y="7" width="2" height="2" fill="#fef08a" />
+    </svg>
+  );
+}
+
+/**
+ * Crisp 16-bit fast-forward double chevron icon for Battle Speed (1x / 2x) toggle.
+ */
+export function PixelSpeedIcon({size = 11}: {size?: number}) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 10 10"
+      shapeRendering="crispEdges"
+      aria-hidden="true"
+      className="shrink-0">
+      <rect x="0" y="1" width="4" height="8" fill="#060a1f" />
+      <rect x="5" y="1" width="4" height="8" fill="#060a1f" />
+      <rect x="1" y="2" width="1" height="6" fill="#fde047" />
+      <rect x="2" y="3" width="1" height="4" fill="#fde047" />
+      <rect x="3" y="4" width="1" height="2" fill="#fef08a" />
+      <rect x="6" y="2" width="1" height="6" fill="#fde047" />
+      <rect x="7" y="3" width="1" height="4" fill="#fde047" />
+      <rect x="8" y="4" width="1" height="2" fill="#fef08a" />
+    </svg>
+  );
+}
+
+/**
+ * Crisp 16-bit arcane spell star icon for the Battle Skills command.
+ */
+export function PixelSkillCmdIcon({size = 11}: {size?: number}) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 10 10"
+      shapeRendering="crispEdges"
+      aria-hidden="true"
+      className="shrink-0">
+      <rect x="4" y="0" width="2" height="10" fill="#060a1f" />
+      <rect x="0" y="4" width="10" height="2" fill="#060a1f" />
+      <rect x="2" y="2" width="6" height="6" fill="#060a1f" />
+      <rect x="4" y="1" width="2" height="8" fill="#38bdf8" />
+      <rect x="1" y="4" width="8" height="2" fill="#38bdf8" />
+      <rect x="3" y="3" width="4" height="4" fill="#bae6fd" />
+      <rect x="4" y="4" width="2" height="2" fill="#ffffff" />
+    </svg>
+  );
+}
+
+/**
+ * Crisp 16-bit apothecary potion flask icon for the Battle Items command.
+ */
+export function PixelBagCmdIcon({size = 11}: {size?: number}) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 10 10"
+      shapeRendering="crispEdges"
+      aria-hidden="true"
+      className="shrink-0">
+      <rect x="3" y="0" width="4" height="3" fill="#060a1f" />
+      <rect x="2" y="3" width="6" height="6" fill="#060a1f" />
+      <rect x="3" y="9" width="4" height="1" fill="#060a1f" />
+      <rect x="4" y="1" width="2" height="1" fill="#f5c451" />
+      <rect x="4" y="2" width="2" height="1" fill="#e2e8f0" />
+      <rect x="3" y="4" width="4" height="4" fill="#22c55e" />
+      <rect x="3" y="4" width="2" height="2" fill="#86efac" />
+      <rect x="4" y="8" width="2" height="1" fill="#16a34a" />
+    </svg>
+  );
+}
+
+
+
+
 
 

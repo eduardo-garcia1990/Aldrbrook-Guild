@@ -9,29 +9,75 @@ import {
   getSoftOvalShadowTexture,
 } from './pixelSprites';
 import type {EnemyArchetype} from './types';
-import {sampleSpriteWarmth} from './worldLights';
+import {
+  getSharedAmbientQuadGeometry,
+  sampleSpriteWarmth,
+} from './worldLights';
 
 const tempMonsterPos = new THREE.Vector3();
 
-export function getMonsterDisplayHeight(
-  archetype: EnemyArchetype,
-  scale = 1,
-): number {
-  const isBoss =
+function isBossArchetype(archetype: EnemyArchetype): boolean {
+  return (
     archetype === 'moss_boss' ||
     archetype === 'warlord_boss' ||
     archetype === 'wyvern_boss' ||
     archetype === 'overlord_boss' ||
     archetype === 'frost_sovereign_boss' ||
-    archetype === 'abyssal_leviathan_boss';
-  const isMajor =
+    archetype === 'abyssal_leviathan_boss'
+  );
+}
+
+function isMajorArchetype(archetype: EnemyArchetype): boolean {
+  return (
     archetype === 'golem' ||
     archetype === 'drake' ||
     archetype === 'sea_serpent' ||
     archetype === 'kraken_spawn' ||
-    archetype === 'frost_stalker';
+    archetype === 'frost_stalker' ||
+    archetype === 'cerberus_green' ||
+    archetype === 'cerberus_red' ||
+    archetype === 'cerberus_black' ||
+    archetype === 'cerberus_white' ||
+    archetype === 'ooze_black' ||
+    archetype === 'magma_ooze' ||
+    archetype === 'mire_ooze' ||
+    archetype === 'boneworm_black' ||
+    archetype === 'boneworm_white'
+  );
+}
+
+function isFloatingArchetype(archetype: EnemyArchetype): boolean {
+  return (
+    archetype === 'drake' ||
+    archetype === 'wyvern_boss' ||
+    archetype === 'overlord_boss' ||
+    archetype === 'frost_sovereign_boss' ||
+    archetype === 'mire_wraith' ||
+    archetype === 'cinder_wraith' ||
+    archetype === 'frost_wraith' ||
+    archetype === 'void_wraith' ||
+    archetype === 'crypt_acolyte' ||
+    archetype === 'abyssal_crystal'
+  );
+}
+
+function isBouncingSlimeArchetype(archetype: EnemyArchetype): boolean {
+  return (
+    archetype === 'slime' ||
+    archetype === 'cinder_slime' ||
+    archetype === 'frost_slime'
+  );
+}
+
+export function getMonsterDisplayHeight(
+  archetype: EnemyArchetype,
+  scale = 1,
+): number {
+  const isBoss = isBossArchetype(archetype);
+  const isMajor = isMajorArchetype(archetype);
   const baseSize = isBoss ? 4.35 : isMajor ? 2.95 : 2.35;
-  return baseSize * scale;
+  const hoverHeadroom = isFloatingArchetype(archetype) ? 0.34 : 0;
+  return (baseSize + hoverHeadroom) * scale;
 }
 
 export interface MonsterVisualProps {
@@ -51,8 +97,9 @@ export interface MonsterVisualProps {
 
 /**
  * Crisp 16-bit pixel-art monster billboard sprite illuminated by 3D scene lighting.
- * Shrine Bosses & major monsters render as massive intricately shaded sprites towering
- * over the four heroes, with soft oval ground contact shadows and subtle breathing/idle animations.
+ * Supports 64x64 sprite-sheet-64x64.png monsters & individual variants as well as
+ * towering 48x48 Shrine/Endgame Bosses with strict NearestFilter rendering, soft oval
+ * ground contact shadows, hit-flash feedback, breathing idle animation, and BROKEN overlays.
  */
 export const MonsterVisual = forwardRef<THREE.Group, MonsterVisualProps>(
   function MonsterVisual(
@@ -77,6 +124,7 @@ export const MonsterVisual = forwardRef<THREE.Group, MonsterVisualProps>(
     );
     const ovalShadowTex = useMemo(() => getSoftOvalShadowTexture(), []);
     const stateOverlays = useMemo(() => getCombatStateOverlays(), []);
+    const sharedQuadGeo = useMemo(() => getSharedAmbientQuadGeometry(), []);
     const matRef = useRef<THREE.MeshStandardMaterial>(null);
     const breathRootRef = useRef<THREE.Group>(null);
     const spriteGroupRef = useRef<THREE.Group>(null);
@@ -86,24 +134,10 @@ export const MonsterVisual = forwardRef<THREE.Group, MonsterVisualProps>(
     const highlightRingRef = useRef<THREE.Mesh>(null);
     const highlightArrowRef = useRef<THREE.Mesh>(null);
 
-    const isFlying =
-      archetype === 'drake' ||
-      archetype === 'wyvern_boss' ||
-      archetype === 'overlord_boss' ||
-      archetype === 'frost_sovereign_boss';
-    const isBoss =
-      archetype === 'moss_boss' ||
-      archetype === 'warlord_boss' ||
-      archetype === 'wyvern_boss' ||
-      archetype === 'overlord_boss' ||
-      archetype === 'frost_sovereign_boss' ||
-      archetype === 'abyssal_leviathan_boss';
-    const isMajor =
-      archetype === 'golem' ||
-      archetype === 'drake' ||
-      archetype === 'sea_serpent' ||
-      archetype === 'kraken_spawn' ||
-      archetype === 'frost_stalker';
+    const isFlying = isFloatingArchetype(archetype);
+    const isBouncer = isBouncingSlimeArchetype(archetype);
+    const isBoss = isBossArchetype(archetype);
+    const isMajor = isMajorArchetype(archetype);
 
     const baseSize = isBoss ? 4.35 : isMajor ? 2.95 : 2.35;
     const shadowW = isBoss ? 3.55 : isMajor ? 2.35 : 1.75;
@@ -115,12 +149,15 @@ export const MonsterVisual = forwardRef<THREE.Group, MonsterVisualProps>(
       // Feet-anchored breathing squash/stretch OR stunned dizzy wobble when BROKEN!
       if (breathRootRef.current) {
         if (isBroken) {
-          // Subtle off-balance dizzy/stunned wobble while keeping feet grounded on oval shadow
           const wobble = Math.sin(t * 6.4);
           const swayX = Math.sin(t * 3.2) * (isBoss ? 0.16 : 0.13);
           const slumpWave = Math.sin(t * 5.0);
           breathRootRef.current.position.set(swayX, 0, 0);
-          breathRootRef.current.rotation.set(0, 0, wobble * (isBoss ? 0.08 : 0.11));
+          breathRootRef.current.rotation.set(
+            0,
+            0,
+            wobble * (isBoss ? 0.08 : 0.11),
+          );
           breathRootRef.current.scale.set(
             1.04 - slumpWave * 0.015,
             0.93 + slumpWave * 0.025,
@@ -130,8 +167,10 @@ export const MonsterVisual = forwardRef<THREE.Group, MonsterVisualProps>(
           const breathFreq = isBoss ? 2.1 : isMajor ? 2.5 : 3.0;
           const breathWave = Math.sin(t * breathFreq);
           const focusBoost = isHighlighted ? 1.045 : 1.0;
-          const sy = (1.0 + breathWave * (isBoss ? 0.026 : 0.022)) * focusBoost;
-          const sx = (1.0 - breathWave * (isBoss ? 0.013 : 0.011)) * focusBoost;
+          const sy =
+            (1.0 + breathWave * (isBoss ? 0.026 : 0.022)) * focusBoost;
+          const sx =
+            (1.0 - breathWave * (isBoss ? 0.013 : 0.011)) * focusBoost;
           breathRootRef.current.position.x = THREE.MathUtils.lerp(
             breathRootRef.current.position.x,
             0,
@@ -175,7 +214,7 @@ export const MonsterVisual = forwardRef<THREE.Group, MonsterVisualProps>(
             : 0
           : isFlying
             ? 0.34 + Math.sin(t * 3.1) * 0.22
-            : archetype === 'slime'
+            : isBouncer
               ? Math.abs(Math.sin(t * 4.2)) * 0.18
               : 0;
         const attackLift = isAttacking ? 0.18 : 0;
@@ -194,8 +233,8 @@ export const MonsterVisual = forwardRef<THREE.Group, MonsterVisualProps>(
             0.26,
           );
           brokenShieldRef.current.rotation.z = Math.sin(t * 6.4) * 0.09;
-          const pulse = 0.94 + Math.sin(t * 7.5) * 0.08;
-          brokenShieldRef.current.scale.setScalar(pulse);
+          const pulse = (0.94 + Math.sin(t * 7.5) * 0.08) * (baseSize * 0.52);
+          brokenShieldRef.current.scale.set(pulse, pulse, 1);
         }
       }
 
@@ -225,8 +264,9 @@ export const MonsterVisual = forwardRef<THREE.Group, MonsterVisualProps>(
         } else {
           // 4-step breathing idle cycle (slowed/dazed when BROKEN)
           const cycle =
-            Math.floor(t * (isBroken ? 1.8 : isFlying ? 4.2 : isBoss ? 2.6 : 3.0)) %
-            4;
+            Math.floor(
+              t * (isBroken ? 1.8 : isFlying ? 4.2 : isBoss ? 2.6 : 3.0),
+            ) % 4;
           nextTex =
             cycle === 1
               ? sprites.idleB
@@ -244,12 +284,10 @@ export const MonsterVisual = forwardRef<THREE.Group, MonsterVisualProps>(
           matRef.current.emissive.set('#fef08a');
           matRef.current.emissiveIntensity = 0.48;
         } else if (isHighlighted) {
-          // Crisp golden rim illumination when hovering ORDER badge or targeting this enemy
           matRef.current.color.set('#ffffff');
           matRef.current.emissive.set('#fde047');
           matRef.current.emissiveIntensity = 0.28 + Math.sin(t * 8.5) * 0.09;
         } else if (isBroken) {
-          // Slight stunned amber-slate dim so BROKEN vulnerability reads immediately
           matRef.current.color.set('#d6d3e6');
           matRef.current.emissive.set('#fb923c');
           matRef.current.emissiveIntensity = 0.12 + Math.sin(t * 7) * 0.06;
@@ -273,9 +311,12 @@ export const MonsterVisual = forwardRef<THREE.Group, MonsterVisualProps>(
         position={position}
         rotation={rotation}
         scale={[scale, scale, scale]}>
-        {/* Soft feathered oval ground contact shadow */}
-        <mesh position={[0, 0.03, 0]} rotation={[-Math.PI / 2, 0, 0]}>
-          <planeGeometry args={[shadowW, shadowD]} />
+        {/* Soft feathered oval ground contact shadow (pooled quad) */}
+        <mesh
+          geometry={sharedQuadGeo}
+          position={[0, 0.03, 0]}
+          rotation={[-Math.PI / 2, 0, 0]}
+          scale={[shadowW, shadowD, 1]}>
           <meshBasicMaterial
             map={ovalShadowTex}
             transparent
@@ -326,8 +367,11 @@ export const MonsterVisual = forwardRef<THREE.Group, MonsterVisualProps>(
         {/* Feet-anchored subtle breathing & BROKEN dizzy-wobble container */}
         <group ref={breathRootRef} position={[0, 0, 0]}>
           <group ref={spriteGroupRef} position={[0, baseSize / 2, 0]}>
-            <mesh castShadow receiveShadow>
-              <planeGeometry args={[baseSize, baseSize]} />
+            <mesh
+              geometry={sharedQuadGeo}
+              scale={[baseSize, baseSize, 1]}
+              castShadow
+              receiveShadow>
               <meshStandardMaterial
                 ref={matRef}
                 map={sprites.idleA}
@@ -345,10 +389,11 @@ export const MonsterVisual = forwardRef<THREE.Group, MonsterVisualProps>(
           {/* Cracked-Shield Pixel Overlay displayed over BROKEN enemies */}
           <mesh
             ref={brokenShieldRef}
+            geometry={sharedQuadGeo}
             visible={false}
             position={[0, baseSize * 0.5, 0.26]}
+            scale={[baseSize * 0.52, baseSize * 0.52, 1]}
             renderOrder={3}>
-            <planeGeometry args={[baseSize * 0.52, baseSize * 0.52]} />
             <meshBasicMaterial
               map={stateOverlays.crackedShield}
               alphaTest={0.45}
@@ -362,12 +407,12 @@ export const MonsterVisual = forwardRef<THREE.Group, MonsterVisualProps>(
           {/* Orbiting 16-Bit Dizzy/Stunned Pixel Stars above BROKEN enemy's head */}
           <mesh
             ref={dizzyStarsRef}
+            geometry={sharedQuadGeo}
             visible={false}
             position={[0, baseSize * 0.96, 0.28]}
+            scale={[baseSize * 0.72, baseSize * 0.29, 1]}
             renderOrder={3}>
-            <planeGeometry args={[baseSize * 0.72, baseSize * 0.29]} />
             <meshBasicMaterial
-              ref={dizzyStarsMatRef}
               map={stateOverlays.dizzyStarsA}
               alphaTest={0.25}
               transparent

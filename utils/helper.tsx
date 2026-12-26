@@ -208,18 +208,39 @@ export function useOverlayFocusNavigation(
       if (!isBlockedByExternalScope && !alreadyFocusedInside) {
         const focusables = Array.from(
           container.querySelectorAll<HTMLElement>(
-            'button:not([disabled]), [data-tv-focusable]',
+            'button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), a[href], [tabindex]:not([tabindex="-1"]), [data-tv-focusable]',
           ),
-        );
+        ).filter(isVisible);
         const target =
           container.querySelector<HTMLElement>(
             '[data-testid="start-button"]',
           ) ??
-          focusables.find(isVisible) ??
+          container.querySelector<HTMLElement>('[autofocus]') ??
           focusables[0];
         target?.focus();
       }
     }
+
+    const TABBABLE_SELECTOR =
+      'button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), a[href], [tabindex]:not([tabindex="-1"]), [data-tv-focusable]';
+
+    const handleFocusIn = (e: FocusEvent) => {
+      const currentContainer = containerRef.current;
+      if (!currentContainer || !isVisible(currentContainer)) return;
+      const topmost = getTopmostOverlay();
+      if (topmost && topmost !== currentContainer) return;
+      const target = e.target;
+      if (
+        target instanceof HTMLElement &&
+        !currentContainer.contains(target) &&
+        !target.closest('[data-overlay-container]')
+      ) {
+        const tabbables = Array.from(
+          currentContainer.querySelectorAll<HTMLElement>(TABBABLE_SELECTOR),
+        ).filter(isVisible);
+        tabbables[0]?.focus();
+      }
+    };
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;
@@ -227,9 +248,34 @@ export function useOverlayFocusNavigation(
       const currentContainer = containerRef.current;
       if (!currentContainer || !isVisible(currentContainer)) return;
 
-      // Only the topmost visible overlay handles keyboard navigation
+      // Only the topmost visible overlay handles keyboard navigation & Tab focus trapping
       const topmost = getTopmostOverlay();
       if (topmost && topmost !== currentContainer) return;
+
+      // Strict Tab / Shift+Tab focus trap inside the topmost modal overlay
+      if (e.key === 'Tab' || e.code === 'Tab') {
+        const tabbables = Array.from(
+          currentContainer.querySelectorAll<HTMLElement>(TABBABLE_SELECTOR),
+        ).filter(isVisible);
+        if (tabbables.length === 0) {
+          e.preventDefault();
+          return;
+        }
+        const activeEl = document.activeElement as HTMLElement | null;
+        const curIdx = activeEl ? tabbables.indexOf(activeEl) : -1;
+        e.preventDefault();
+        if (e.shiftKey) {
+          const prevIdx = curIdx <= 0 ? tabbables.length - 1 : curIdx - 1;
+          tabbables[prevIdx]?.focus();
+          tabbables[prevIdx]?.scrollIntoView({block: 'nearest'});
+        } else {
+          const nextIdx =
+            curIdx < 0 || curIdx >= tabbables.length - 1 ? 0 : curIdx + 1;
+          tabbables[nextIdx]?.focus();
+          tabbables[nextIdx]?.scrollIntoView({block: 'nearest'});
+        }
+        return;
+      }
 
       const active = document.activeElement;
       const editing = isEditableElement(active);
@@ -317,8 +363,10 @@ export function useOverlayFocusNavigation(
       gameAudio.playMenuNav();
     };
 
+    document.addEventListener('focusin', handleFocusIn, true);
     window.addEventListener('keydown', handleKeyDown);
     return () => {
+      document.removeEventListener('focusin', handleFocusIn, true);
       window.removeEventListener('keydown', handleKeyDown);
     };
   }, [containerRef, autoFocus]);
@@ -504,7 +552,39 @@ export function MenuOverlay({
         ? document.activeElement
         : null;
     return () => {
-      if (previousActive && previousActive.isConnected) {
+      const remainingTopmost = getTopmostOverlay();
+      if (remainingTopmost) {
+        // Restoring focus inside a parent stacked modal (e.g. Confirm Dialog -> Pause Menu)
+        if (
+          previousActive &&
+          previousActive.isConnected &&
+          remainingTopmost.contains(previousActive) &&
+          isVisible(previousActive)
+        ) {
+          previousActive.focus();
+          return;
+        }
+        const fallback = Array.from(
+          remainingTopmost.querySelectorAll<HTMLElement>(
+            'button:not([disabled]), input:not([disabled]), textarea:not([disabled]), [data-tv-focusable]',
+          ),
+        ).find(isVisible);
+        fallback?.focus();
+        return;
+      }
+
+      // No modal remains open: restore focus to gameplay viewport so Space/Enter
+      // never accidentally re-clicks a HUD button (e.g. Map/Menu/Run) on resume.
+      const viewport = document.querySelector<HTMLElement>(
+        '[data-game-viewport="true"]',
+      );
+      if (viewport) {
+        viewport.focus({preventScroll: true});
+      } else if (
+        previousActive &&
+        previousActive.isConnected &&
+        isVisible(previousActive)
+      ) {
         previousActive.focus();
       }
     };
@@ -1285,6 +1365,30 @@ class GameAudio {
     return 1 + (Math.random() * 2 - 1) * amount;
   }
 
+  /**
+   * Requests a brief, smooth background music duck from RetroMusicPlayer when
+   * an important SFX fanfare or dramatic stinger plays. No-ops when SFX are muted.
+   */
+  private emitMusicDuck(gain: number, holdMs: number, releaseMs = 340): void {
+    if (
+      this.muted ||
+      isDocumentHidden() ||
+      typeof window === 'undefined' ||
+      typeof window.dispatchEvent !== 'function'
+    ) {
+      return;
+    }
+    try {
+      window.dispatchEvent(
+        new CustomEvent('alderbrook-audio-duck', {
+          detail: {gain, holdMs, releaseMs},
+        }),
+      );
+    } catch {
+      // Ignore event dispatch errors in restricted runtimes.
+    }
+  }
+
   // --- Sound effects ---------------------------------------------------------
 
   /** Generic one-shot tone — escape hatch for custom blips. */
@@ -1415,6 +1519,7 @@ class GameAudio {
   playLevelUpStinger() {
     const b = this.begin();
     if (!b) return;
+    this.emitMusicDuck(0.32, 950, 380);
     const v = this.vary();
     const notes = [261.63, 329.63, 392.00, 523.25, 659.25, 783.99, 1046.50];
     notes.forEach((freq, i) => {
@@ -1435,6 +1540,7 @@ class GameAudio {
   playVictoryFanfare() {
     const b = this.begin();
     if (!b) return;
+    this.emitMusicDuck(0.28, 1050, 420);
     const v = this.vary();
     const notes = [261.63, 329.63, 392.00, 523.25];
     notes.forEach((freq, i) => {
@@ -1450,6 +1556,7 @@ class GameAudio {
   playDefeatMotif() {
     const b = this.begin();
     if (!b) return;
+    this.emitMusicDuck(0.22, 1050, 420);
     const v = this.vary();
     const notes = [311.13, 261.63, 246.94, 196.00];
     notes.forEach((freq, i) => {
@@ -1547,6 +1654,7 @@ class GameAudio {
   playShieldBreakShatter(delaySec = 0) {
     const b = this.begin();
     if (!b) return;
+    this.emitMusicDuck(0.42, 420 + Math.round(Math.max(0, delaySec) * 1000), 280);
     const t0 = b.now + Math.max(0, delaySec);
     const v = this.vary(0.025);
     // Deep bass stun thud
@@ -1575,6 +1683,7 @@ class GameAudio {
   playBossChargeTelegraph() {
     const b = this.begin();
     if (!b) return;
+    this.emitMusicDuck(0.36, 560, 320);
     const t0 = b.now;
     const v = this.vary(0.02);
     // Menacing rising low-end energy charge swell
@@ -1593,6 +1702,7 @@ class GameAudio {
   playCampfireRest() {
     const b = this.begin();
     if (!b) return;
+    this.emitMusicDuck(0.24, 960, 460);
     const t0 = b.now;
     const v = this.vary(0.025);
     // Warm hearth crackle pops & soft ember glow
@@ -1628,6 +1738,7 @@ class GameAudio {
   playInnSleepMelody() {
     const b = this.begin();
     if (!b) return;
+    this.emitMusicDuck(0.18, 1720, 520);
     const t0 = b.now;
     const v = this.vary(0.015);
     // Soft descending evening lullaby (C major: G5 -> E5 -> C5 -> D5 -> B4 -> A4 -> G4)
@@ -1664,6 +1775,7 @@ class GameAudio {
   playLevelUpFanfare() {
     const b = this.begin();
     if (!b) return;
+    this.emitMusicDuck(0.24, 1120, 440);
     const v = this.vary(0.02);
     const seq: Array<[number, number, number]> = [
       [523.25, 0.0, 0.09],
@@ -1685,6 +1797,7 @@ class GameAudio {
   playStoneGrind() {
     const b = this.begin();
     if (!b) return;
+    this.emitMusicDuck(0.35, 1180, 400);
     const t0 = b.now;
     const v = this.vary(0.03);
     // Floor pressure-plate click latch

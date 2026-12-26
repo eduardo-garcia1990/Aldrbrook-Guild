@@ -17,15 +17,24 @@ import {
   getEquippedWeaponSprite,
   getPixelWorldAssets,
 } from './pixelSprites';
-import type {BattleState, HeroMember} from './types';
-import {disposeTransientObjectTree} from './utils';
+import type {BattleState, DungeonId, HeroMember, SkillDef} from './types';
+import {
+  disposeTransientObjectTree,
+  getSkillShieldBreakPreview,
+  hasLivingAbyssalCrystals,
+} from './utils';
+import {
+  getSharedAmbientQuadGeometry,
+  getSharedUnitBoxGeometry,
+  getWarmLightPoolTexture,
+} from './worldLights';
 import {BATTLE_ARENA_X} from './worldTerrain';
 
 const ARENA_X = BATTLE_ARENA_X;
 
 // Pre-allocated scratch vectors & layout buffers for zero-GC screen-space plate projection & collision avoidance
 const projVec = new THREE.Vector3();
-const MAX_ENEMY_SLOTS = 4;
+const MAX_ENEMY_SLOTS = 6;
 interface PlateLayout {
   idx: number;
   cx: number;
@@ -49,18 +58,21 @@ const plateLayouts: PlateLayout[] = Array.from({length: MAX_ENEMY_SLOTS}, () => 
   spriteBottom: 0,
 }));
 
+// Widened staggered classic RPG diagonal echelon so every party member occupies a distinct X column
+// AND generous Z depth separation — zero silhouette overlap across idle, lunge, guard, and kneel stances
+// while remaining safely inside the left arena edge on both 360px portrait phones and 16:9 desktops!
 const HERO_SLOTS_LANDSCAPE: Array<[number, number, number]> = [
-  [ARENA_X - 3.65, 0, -2.55],
-  [ARENA_X - 4.15, 0, -0.85],
-  [ARENA_X - 4.15, 0, 0.85],
-  [ARENA_X - 3.65, 0, 2.55],
+  [ARENA_X - 3.65, 0, -3.75], // Slot 0: Back-inner
+  [ARENA_X - 5.65, 0, -1.35], // Slot 1: Mid-back-outer
+  [ARENA_X - 3.55, 0, 1.15], // Slot 2: Mid-front-inner
+  [ARENA_X - 5.15, 0, 3.35], // Slot 3: Front-outer
 ];
 
 const HERO_SLOTS_PORTRAIT: Array<[number, number, number]> = [
-  [ARENA_X - 2.15, 0, -2.55],
-  [ARENA_X - 2.55, 0, -0.85],
-  [ARENA_X - 2.55, 0, 0.85],
-  [ARENA_X - 2.15, 0, 2.45],
+  [ARENA_X - 2.25, 0, -4.4], // Slot 0: Back-inner
+  [ARENA_X - 4.45, 0, -1.85], // Slot 1: Mid-back-outer
+  [ARENA_X - 1.95, 0, 1.25], // Slot 2: Mid-front-inner
+  [ARENA_X - 3.25, 0, 3.55], // Slot 3: Front-outer (inward enough for clean left margin)
 ];
 
 export function getBattleHeroSlot(
@@ -105,61 +117,94 @@ export function computeUltimateDimFactor(
 }
 
 /**
- * Well-separated, distinct X/Z enemy formations.
- * Every enemy occupies a unique horizontal screen column AND staggered Z depth
- * so monster sprites and their floating HP/Shield bars never stack on top of each other.
+ * Widened, distinct X/Z enemy formations.
+ * Every enemy occupies a separate horizontal screen column AND deep staggered Z lane
+ * so large multi-enemy packs (Golems, Boneworms, Banshees, Cerberus) and their overhead
+ * HP/Shield/Weakness cards never stack or clip off-screen on portrait or desktop viewports.
  */
-function getEnemySlot(
+export function getBattleEnemySlot(
   index: number,
   count: number,
   isPortrait: boolean,
 ): [number, number, number] {
   if (count === 1) {
     return isPortrait
-      ? [ARENA_X + 1.95, 0, -0.3]
-      : [ARENA_X + 3.35, 0, -0.2];
+      ? [ARENA_X + 2.55, 0, -0.4]
+      : [ARENA_X + 4.05, 0, -0.25];
   }
   if (count === 2) {
     if (isPortrait) {
       return index === 0
-        ? [ARENA_X + 0.95, 0, -2.55]
-        : [ARENA_X + 2.75, 0, 1.65];
+        ? [ARENA_X + 1.55, 0, -3.95]
+        : [ARENA_X + 3.25, 0, 2.35];
     }
     return index === 0
-      ? [ARENA_X + 1.85, 0, -2.55]
-      : [ARENA_X + 4.35, 0, 1.85];
+      ? [ARENA_X + 2.45, 0, -3.45]
+      : [ARENA_X + 5.35, 0, 2.35];
   }
   if (count === 3) {
     if (isPortrait) {
       const slots: Array<[number, number, number]> = [
-        [ARENA_X + 2.35, 0, -3.45], // Back-center column
-        [ARENA_X + 0.55, 0, -0.2], // Mid-left column
-        [ARENA_X + 2.75, 0, 2.35], // Front-right column (inward from right margin)
+        [ARENA_X + 3.85, 0, -4.45], // Back-outer column (high vertical clearance)
+        [ARENA_X + 1.15, 0, -0.55], // Mid-inner column (clean gap from back & front)
+        [ARENA_X + 3.1, 0, 3.2], // Front-outer column (inward from right margin)
       ];
-      return slots[index] ?? [ARENA_X + 1.8, 0, 0];
+      return slots[index] ?? [ARENA_X + 2.55, 0, 0];
     }
     const slots: Array<[number, number, number]> = [
-      [ARENA_X + 3.85, 0, -3.35], // Back-center column
-      [ARENA_X + 1.35, 0, -0.25], // Mid-inner column
-      [ARENA_X + 4.25, 0, 2.25], // Front-outer column
+      [ARENA_X + 5.45, 0, -4.15], // Back-outer column
+      [ARENA_X + 2.05, 0, -0.35], // Mid-inner column
+      [ARENA_X + 5.15, 0, 3.05], // Front-outer column
     ];
-    return slots[index] ?? [ARENA_X + 3.0, 0, 0];
+    return slots[index] ?? [ARENA_X + 4.0, 0, 0];
   }
-  // 4+ enemies fallback: wide staggered diamond across distinct X/Z lanes
+  // 4–6 enemies fallback: wide staggered diamond (keeps summoned Abyssal Crystals clear of Overlord!)
   const quadSlots: Array<[number, number, number]> = isPortrait
     ? [
-        [ARENA_X + 2.55, 0, -3.7],
-        [ARENA_X + 0.5, 0, -1.3],
-        [ARENA_X + 2.85, 0, 0.85],
-        [ARENA_X + 1.15, 0, 2.8],
+        [ARENA_X + 3.9, 0, -4.65],
+        [ARENA_X + 1.15, 0, -1.75],
+        [ARENA_X + 3.45, 0, 1.35],
+        [ARENA_X + 1.45, 0, 3.65],
+        [ARENA_X + 4.25, 0, -1.2],
+        [ARENA_X + 4.25, 0, 3.6],
       ]
     : [
-        [ARENA_X + 4.45, 0, -3.6],
-        [ARENA_X + 1.35, 0, -1.45],
-        [ARENA_X + 4.75, 0, 0.95],
-        [ARENA_X + 2.25, 0, 2.9],
+        [ARENA_X + 5.85, 0, -4.35],
+        [ARENA_X + 2.15, 0, -1.75],
+        [ARENA_X + 5.45, 0, 1.25],
+        [ARENA_X + 2.45, 0, 3.45],
+        [ARENA_X + 6.95, 0, -2.5],
+        [ARENA_X + 6.65, 0, 2.7],
       ];
   return quadSlots[index % quadSlots.length];
+}
+
+function getEnemySlot(
+  index: number,
+  count: number,
+  isPortrait: boolean,
+): [number, number, number] {
+  return getBattleEnemySlot(index, count, isPortrait);
+}
+
+/** Computes the dynamic centroid of the active hero or enemy formation for AoE VFX & floating numbers. */
+function getFormationCentroid(
+  side: 'hero' | 'enemy',
+  count: number,
+  isPortrait: boolean,
+): [number, number, number] {
+  const n = Math.max(1, count);
+  let sx = 0;
+  let sz = 0;
+  for (let i = 0; i < n; i++) {
+    const slot =
+      side === 'hero'
+        ? getHeroSlot(i, isPortrait)
+        : getEnemySlot(i, n, isPortrait);
+    sx += slot[0];
+    sz += slot[2];
+  }
+  return [sx / n, 0, sz / n];
 }
 
 // ============================================================================
@@ -238,6 +283,7 @@ function ElementalSpellVfx({
   paused: boolean;
 }) {
   const vfxSprites = useMemo(() => getBattleVfxSprites(), []);
+  const sharedQuadGeo = useMemo(() => getSharedAmbientQuadGeometry(), []);
   const meshRefs = useRef<Array<THREE.Mesh | null>>(
     Array.from({length: SPELL_POOL_SIZE}, () => null),
   );
@@ -275,7 +321,18 @@ function ElementalSpellVfx({
 
   useEffect(() => {
     const vfx = battle.vfx;
-    if (!vfx || vfx.id === lastVfxIdRef.current) return;
+    if (!vfx) {
+      haloActiveRef.current = false;
+      const slots = slotsRef.current;
+      for (let i = 0; i < SPELL_POOL_SIZE; i++) {
+        slots[i].active = false;
+        const m = meshRefs.current[i];
+        if (m) m.visible = false;
+      }
+      if (haloRef.current) haloRef.current.visible = false;
+      return;
+    }
+    if (vfx.id === lastVfxIdRef.current) return;
     lastVfxIdRef.current = vfx.id;
     vfxStartMsRef.current = vfx.timestamp;
 
@@ -301,13 +358,13 @@ function ElementalSpellVfx({
         });
       }
       if (targets.length === 0) {
-        targets.push([
-          vfx.targetSide === 'enemy'
-            ? ARENA_X + (isPortrait ? 1.8 : 3.0)
-            : ARENA_X - (isPortrait ? 2.4 : 3.8),
-          0,
-          0,
-        ]);
+        targets.push(
+          getFormationCentroid(
+            vfx.targetSide,
+            vfx.targetSide === 'enemy' ? battle.enemies.length : party.length,
+            isPortrait,
+          ),
+        );
       }
     } else if (vfx.targetSide === 'enemy') {
       targets.push(
@@ -1017,9 +1074,9 @@ function ElementalSpellVfx({
           ref={(el) => {
             meshRefs.current[i] = el;
           }}
+          geometry={sharedQuadGeo}
           visible={false}
           position={[ARENA_X, -20, 0]}>
-          <planeGeometry args={[1, 1]} />
           <meshBasicMaterial
             ref={(el) => {
               matRefs.current[i] = el;
@@ -1065,6 +1122,7 @@ function BattleVfxBurst({
 }) {
   const meshRef = useRef<THREE.InstancedMesh>(null);
   const matRef = useRef<THREE.MeshBasicMaterial>(null);
+  const sharedUnitBoxGeo = useMemo(() => getSharedUnitBoxGeometry(), []);
   const lastVfxIdRef = useRef(0);
   const particlesRef = useRef<BurstParticle[]>(
     Array.from({length: BURST_COUNT}, () => ({
@@ -1103,11 +1161,13 @@ function BattleVfxBurst({
     let cx = ARENA_X;
     let cz = 0;
     if (vfx.targetIndex === 'all') {
-      cx =
-        vfx.targetSide === 'enemy'
-          ? ARENA_X + (isPortrait ? 1.75 : 2.95)
-          : ARENA_X - (isPortrait ? 2.4 : 3.8);
-      cz = 0;
+      const centroid = getFormationCentroid(
+        vfx.targetSide,
+        vfx.targetSide === 'enemy' ? battle.enemies.length : 4,
+        isPortrait,
+      );
+      cx = centroid[0];
+      cz = centroid[2];
     } else if (vfx.targetSide === 'enemy') {
       const slot = getEnemySlot(
         vfx.targetIndex,
@@ -1197,8 +1257,9 @@ function BattleVfxBurst({
   });
 
   return (
-    <instancedMesh ref={meshRef} args={[undefined, undefined, BURST_COUNT]}>
-      <boxGeometry args={[1, 1, 1]} />
+    <instancedMesh
+      ref={meshRef}
+      args={[sharedUnitBoxGeo, undefined, BURST_COUNT]}>
       <meshBasicMaterial ref={matRef} color="#fde047" toneMapped={false} />
     </instancedMesh>
   );
@@ -1213,6 +1274,9 @@ function BattleVfxBurst({
 const ULT_PARTICLE_COUNT = 72;
 const ultDummy = new THREE.Object3D();
 const ultColorTmp = new THREE.Color();
+const COMBO_PARTICLE_COUNT = 36;
+const comboDummy = new THREE.Object3D();
+const comboColorTmp = new THREE.Color();
 const backdropTintTmp = new THREE.Color();
 const backdropDimColor = new THREE.Color('#2c3a6b');
 const backdropWhiteColor = new THREE.Color('#ffffff');
@@ -1255,6 +1319,7 @@ function UltimateSkillParticles({
   paused: boolean;
 }) {
   const meshRef = useRef<THREE.InstancedMesh>(null);
+  const sharedUnitBoxGeo = useMemo(() => getSharedUnitBoxGeometry(), []);
   const lastVfxIdRef = useRef(0);
   const startMsRef = useRef(0);
   const activeRef = useRef(false);
@@ -1287,7 +1352,19 @@ function UltimateSkillParticles({
   useEffect(() => {
     const mesh = meshRef.current;
     const vfx = battle.vfx;
-    if (!mesh || !vfx || vfx.id === lastVfxIdRef.current) return;
+    if (!mesh) return;
+    if (!vfx) {
+      activeRef.current = false;
+      for (let i = 0; i < ULT_PARTICLE_COUNT; i++) {
+        ultDummy.position.set(ARENA_X, -25, 0);
+        ultDummy.scale.setScalar(0.001);
+        ultDummy.updateMatrix();
+        mesh.setMatrixAt(i, ultDummy.matrix);
+      }
+      mesh.instanceMatrix.needsUpdate = true;
+      return;
+    }
+    if (vfx.id === lastVfxIdRef.current) return;
     lastVfxIdRef.current = vfx.id;
 
     if (!vfx.isUltimate || !vfx.skillId) {
@@ -1306,12 +1383,18 @@ function UltimateSkillParticles({
     startMsRef.current = vfx.timestamp;
     const skId = vfx.skillId;
     const actorSlot = getHeroSlot(vfx.actorIndex, isPortrait);
-    const enemyCenterX = ARENA_X + (isPortrait ? 1.75 : 2.95);
-    const heroCenterX = ARENA_X - (isPortrait ? 2.35 : 3.85);
+    const enemyCentroid = getFormationCentroid(
+      'enemy',
+      battle.enemies.length,
+      isPortrait,
+    );
+    const heroCentroid = getFormationCentroid('hero', party.length, isPortrait);
+    const enemyCenterX = enemyCentroid[0];
+    const heroCenterX = heroCentroid[0];
     const singleEnemySlot =
       typeof vfx.targetIndex === 'number' && vfx.targetSide === 'enemy'
         ? getEnemySlot(vfx.targetIndex, battle.enemies.length, isPortrait)
-        : [enemyCenterX, 0, 0];
+        : enemyCentroid;
 
     const livingHeroSlots = party
       .map((h, i) => (h.hp > 0 ? getHeroSlot(i, isPortrait) : null))
@@ -1648,10 +1731,294 @@ function UltimateSkillParticles({
   });
 
   return (
-    <instancedMesh ref={meshRef} args={[undefined, undefined, ULT_PARTICLE_COUNT]}>
-      <boxGeometry args={[1, 1, 1]} />
+    <instancedMesh
+      ref={meshRef}
+      args={[sharedUnitBoxGeo, undefined, ULT_PARTICLE_COUNT]}>
       <meshBasicMaterial color="#ffffff" toneMapped={false} />
     </instancedMesh>
+  );
+}
+
+/**
+ * Crisp 3D Cross-Class & Elemental Combo Accent VFX:
+ * Dual expanding elemental-gold shockwave rings + 36 pooled high-contrast diamond
+ * burst sparks synchronized with the combo hit-stop beat.
+ */
+function ComboAccentVfx({
+  battle,
+  battleSpeed = 1,
+  isPortrait,
+  paused,
+}: {
+  battle: BattleState;
+  battleSpeed?: 1 | 2;
+  isPortrait: boolean;
+  paused: boolean;
+}) {
+  const meshRef = useRef<THREE.InstancedMesh>(null);
+  const sharedUnitBoxGeo = useMemo(() => getSharedUnitBoxGeometry(), []);
+  const ringARef = useRef<THREE.Mesh>(null);
+  const ringAMatRef = useRef<THREE.MeshBasicMaterial>(null);
+  const ringBRef = useRef<THREE.Mesh>(null);
+  const ringBMatRef = useRef<THREE.MeshBasicMaterial>(null);
+  const lastComboVfxIdRef = useRef(0);
+  const activeRef = useRef(false);
+  const startMsRef = useRef(0);
+  const centerRef = useRef<[number, number, number]>([ARENA_X + 2.6, 0.1, 0]);
+
+  const sparksRef = useRef<
+    Array<{
+      x: number;
+      y: number;
+      z: number;
+      vx: number;
+      vy: number;
+      vz: number;
+      scale: number;
+      life: number;
+      maxLife: number;
+      spin: number;
+    }>
+  >(
+    Array.from({length: COMBO_PARTICLE_COUNT}, () => ({
+      x: ARENA_X,
+      y: -25,
+      z: 0,
+      vx: 0,
+      vy: 0,
+      vz: 0,
+      scale: 0.2,
+      life: 0,
+      maxLife: 0.65,
+      spin: 8,
+    })),
+  );
+
+  useEffect(() => {
+    const vfx = battle.vfx;
+    const mesh = meshRef.current;
+    if (!mesh) return;
+    if (!vfx) {
+      activeRef.current = false;
+      if (ringARef.current) ringARef.current.visible = false;
+      if (ringBRef.current) ringBRef.current.visible = false;
+      for (let i = 0; i < COMBO_PARTICLE_COUNT; i++) {
+        comboDummy.position.set(ARENA_X, -25, 0);
+        comboDummy.scale.setScalar(0.001);
+        comboDummy.updateMatrix();
+        mesh.setMatrixAt(i, comboDummy.matrix);
+      }
+      mesh.instanceMatrix.needsUpdate = true;
+      return;
+    }
+    if (vfx.id === lastComboVfxIdRef.current) return;
+    lastComboVfxIdRef.current = vfx.id;
+
+    if (!vfx.comboId) {
+      activeRef.current = false;
+      for (let i = 0; i < COMBO_PARTICLE_COUNT; i++) {
+        comboDummy.position.set(ARENA_X, -25, 0);
+        comboDummy.scale.setScalar(0.001);
+        comboDummy.updateMatrix();
+        mesh.setMatrixAt(i, comboDummy.matrix);
+      }
+      mesh.instanceMatrix.needsUpdate = true;
+      return;
+    }
+
+    activeRef.current = true;
+    startMsRef.current = vfx.timestamp;
+    const accent = vfx.comboColor ?? '#fde047';
+
+    const enemyCentroid = getFormationCentroid(
+      'enemy',
+      battle.enemies.length,
+      isPortrait,
+    );
+    let cx = enemyCentroid[0];
+    let cz = enemyCentroid[2];
+    if (typeof vfx.targetIndex === 'number' && vfx.targetSide === 'enemy') {
+      const slot = getEnemySlot(
+        vfx.targetIndex,
+        battle.enemies.length,
+        isPortrait,
+      );
+      cx = slot[0];
+      cz = slot[2];
+    }
+    centerRef.current = [cx, 0.1, cz];
+
+    if (ringAMatRef.current) {
+      ringAMatRef.current.color.set(accent).multiplyScalar(1.6);
+    }
+    if (ringBMatRef.current) {
+      ringBMatRef.current.color.set('#fde047').multiplyScalar(1.7);
+    }
+
+    const sparks = sparksRef.current;
+    const isAoeCombo =
+      vfx.comboId === 'venom_detonation' || vfx.targetIndex === 'all';
+    for (let i = 0; i < COMBO_PARTICLE_COUNT; i++) {
+      const sp = sparks[i];
+      const ang = (i / COMBO_PARTICLE_COUNT) * Math.PI * 2 + (i % 3) * 0.25;
+      const spd = (isAoeCombo ? 4.4 : 3.2) + (i % 5) * 1.15;
+      sp.x = cx + (Math.random() - 0.5) * (isAoeCombo ? 1.6 : 0.6);
+      sp.y = 0.85 + (i % 4) * 0.42;
+      sp.z = cz + (Math.random() - 0.5) * (isAoeCombo ? 2.4 : 0.7);
+      sp.vx = Math.cos(ang) * spd;
+      sp.vy = 2.6 + (i % 4) * 1.1;
+      sp.vz = Math.sin(ang) * spd;
+      sp.scale = i % 3 === 0 ? 0.3 : 0.2;
+      sp.maxLife = 0.58 + (i % 4) * 0.08;
+      sp.life = sp.maxLife;
+      sp.spin = 6 + (i % 5) * 2.5;
+
+      const col = i % 3 === 0 ? '#ffffff' : i % 3 === 1 ? '#fde047' : accent;
+      comboColorTmp.set(col).multiplyScalar(1.75);
+      mesh.setColorAt(i, comboColorTmp);
+    }
+    if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+  }, [battle.vfx, battle.enemies.length, isPortrait]);
+
+  useFrame((_, delta) => {
+    const mesh = meshRef.current;
+    if (paused || !mesh) return;
+    const vfx = battle.vfx;
+    if (!activeRef.current || !vfx?.comboId) {
+      if (ringARef.current) ringARef.current.visible = false;
+      if (ringBRef.current) ringBRef.current.visible = false;
+      return;
+    }
+
+    const cutInLeadMs =
+      vfx.isUltimate && vfx.cutInDurationMs ? vfx.cutInDurationMs * 0.45 : 0;
+    const rawAgeMs = performance.now() - startMsRef.current;
+    if (rawAgeMs < cutInLeadMs) {
+      if (ringARef.current) ringARef.current.visible = false;
+      if (ringBRef.current) ringBRef.current.visible = false;
+      return;
+    }
+
+    const postLeadMs = rawAgeMs - cutInLeadMs;
+    const hitStopMs = vfx.hitStopMs ?? 0;
+    const speedScale = battleSpeed === 2 ? 1.6 : 1.0;
+    const ageSec = (postLeadMs / 1000) * speedScale;
+
+    // Dual expanding shockwave rings pulsing immediately on combo impact
+    const ringDur = 0.56;
+    if (ringARef.current && ringAMatRef.current) {
+      if (ageSec < ringDur) {
+        const u = ageSec / ringDur;
+        ringARef.current.visible = true;
+        ringARef.current.position.set(
+          centerRef.current[0],
+          0.11,
+          centerRef.current[2],
+        );
+        const sc = 0.55 + u * 2.9;
+        ringARef.current.scale.set(sc, sc, 1);
+        ringARef.current.rotation.z = ageSec * 4.5;
+        ringAMatRef.current.opacity = Math.max(0, (1 - u) * 0.92);
+      } else {
+        ringARef.current.visible = false;
+      }
+    }
+    if (ringBRef.current && ringBMatRef.current) {
+      const bAge = ageSec - 0.1;
+      if (bAge >= 0 && bAge < ringDur) {
+        const u = bAge / ringDur;
+        ringBRef.current.visible = true;
+        ringBRef.current.position.set(
+          centerRef.current[0],
+          0.13,
+          centerRef.current[2],
+        );
+        const sc = 0.45 + u * 2.35;
+        ringBRef.current.scale.set(sc, sc, 1);
+        ringBRef.current.rotation.z = -bAge * 5.2;
+        ringBMatRef.current.opacity = Math.max(0, (1 - u) * 0.85);
+      } else {
+        ringBRef.current.visible = false;
+      }
+    }
+
+    // Freeze spark motion cleanly during impact hit-stop for punchy tactile feedback
+    if (hitStopMs > 0 && postLeadMs < hitStopMs) return;
+
+    const dt = Math.min(delta, 0.05) * speedScale;
+    const sparks = sparksRef.current;
+    let anyAlive = false;
+    for (let i = 0; i < COMBO_PARTICLE_COUNT; i++) {
+      const sp = sparks[i];
+      if (sp.life > 0) {
+        anyAlive = true;
+        sp.life = Math.max(0, sp.life - dt);
+        sp.x += sp.vx * dt;
+        sp.y += sp.vy * dt;
+        sp.z += sp.vz * dt;
+        sp.vy -= 5.8 * dt;
+        const frac = sp.life / Math.max(0.01, sp.maxLife);
+        const sc = Math.max(0.001, sp.scale * frac);
+        comboDummy.position.set(sp.x, Math.max(0.1, sp.y), sp.z);
+        comboDummy.rotation.set(
+          sp.life * sp.spin,
+          sp.life * sp.spin * 0.8,
+          Math.PI / 4,
+        );
+        comboDummy.scale.set(sc, sc * 1.35, sc);
+      } else {
+        comboDummy.position.set(ARENA_X, -25, 0);
+        comboDummy.scale.setScalar(0.001);
+      }
+      comboDummy.updateMatrix();
+      mesh.setMatrixAt(i, comboDummy.matrix);
+    }
+    mesh.instanceMatrix.needsUpdate = true;
+    if (!anyAlive && ageSec >= ringDur + 0.12) {
+      activeRef.current = false;
+    }
+  });
+
+  return (
+    <group>
+      <mesh
+        ref={ringARef}
+        visible={false}
+        position={[ARENA_X, -25, 0]}
+        rotation={[-Math.PI / 2, 0, 0]}>
+        <ringGeometry args={[0.95, 1.48, 20]} />
+        <meshBasicMaterial
+          ref={ringAMatRef}
+          color="#38bdf8"
+          toneMapped={false}
+          transparent
+          opacity={0.9}
+          side={THREE.DoubleSide}
+          depthWrite={false}
+        />
+      </mesh>
+      <mesh
+        ref={ringBRef}
+        visible={false}
+        position={[ARENA_X, -25, 0]}
+        rotation={[-Math.PI / 2, 0, 0]}>
+        <ringGeometry args={[0.7, 1.12, 16]} />
+        <meshBasicMaterial
+          ref={ringBMatRef}
+          color="#fde047"
+          toneMapped={false}
+          transparent
+          opacity={0.85}
+          side={THREE.DoubleSide}
+          depthWrite={false}
+        />
+      </mesh>
+      <instancedMesh
+        ref={meshRef}
+        args={[sharedUnitBoxGeo, undefined, COMBO_PARTICLE_COUNT]}>
+        <meshBasicMaterial color="#ffffff" toneMapped={false} />
+      </instancedMesh>
+    </group>
   );
 }
 
@@ -1663,9 +2030,11 @@ function UltimateSkillParticles({
  */
 function BattleParallaxBackdrop({
   battle,
+  activeDungeon,
   paused,
 }: {
   battle: BattleState;
+  activeDungeon?: DungeonId | null;
   paused: boolean;
 }) {
   const theme = resolveBattleBackdropTheme(
@@ -1673,6 +2042,7 @@ function BattleParallaxBackdrop({
     battle.dungeonId,
     battle.battleBiome,
     battle.isOcean,
+    activeDungeon,
   );
   const backdrop = useMemo(() => getBattleBackdropSet(theme), [theme]);
   const backdropGroupRef = useRef<THREE.Group>(null);
@@ -1803,52 +2173,245 @@ function BattleParallaxBackdrop({
 }
 
 /**
- * Pulsing crimson/amber Boss Charge Telegraph aura around a Shrine Boss charging
- * its party-wide special attack. Immediately disappears when Shield Break disrupts
- * the charge (`enemy.chargingSpecial` becomes false).
+ * Persistent Phase 2 Awakening Aura orbiting a late-game boss (Obsidian Overlord,
+ * Glacier Sovereign, Abyssal Leviathan) once it crosses the 50% HP threshold.
  */
-function BossChargeTelegraphAura({
+function BossPhase2AwakeningAura({
+  scale,
+  auraColor,
+  intensified = false,
+  paused,
+}: {
+  scale: number;
+  auraColor: string;
+  intensified?: boolean;
+  paused: boolean;
+}) {
+  const baseRingRef = useRef<THREE.Mesh>(null);
+  const crownRef = useRef<THREE.Mesh>(null);
+  const burstPillarRef = useRef<THREE.Mesh>(null);
+
+  useFrame(({clock}) => {
+    if (paused) return;
+    const t = clock.getElapsedTime();
+    if (baseRingRef.current) {
+      const s = 1 + Math.sin(t * (intensified ? 8.2 : 4.4)) * (intensified ? 0.12 : 0.06);
+      baseRingRef.current.scale.set(s, s, 1);
+      baseRingRef.current.rotation.z = t * (intensified ? 2.4 : 1.1);
+    }
+    if (crownRef.current) {
+      crownRef.current.rotation.y = -t * (intensified ? 3.4 : 1.9);
+      crownRef.current.position.y = 0.24 + Math.sin(t * (intensified ? 6.2 : 3.8)) * 0.12;
+    }
+    if (burstPillarRef.current) {
+      const ps = 0.9 + Math.sin(t * 10.5) * 0.14;
+      burstPillarRef.current.scale.set(ps, 1, ps);
+      burstPillarRef.current.rotation.y = t * 2.2;
+    }
+  });
+
+  const col = intensified ? '#fde047' : auraColor;
+
+  return (
+    <group>
+      <mesh
+        ref={baseRingRef}
+        position={[0, 0.06, 0]}
+        rotation={[-Math.PI / 2, 0, 0]}>
+        <ringGeometry args={[1.02 * scale, (intensified ? 1.56 : 1.32) * scale, 12]} />
+        <meshBasicMaterial
+          color={col}
+          toneMapped={false}
+          transparent
+          opacity={intensified ? 0.92 : 0.68}
+          side={THREE.DoubleSide}
+          depthWrite={false}
+        />
+      </mesh>
+      <mesh
+        ref={crownRef}
+        position={[0, 0.24, 0]}
+        rotation={[Math.PI / 2, 0, 0]}>
+        <torusGeometry args={[1.18 * scale, (intensified ? 0.09 : 0.06) * scale, 6, 16]} />
+        <meshStandardMaterial
+          color={col}
+          emissive={intensified ? '#ff2e63' : auraColor}
+          emissiveIntensity={intensified ? 3.1 : 2.15}
+          toneMapped={false}
+          transparent
+          opacity={intensified ? 0.92 : 0.78}
+        />
+      </mesh>
+      {intensified && (
+        <mesh ref={burstPillarRef} position={[0, 2.2 * scale, 0]}>
+          <cylinderGeometry args={[0.7 * scale, 1.35 * scale, 4.4 * scale, 8, 1, true]} />
+          <meshBasicMaterial
+            color="#e879f9"
+            toneMapped={false}
+            transparent
+            opacity={0.24}
+            side={THREE.DoubleSide}
+            depthWrite={false}
+          />
+        </mesh>
+      )}
+    </group>
+  );
+}
+
+/**
+ * Floating 3D Abyssal Crystal ward aura rendered beside Obsidian Overlord Phase 2
+ * summoned crystals so players clearly see the shield-link barrier.
+ */
+function AbyssalCrystalShieldDome({
   scale,
   paused,
 }: {
   scale: number;
   paused: boolean;
 }) {
+  const domeRef = useRef<THREE.Mesh>(null);
+  useFrame(({clock}) => {
+    if (paused || !domeRef.current) return;
+    const t = clock.getElapsedTime();
+    domeRef.current.rotation.y = t * 1.4;
+    domeRef.current.rotation.z = Math.sin(t * 2.2) * 0.14;
+    const s = 1.0 + Math.sin(t * 4.8) * 0.05;
+    domeRef.current.scale.setScalar(s);
+  });
+  return (
+    <mesh ref={domeRef} position={[0, 1.75 * scale, 0]}>
+      <octahedronGeometry args={[1.38 * scale, 1]} />
+      <meshBasicMaterial
+        color="#e879f9"
+        wireframe
+        toneMapped={false}
+        transparent
+        opacity={0.58}
+        depthWrite={false}
+      />
+    </mesh>
+  );
+}
+
+function AbyssalCrystalHalo({paused}: {paused: boolean}) {
+  const shardRef = useRef<THREE.Mesh>(null);
+  useFrame(({clock}) => {
+    if (paused || !shardRef.current) return;
+    const t = clock.getElapsedTime();
+    shardRef.current.rotation.y = t * 2.8;
+    shardRef.current.rotation.x = Math.sin(t * 3.1) * 0.25;
+    shardRef.current.position.y = 1.65 + Math.sin(t * 3.6) * 0.18;
+  });
+  return (
+    <mesh ref={shardRef} position={[0, 1.65, 0]}>
+      <octahedronGeometry args={[0.92, 0]} />
+      <meshStandardMaterial
+        color="#f5d0fe"
+        emissive="#c026d3"
+        emissiveIntensity={2.35}
+        toneMapped={false}
+        transparent
+        opacity={0.45}
+        wireframe
+      />
+    </mesh>
+  );
+}
+
+/**
+ * Pulsing crimson/amber Boss Charge Telegraph aura around a Boss charging
+ * its party-wide special attack. Immediately disappears when Shield Break disrupts
+ * the charge (`enemy.chargingSpecial` becomes false).
+ * In Phase 2 (`isPhase2 === true`), dramatically amplifies pulse speed, dual shockwaves,
+ * nested energy cage emissive intensity, and arena floor lighting.
+ */
+function BossChargeTelegraphAura({
+  scale,
+  isPhase2 = false,
+  auraColor = '#f97316',
+  paused,
+}: {
+  scale: number;
+  isPhase2?: boolean;
+  auraColor?: string;
+  paused: boolean;
+}) {
   const ringRef = useRef<THREE.Mesh>(null);
   const outerRingRef = useRef<THREE.Mesh>(null);
   const shellRef = useRef<THREE.Mesh>(null);
+  const innerShellRef = useRef<THREE.Mesh>(null);
+  const pillarRef = useRef<THREE.Mesh>(null);
+  const lightRef = useRef<THREE.PointLight>(null);
 
   useFrame(({clock}) => {
     if (paused) return;
     const t = clock.getElapsedTime();
-    const pulse = 1 + Math.sin(t * 7.5) * 0.1;
+    const freq = isPhase2 ? 12.2 : 7.5;
+    const pulse = 1 + Math.sin(t * freq) * (isPhase2 ? 0.16 : 0.1);
     if (ringRef.current) {
       ringRef.current.scale.set(pulse, pulse, 1);
-      ringRef.current.rotation.z = t * 1.8;
+      ringRef.current.rotation.z = t * (isPhase2 ? 3.2 : 1.8);
     }
     if (outerRingRef.current) {
-      const wave = (t * 1.65) % 1;
-      const sc = 0.92 + wave * 0.68;
+      const wave = (t * (isPhase2 ? 2.45 : 1.65)) % 1;
+      const sc = 0.92 + wave * (isPhase2 ? 0.95 : 0.68);
       outerRingRef.current.scale.set(sc, sc, 1);
-      outerRingRef.current.rotation.z = -t * 1.4;
+      outerRingRef.current.rotation.z = -t * (isPhase2 ? 2.6 : 1.4);
     }
     if (shellRef.current) {
-      shellRef.current.rotation.y = t * 2.1;
-      shellRef.current.rotation.x = Math.sin(t * 3.0) * 0.22;
-      const s = 0.96 + Math.sin(t * 8.5) * 0.08;
+      shellRef.current.rotation.y = t * (isPhase2 ? 3.6 : 2.1);
+      shellRef.current.rotation.x = Math.sin(t * (isPhase2 ? 5.0 : 3.0)) * 0.28;
+      const s = (isPhase2 ? 1.08 : 0.96) + Math.sin(t * (isPhase2 ? 13 : 8.5)) * 0.1;
       shellRef.current.scale.setScalar(s);
+    }
+    if (innerShellRef.current) {
+      innerShellRef.current.rotation.y = -t * 4.4;
+      innerShellRef.current.rotation.z = t * 2.4;
+      const s = 0.78 + Math.cos(t * 14) * 0.1;
+      innerShellRef.current.scale.setScalar(s);
+    }
+    if (pillarRef.current) {
+      const pw = 0.92 + Math.sin(t * 16) * 0.14;
+      pillarRef.current.scale.set(pw, 1, pw);
+      pillarRef.current.rotation.y = -t * 2.8;
+    }
+    if (lightRef.current) {
+      lightRef.current.intensity = isPhase2
+        ? 28 + Math.sin(t * 14) * 10
+        : 0;
     }
   });
 
+  const primaryCol = isPhase2 ? auraColor : '#f97316';
+  const secondaryCol = isPhase2 ? '#ff2e63' : '#fde047';
+
   return (
     <group>
+      {isPhase2 && (
+        <pointLight
+          ref={lightRef}
+          position={[0, 1.8 * scale, 0.5]}
+          color={primaryCol}
+          intensity={28}
+          distance={13}
+          decay={1.45}
+          castShadow={false}
+        />
+      )}
       <mesh
         ref={ringRef}
         position={[0, 0.08, 0]}
         rotation={[-Math.PI / 2, 0, 0]}>
-        <ringGeometry args={[1.15 * scale, 1.54 * scale, 24]} />
+        <ringGeometry
+          args={[
+            (isPhase2 ? 1.18 : 1.15) * scale,
+            (isPhase2 ? 1.72 : 1.54) * scale,
+            24,
+          ]}
+        />
         <meshBasicMaterial
-          color="#f97316"
+          color={primaryCol}
           toneMapped={false}
           side={THREE.DoubleSide}
         />
@@ -1857,28 +2420,63 @@ function BossChargeTelegraphAura({
         ref={outerRingRef}
         position={[0, 0.07, 0]}
         rotation={[-Math.PI / 2, 0, 0]}>
-        <ringGeometry args={[1.45 * scale, 1.66 * scale, 24]} />
+        <ringGeometry
+          args={[
+            1.45 * scale,
+            (isPhase2 ? 1.78 : 1.66) * scale,
+            24,
+          ]}
+        />
         <meshBasicMaterial
-          color="#fde047"
+          color={secondaryCol}
           toneMapped={false}
           transparent
-          opacity={0.72}
+          opacity={isPhase2 ? 0.9 : 0.72}
           side={THREE.DoubleSide}
           depthWrite={false}
         />
       </mesh>
       <mesh ref={shellRef} position={[0, 1.35 * scale, 0]}>
-        <icosahedronGeometry args={[1.05 * scale, 1]} />
+        <icosahedronGeometry args={[(isPhase2 ? 1.18 : 1.05) * scale, 1]} />
         <meshStandardMaterial
-          color="#ef4444"
-          emissive="#f97316"
-          emissiveIntensity={1.95}
+          color={isPhase2 ? secondaryCol : '#ef4444'}
+          emissive={primaryCol}
+          emissiveIntensity={isPhase2 ? 2.95 : 1.95}
           toneMapped={false}
           transparent
-          opacity={0.34}
+          opacity={isPhase2 ? 0.5 : 0.34}
           wireframe
         />
       </mesh>
+      {isPhase2 && (
+        <>
+          <mesh ref={innerShellRef} position={[0, 1.35 * scale, 0]}>
+            <octahedronGeometry args={[0.92 * scale, 1]} />
+            <meshStandardMaterial
+              color="#fde047"
+              emissive={secondaryCol}
+              emissiveIntensity={2.8}
+              toneMapped={false}
+              transparent
+              opacity={0.44}
+              wireframe
+            />
+          </mesh>
+          <mesh ref={pillarRef} position={[0, 2.2 * scale, 0]}>
+            <cylinderGeometry
+              args={[0.55 * scale, 1.18 * scale, 4.4 * scale, 8, 1, true]}
+            />
+            <meshBasicMaterial
+              color={primaryCol}
+              toneMapped={false}
+              transparent
+              opacity={0.22}
+              side={THREE.DoubleSide}
+              depthWrite={false}
+            />
+          </mesh>
+        </>
+      )}
     </group>
   );
 }
@@ -1921,11 +2519,52 @@ function BrokenVulnerabilityRing({
   );
 }
 
+/**
+ * Subtle pulsing golden-cyan ground ring telegraphing enemies whose elemental
+ * weakness matches the currently hovered/focused skill during skill selection.
+ */
+function WeaknessPreviewRing({
+  scale,
+  willBreak,
+  paused,
+}: {
+  scale: number;
+  willBreak: boolean;
+  paused: boolean;
+}) {
+  const ringRef = useRef<THREE.Mesh>(null);
+  useFrame(({clock}) => {
+    if (paused || !ringRef.current) return;
+    const t = clock.getElapsedTime();
+    const s = 0.94 + Math.sin(t * 9.5) * 0.1;
+    ringRef.current.scale.set(s, s, 1);
+    ringRef.current.rotation.z = t * 2.2;
+  });
+  return (
+    <mesh
+      ref={ringRef}
+      position={[0, 0.085, 0]}
+      rotation={[-Math.PI / 2, 0, 0]}>
+      <ringGeometry args={[1.02 * scale, 1.3 * scale, 16]} />
+      <meshBasicMaterial
+        color={willBreak ? '#fde047' : '#38bdf8'}
+        toneMapped={false}
+        transparent
+        opacity={willBreak ? 0.9 : 0.72}
+        side={THREE.DoubleSide}
+        depthWrite={false}
+      />
+    </mesh>
+  );
+}
+
 export function BattleArena3D({
   party,
   battle,
+  activeDungeon = null,
   battleSpeed = 1,
   highlightedEnemyIdx = null,
+  previewSkill = null,
   showLabels,
   paused,
   enemyPlateElsRef,
@@ -1935,8 +2574,10 @@ export function BattleArena3D({
 }: {
   party: HeroMember[];
   battle: BattleState;
+  activeDungeon?: DungeonId | null;
   battleSpeed?: 1 | 2;
   highlightedEnemyIdx?: number | null;
+  previewSkill?: SkillDef | null;
   showLabels: boolean;
   paused: boolean;
   enemyPlateElsRef: MutableRefObject<Array<HTMLButtonElement | null>>;
@@ -1956,7 +2597,14 @@ export function BattleArena3D({
       disposeTransientObjectTree(root);
     };
   }, []);
-  const enemyRefs = useRef<Array<THREE.Group | null>>([null, null, null]);
+  const enemyRefs = useRef<Array<THREE.Group | null>>([
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+  ]);
   const [hitFlashOn, setHitFlashOn] = useState(false);
   const [swingActive, setSwingActive] = useState(false);
   const [floatStage, setFloatStage] = useState<'idle' | 'show' | 'fade'>('idle');
@@ -2089,14 +2737,14 @@ export function BattleArena3D({
 
         const stepDist = portraitNow
           ? vfx?.kind === 'melee'
-            ? 1.65
-            : 0.95
+            ? 1.85
+            : 1.0
           : vfx?.kind === 'melee'
-            ? 2.45
-            : 1.45;
+            ? 2.65
+            : 1.5;
         const targetX =
           base[0] +
-          (isTurn && !isVictoryPhase ? (portraitNow ? 0.42 : 0.62) : 0) +
+          (isTurn && !isVictoryPhase ? (portraitNow ? 0.45 : 0.65) : 0) +
           (isActing ? heroStepForward * stepDist : 0) -
           (isHit ? recoilPulse * 0.42 : 0);
 
@@ -2136,9 +2784,11 @@ export function BattleArena3D({
     camera.updateMatrixWorld();
     const vw = viewSize.width;
     const vh = viewSize.height;
+    const shortLandscape = !portraitNow && vh <= 450;
     const edgePadX = 10;
-    const safeTopY = portraitNow ? 114 : 62;
-    const safeBottomY = vh - (portraitNow ? 168 : 144);
+    const minEnemyPlateX = portraitNow ? vw * 0.4 : vw * 0.44;
+    const safeTopY = portraitNow ? 142 : shortLandscape ? 78 : 94;
+    const safeBottomY = vh - (portraitNow ? 218 : shortLandscape ? 124 : 158);
 
     let activeCount = 0;
     for (let i = 0; i < battle.enemies.length; i++) {
@@ -2153,10 +2803,10 @@ export function BattleArena3D({
       }
 
       const dispH = getMonsterDisplayHeight(enemy.templateId, enemy.scale);
-      const halfSpanW = dispH * 0.36;
+      const halfSpanW = dispH * 0.38;
 
       // Project sprite top-center
-      projVec.set(grp.position.x, dispH + 0.12, grp.position.z).project(camera);
+      projVec.set(grp.position.x, dispH + 0.16, grp.position.z).project(camera);
       const topX = (projVec.x * 0.5 + 0.5) * vw;
       const topY = (-projVec.y * 0.5 + 0.5) * vh;
 
@@ -2172,8 +2822,8 @@ export function BattleArena3D({
         .project(camera);
       const spRight = (projVec.x * 0.5 + 0.5) * vw;
 
-      const pw = el.offsetWidth || 92;
-      const ph = el.offsetHeight || 22;
+      const pw = el.offsetWidth || 124;
+      const ph = el.offsetHeight || 34;
 
       const slot = plateLayouts[activeCount];
       slot.idx = i;
@@ -2183,23 +2833,23 @@ export function BattleArena3D({
       slot.spriteRight = Math.max(spLeft, spRight);
       slot.spriteTop = Math.min(topY, botY);
       slot.spriteBottom = Math.max(topY, botY);
-      // Anchor directly centered above the enemy sprite with clean 6px vertical gap
+      // Anchor centered above the enemy sprite with generous 10px vertical separation
       slot.cx = THREE.MathUtils.clamp(
         topX,
-        edgePadX + pw * 0.5,
+        Math.max(edgePadX + pw * 0.5, minEnemyPlateX + pw * 0.5),
         vw - edgePadX - pw * 0.5,
       );
       slot.cy = THREE.MathUtils.clamp(
-        slot.spriteTop - ph * 0.5 - 6,
+        slot.spriteTop - ph * 0.5 - 10,
         safeTopY + ph * 0.5,
         safeBottomY - ph * 0.5,
       );
       activeCount++;
     }
 
-    // Iterative pairwise collision avoidance between enemy plates & sibling sprites
+    // Iterative pairwise collision avoidance between enemy cards & enemy sprites
     if (activeCount > 1) {
-      // Sort top-to-bottom so higher plates rise cleanly and lower plates yield without covering heads
+      // Sort top-to-bottom so higher cards rise cleanly and lower cards yield without covering heads
       for (let a = 0; a < activeCount - 1; a++) {
         for (let b = a + 1; b < activeCount; b++) {
           if (plateLayouts[b].cy < plateLayouts[a].cy) {
@@ -2210,10 +2860,10 @@ export function BattleArena3D({
         }
       }
 
-      const gapX = 6;
-      const gapY = 5;
-      for (let pass = 0; pass < 4; pass++) {
-        // 1. Resolve plate-vs-plate overlaps
+      const gapX = 8;
+      const gapY = 8;
+      for (let pass = 0; pass < 8; pass++) {
+        // 1. Resolve card-vs-card overlaps
         for (let a = 0; a < activeCount; a++) {
           const pa = plateLayouts[a];
           for (let b = a + 1; b < activeCount; b++) {
@@ -2224,24 +2874,22 @@ export function BattleArena3D({
             const dy = pb.cy - pa.cy;
             if (Math.abs(dx) < minDx && Math.abs(dy) < minDy) {
               const pushY = minDy - Math.abs(dy);
-              // Prefer lifting the upper plate higher (never pushing a lower plate down onto its sprite!)
               const roomUp = pa.cy - (safeTopY + pa.h * 0.5);
               if (roomUp >= pushY) {
                 pa.cy -= pushY;
               } else {
                 pa.cy = safeTopY + pa.h * 0.5;
                 const rem = pushY - roomUp;
-                // Spread horizontally inward if vertical headroom is tight
                 const dir = dx >= 0 ? 1 : -1;
-                pa.cx -= dir * Math.min(18, rem * 0.8);
-                pb.cx += dir * Math.min(14, rem * 0.5);
-                pb.cy += rem * 0.45;
+                pa.cx -= dir * Math.min(28, rem * 0.9);
+                pb.cx += dir * Math.min(24, rem * 0.7);
+                pb.cy += rem * 0.4;
               }
             }
           }
         }
 
-        // 2. Ensure no plate drifts down to cover a sibling enemy's upper body/head
+        // 2. Ensure no overhead card drifts down to cover any enemy sprite's upper body/head
         for (let a = 0; a < activeCount; a++) {
           const pa = plateLayouts[a];
           for (let b = 0; b < activeCount; b++) {
@@ -2251,21 +2899,26 @@ export function BattleArena3D({
             const pRight = pa.cx + pa.w * 0.5;
             const pTop = pa.cy - pa.h * 0.5;
             const pBot = pa.cy + pa.h * 0.5;
-            const headBot = sb.spriteTop + (sb.spriteBottom - sb.spriteTop) * 0.45;
+            const headBot = sb.spriteTop + (sb.spriteBottom - sb.spriteTop) * 0.55;
             if (
-              pRight > sb.spriteLeft + 4 &&
-              pLeft < sb.spriteRight - 4 &&
-              pBot > sb.spriteTop + 2 &&
+              pRight > sb.spriteLeft + 2 &&
+              pLeft < sb.spriteRight - 2 &&
+              pBot > sb.spriteTop &&
               pTop < headBot
             ) {
-              // Lift plate cleanly above the overlapped sibling head
-              pa.cy = Math.min(pa.cy, sb.spriteTop - pa.h * 0.5 - 5);
+              const liftedCy = sb.spriteTop - pa.h * 0.5 - 8;
+              if (liftedCy >= safeTopY + pa.h * 0.5) {
+                pa.cy = Math.min(pa.cy, liftedCy);
+              } else {
+                const shiftDir = pa.cx < (sb.spriteLeft + sb.spriteRight) * 0.5 ? -1 : 1;
+                pa.cx += shiftDir * 16;
+              }
             }
           }
-          // Re-clamp strictly inside viewport safe bounds after each pass
+          // Re-clamp strictly inside right-side enemy viewport safe bounds after each pass
           pa.cx = THREE.MathUtils.clamp(
             pa.cx,
-            edgePadX + pa.w * 0.5,
+            Math.max(edgePadX + pa.w * 0.5, minEnemyPlateX + pa.w * 0.5),
             vw - edgePadX - pa.w * 0.5,
           );
           pa.cy = THREE.MathUtils.clamp(
@@ -2295,12 +2948,14 @@ export function BattleArena3D({
         let fy = 2.8;
         let fz = 0;
         if (vfx.targetIndex === 'all') {
-          fx =
-            vfx.targetSide === 'enemy'
-              ? ARENA_X + (portraitNow ? 1.65 : 2.8)
-              : ARENA_X - (portraitNow ? 2.35 : 3.7);
-          fy = 2.95;
-          fz = 0;
+          const centroid = getFormationCentroid(
+            vfx.targetSide,
+            vfx.targetSide === 'enemy' ? battle.enemies.length : party.length,
+            portraitNow,
+          );
+          fx = centroid[0];
+          fy = 3.05;
+          fz = centroid[2];
         } else if (vfx.targetSide === 'enemy') {
           const eGrp = enemyRefs.current[vfx.targetIndex];
           const eObj = battle.enemies[vfx.targetIndex];
@@ -2337,7 +2992,12 @@ export function BattleArena3D({
           safeBottomY - fh * 0.5,
         );
         const liftY = floatStage === 'fade' ? -14 : 0;
-        floatEl.style.transform = `translate3d(${Math.round(clampedX - fw * 0.5)}px, ${Math.round(clampedY - fh * 0.5 + liftY)}px, 0)`;
+        const popAgeMs = Math.max(0, performance.now() - vfx.timestamp);
+        const popScale =
+          floatStage === 'show' && popAgeMs < 160
+            ? 1.0 + Math.sin((popAgeMs / 160) * Math.PI) * (vfx.impactTier === 'heavy' ? 0.24 : 0.14)
+            : 1.0;
+        floatEl.style.transform = `translate3d(${Math.round(clampedX - fw * 0.5)}px, ${Math.round(clampedY - fh * 0.5 + liftY)}px, 0) scale(${popScale.toFixed(3)})`;
         floatEl.style.opacity = floatStage === 'fade' ? '0' : '1';
       } else {
         floatEl.style.opacity = '0';
@@ -2346,9 +3006,12 @@ export function BattleArena3D({
   });
 
   const worldTex = useMemo(() => getPixelWorldAssets(), []);
+  const sharedQuadGeo = useMemo(() => getSharedAmbientQuadGeometry(), []);
+  const warmPoolTex = useMemo(() => getWarmLightPoolTexture(), []);
   const battleRegion = battle.region;
   const isBossBattle = battle.isBoss;
-  const isDungeonBattle = Boolean(battle.dungeonId);
+  const effectiveDungeonId = activeDungeon ? (battle.dungeonId ?? activeDungeon) : undefined;
+  const isDungeonBattle = Boolean(effectiveDungeonId);
   const isOceanBattle = Boolean(battle.isOcean || battle.battleBiome === 'ocean');
   const isFrostBattle = battle.battleBiome === 'frostpeak';
   const isAtollBattle = battle.battleBiome === 'atoll';
@@ -2356,17 +3019,17 @@ export function BattleArena3D({
   // Proportional low-frequency flagstone repeat (3x3) on the ~20-31m dungeon battle platform
   // (shared base dungeon textures are 1x1 for 6m cells in DungeonEnvironment)
   const dungeonArenaFloor = useMemo(() => {
-    if (!battle.dungeonId) return null;
+    if (!effectiveDungeonId) return null;
     const baseTex =
-      battle.dungeonId === 'mossback_hollow'
+      effectiveDungeonId === 'mossback_hollow'
         ? worldTex.dungeonMossTex
-        : battle.dungeonId === 'sunken_crypt'
+        : effectiveDungeonId === 'sunken_crypt'
           ? worldTex.dungeonCryptTex
           : worldTex.dungeonCalderaTex;
     const baseBump =
-      battle.dungeonId === 'mossback_hollow'
+      effectiveDungeonId === 'mossback_hollow'
         ? worldTex.dungeonMossBump
-        : battle.dungeonId === 'sunken_crypt'
+        : effectiveDungeonId === 'sunken_crypt'
           ? worldTex.dungeonCryptBump
           : worldTex.dungeonCalderaBump;
     const tex = baseTex.clone();
@@ -2392,7 +3055,7 @@ export function BattleArena3D({
     bump.needsUpdate = true;
 
     return {tex, bump};
-  }, [battle.dungeonId, worldTex]);
+  }, [effectiveDungeonId, worldTex]);
 
   useEffect(() => {
     return () => {
@@ -2404,9 +3067,10 @@ export function BattleArena3D({
   const arenaTorchRRef = useRef<THREE.PointLight>(null);
   const casterSpotRef = useRef<THREE.PointLight>(null);
 
-  useFrame(({clock}) => {
+  useFrame(({clock, size: viewSize}) => {
     if (paused) return;
     const t = clock.getElapsedTime();
+    const portraitNow = viewSize.width < viewSize.height;
     const dim = computeUltimateDimFactor(battle.vfx);
     const torchMult = 1 - dim * 0.58;
     const fL = 1 + Math.sin(t * 9.5) * 0.16 + Math.cos(t * 15.2) * 0.08;
@@ -2423,7 +3087,7 @@ export function BattleArena3D({
     if (spot) {
       if (dim > 0.01 && battle.vfx?.actorSide === 'hero') {
         const hGrp = heroRefs.current[battle.vfx.actorIndex];
-        const slot = getHeroSlot(battle.vfx.actorIndex, isPortrait);
+        const slot = getHeroSlot(battle.vfx.actorIndex, portraitNow);
         const hx = (hGrp ? hGrp.position.x : slot[0]) - ARENA_X;
         const hz = hGrp ? hGrp.position.z : slot[2];
         spot.position.set(hx + 0.6, 3.3, hz + 1.4);
@@ -2435,38 +3099,47 @@ export function BattleArena3D({
     }
   });
 
-  const arenaLightColor =
-    battleRegion === 4
-      ? '#c978ff'
-      : battleRegion === 3 || battle.dungeonId === 'volcanic_caldera'
-        ? '#ff7d30'
-        : isFrostBattle
-          ? '#9ed4ff'
-          : '#ffae4d';
+  const arenaLightColor = battle.isBossRush
+    ? '#ffd166'
+    : isFrostBattle
+      ? '#9ed4ff'
+      : isAtollBattle
+        ? '#5eead4'
+        : isOceanBattle
+          ? '#7dd3fc'
+          : battleRegion === 4
+            ? '#c978ff'
+            : battleRegion === 3 || effectiveDungeonId === 'volcanic_caldera'
+              ? '#ff7d30'
+              : '#ffae4d';
 
   return (
     <group ref={arenaRootRef}>
       {/* Dedicated Region / Ocean / Island / Indoor-Dungeon 3D Battle Diorama Platform */}
       <group position={[ARENA_X, 0, 0]}>
         {/* Region-Matched Layered Pixel-Art Parallax Horizon Backdrop */}
-        <BattleParallaxBackdrop battle={battle} paused={paused} />
+        <BattleParallaxBackdrop
+          battle={battle}
+          activeDungeon={activeDungeon}
+          paused={paused}
+        />
 
         {/* Twin Flickering Diorama Rim Lights illuminating battleground floor, heroes & monsters */}
         <pointLight
           ref={arenaTorchLRef}
-          position={[-6.8, 2.8, -5.2]}
+          position={[-7.6, 2.8, -5.8]}
           color={arenaLightColor}
           intensity={22}
-          distance={16}
+          distance={17}
           decay={1.45}
           castShadow={false}
         />
         <pointLight
           ref={arenaTorchRRef}
-          position={[6.8, 2.8, -5.2]}
+          position={[7.6, 2.8, -5.8]}
           color={arenaLightColor}
           intensity={22}
-          distance={16}
+          distance={17}
           decay={1.45}
           castShadow={false}
         />
@@ -2554,28 +3227,36 @@ export function BattleArena3D({
             map={
               isOceanBattle
                 ? worldTex.timberTex
-                : battleRegion === 1
-                  ? worldTex.roadTex
-                  : battleRegion === 2
-                    ? worldTex.cobbleTex
-                    : battleRegion === 4
-                      ? worldTex.citadelFloorTex
-                      : isDungeonBattle && dungeonArenaFloor
-                        ? dungeonArenaFloor.tex
-                        : worldTex.ridgeFloorTex
+                : isFrostBattle
+                  ? worldTex.frostFloorTex
+                  : isAtollBattle
+                    ? worldTex.atollFloorTex
+                    : isDungeonBattle && dungeonArenaFloor
+                      ? dungeonArenaFloor.tex
+                      : battleRegion === 1
+                        ? worldTex.roadTex
+                        : battleRegion === 2
+                          ? worldTex.cobbleTex
+                          : battleRegion === 4
+                            ? worldTex.citadelFloorTex
+                            : worldTex.ridgeFloorTex
             }
             bumpMap={
               isOceanBattle
                 ? worldTex.timberBump
-                : battleRegion === 1
-                  ? worldTex.roadBump
-                  : battleRegion === 2
-                    ? worldTex.cobbleBump
-                    : battleRegion === 4
-                      ? worldTex.citadelBump
-                      : isDungeonBattle && dungeonArenaFloor
-                        ? dungeonArenaFloor.bump
-                        : worldTex.ridgeBump
+                : isFrostBattle
+                  ? worldTex.grassBump
+                  : isAtollBattle
+                    ? worldTex.ruinsBump
+                    : isDungeonBattle && dungeonArenaFloor
+                      ? dungeonArenaFloor.bump
+                      : battleRegion === 1
+                        ? worldTex.roadBump
+                        : battleRegion === 2
+                          ? worldTex.cobbleBump
+                          : battleRegion === 4
+                            ? worldTex.citadelBump
+                            : worldTex.ridgeBump
             }
             bumpScale={isDungeonBattle ? 0.16 : 0.32}
             color={
@@ -2601,8 +3282,8 @@ export function BattleArena3D({
         {/* Twin Glowing Perimeter Braziers / Lantern Posts casting warm pools into the battle arena */}
         {!isOceanBattle &&
           [
-            [-6.8, -5.2],
-            [6.8, -5.2],
+            [-7.6, -5.8],
+            [7.6, -5.8],
           ].map(([lx, lz], idx) => (
             <group key={`al-${idx}`} position={[lx, 0, lz]}>
               <mesh position={[0, 0.9, 0]} castShadow receiveShadow>
@@ -2619,31 +3300,61 @@ export function BattleArena3D({
                   flatShading
                 />
               </mesh>
+              <mesh
+                geometry={sharedQuadGeo}
+                position={[0, 0.045, 0]}
+                rotation={[-Math.PI / 2, 0, 0]}
+                scale={[5.6, 5.6, 1]}>
+                <meshBasicMaterial
+                  map={warmPoolTex}
+                  color={arenaLightColor}
+                  transparent
+                  opacity={0.42}
+                  blending={THREE.AdditiveBlending}
+                  depthWrite={false}
+                />
+              </mesh>
             </group>
           ))}
 
-        {(battleRegion >= 2 || isBossBattle || isDungeonBattle || isOceanBattle) && (
+        {(battleRegion >= 2 || isBossBattle || isDungeonBattle || isOceanBattle || battle.isBossRush) && (
           <mesh position={[0, 0.04, 0]} rotation={[-Math.PI / 2, 0, 0]}>
             <ringGeometry args={[8.8, 9.6, 28]} />
             <meshBasicMaterial
               color={
-                isOceanBattle
-                  ? '#38bdf8'
-                  : isFrostBattle
-                    ? '#7dd3fc'
-                    : isAtollBattle
-                      ? '#2dd4bf'
-                      : battleRegion === 4
-                        ? '#e879f9'
-                        : battleRegion === 3
-                          ? '#f97316'
-                          : battleRegion === 2
-                            ? '#a855f7'
-                            : '#4ade80'
+                battle.isBossRush
+                  ? '#fde047'
+                  : isOceanBattle
+                    ? '#38bdf8'
+                    : isFrostBattle
+                      ? '#7dd3fc'
+                      : isAtollBattle
+                        ? '#2dd4bf'
+                        : battleRegion === 4
+                          ? '#e879f9'
+                          : battleRegion === 3
+                            ? '#f97316'
+                            : battleRegion === 2
+                              ? '#a855f7'
+                              : '#4ade80'
               }
               transparent
-              opacity={isBossBattle ? 0.85 : 0.55}
+              opacity={isBossBattle || battle.isBossRush ? 0.9 : 0.55}
               side={THREE.DoubleSide}
+            />
+          </mesh>
+        )}
+        {/* Guild Boss Rush Arena Golden Championship Double-Ring */}
+        {battle.isBossRush && (
+          <mesh position={[0, 0.045, 0]} rotation={[-Math.PI / 2, 0, 0]}>
+            <ringGeometry args={[7.4, 7.85, 28]} />
+            <meshBasicMaterial
+              color="#f43f5e"
+              toneMapped={false}
+              transparent
+              opacity={0.72}
+              side={THREE.DoubleSide}
+              depthWrite={false}
             />
           </mesh>
         )}
@@ -2727,9 +3438,9 @@ export function BattleArena3D({
           }
           if (isDungeonBattle) {
             const glow =
-              battle.dungeonId === 'mossback_hollow'
+              effectiveDungeonId === 'mossback_hollow'
                 ? '#4ade80'
-                : battle.dungeonId === 'sunken_crypt'
+                : effectiveDungeonId === 'sunken_crypt'
                   ? '#c084fc'
                   : '#fb923c';
             return (
@@ -2739,9 +3450,9 @@ export function BattleArena3D({
                   <meshStandardMaterial
                     map={worldTex.stoneWallTex}
                     color={
-                      battle.dungeonId === 'mossback_hollow'
+                      effectiveDungeonId === 'mossback_hollow'
                         ? '#36523e'
-                        : battle.dungeonId === 'sunken_crypt'
+                        : effectiveDungeonId === 'sunken_crypt'
                           ? '#3e445e'
                           : '#44332f'
                     }
@@ -2861,6 +3572,12 @@ export function BattleArena3D({
           (isVictoryPhase &&
             Boolean(survivorIds) &&
             !survivorIds!.includes(hero.id));
+        const justLeveledUp = Boolean(
+          isVictoryPhase &&
+            battle.rewards?.leveledUpNames?.some((nm) =>
+              nm.startsWith(hero.name),
+            ),
+        );
 
         return (
           <group
@@ -2887,6 +3604,7 @@ export function BattleArena3D({
                     : 'idle'
               }
               victoryPhase={i * 0.72}
+              justLeveledUp={justLeveledUp}
               swingActive={isActing}
               swingStartMs={battle.vfx?.timestamp ?? 0}
               swingKind={battle.vfx?.kind ?? 'melee'}
@@ -2944,14 +3662,50 @@ export function BattleArena3D({
               e.stopPropagation();
               if (isSelectingEnemy) onSelectEnemy(i);
             }}>
-            {/* Boss Charge Telegraph Crimson/Amber Aura (instantly cancels on Shield Break!) */}
+            {/* Persistent Phase 2 Awakening Aura on late-game multi-phase bosses */}
+            {enemy.phase === 2 && enemy.brokenTurns <= 0 && (
+              <BossPhase2AwakeningAura
+                scale={enemy.scale}
+                auraColor={enemy.phase2AuraColor ?? enemy.accentColor}
+                intensified={Boolean(enemy.crystalsBrokenBurst)}
+                paused={paused}
+              />
+            )}
+            {/* Translucent crystal-ward dome while summoned Abyssal Crystals protect Obsidian Overlord */}
+            {enemy.templateId === 'overlord_boss' &&
+              enemy.phase === 2 &&
+              hasLivingAbyssalCrystals(battle.enemies) && (
+                <AbyssalCrystalShieldDome scale={enemy.scale} paused={paused} />
+              )}
+            {/* Floating 3D aura shard around summoned Abyssal Crystals */}
+            {enemy.templateId === 'abyssal_crystal' && (
+              <AbyssalCrystalHalo paused={paused} />
+            )}
+            {/* Boss Charge Telegraph Aura (amplified dramatically in Phase 2; cancels on Shield Break!) */}
             {enemy.chargingSpecial && enemy.brokenTurns <= 0 && (
-              <BossChargeTelegraphAura scale={enemy.scale} paused={paused} />
+              <BossChargeTelegraphAura
+                scale={enemy.scale}
+                isPhase2={enemy.phase === 2}
+                auraColor={enemy.phase2AuraColor ?? '#f97316'}
+                paused={paused}
+              />
             )}
             {/* Shield Broken 1.35x Tactical Window Vulnerability Ring */}
             {enemy.brokenTurns > 0 && (
               <BrokenVulnerabilityRing scale={enemy.scale} paused={paused} />
             )}
+            {/* Skill Shield-Break Preview Ring when hovered skill matches enemy weakness */}
+            {(() => {
+              const prev = getSkillShieldBreakPreview(previewSkill, enemy);
+              if (prev.cracks <= 0) return null;
+              return (
+                <WeaknessPreviewRing
+                  scale={enemy.scale}
+                  willBreak={prev.willBreak}
+                  paused={paused}
+                />
+              );
+            })()}
             <MonsterVisual
               archetype={enemy.templateId}
               primaryColor={enemy.primaryColor}
@@ -2961,7 +3715,10 @@ export function BattleArena3D({
               isHit={isHit}
               isAttacking={isAttacking}
               isTargeted={isSelectingEnemy}
-              isHighlighted={highlightedEnemyIdx === i}
+              isHighlighted={
+                highlightedEnemyIdx === i ||
+                getSkillShieldBreakPreview(previewSkill, enemy).cracks > 0
+              }
               isBroken={enemy.brokenTurns > 0}
             />
           </group>
@@ -2984,6 +3741,12 @@ export function BattleArena3D({
       <UltimateSkillParticles
         battle={battle}
         party={party}
+        battleSpeed={battleSpeed}
+        isPortrait={isPortrait}
+        paused={paused}
+      />
+      <ComboAccentVfx
+        battle={battle}
         battleSpeed={battleSpeed}
         isPortrait={isPortrait}
         paused={paused}

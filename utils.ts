@@ -1,8 +1,29 @@
 import * as THREE from 'three';
+import {
+  COMBAT_COMBOS,
+  ENEMY_TEMPLATES,
+  FORMATION_CONFIG,
+  GUILD_BOUNTIES,
+  SIDE_QUESTS,
+  TOWN_AND_WORLD_INTERACTABLES,
+} from './constants';
 import type {
-  FinalBossGateInput,
-  FinalBossGateStatus,
-  ShrineBossGateEntry,
+  BattleEnemy,
+  BattleVfxEvent,
+  BossPhase2Spec,
+  BountyDef,
+  BountyProgress,
+  ComboDef,
+  ComboSetupTag,
+  DungeonHazardSpec,
+  DungeonOrderedPuzzleSpec,
+  ElementType,
+  EnemyArchetype,
+  HeroClassId,
+  HeroMember,
+  SideQuestId,
+  SkillDef,
+  TurnInWaypoint,
 } from './types';
 
 export {
@@ -74,7 +95,9 @@ export {
   hydrateSaveAndProbeStorage,
   probeLocalStorage,
   readSaveSync,
+  reconcileHeroStats,
   sanitizeSaveData,
+  sanitizeSaveDataDetailed,
   SAVE_SCHEMA_VERSION,
   SAVE_STORAGE_KEY,
   writeSaveMultiTier,
@@ -447,10 +470,11 @@ export function enforceNearestFilterOnScene(
 }
 
 /**
- * Explicitly disposes all transient BufferGeometries, Materials, and
- * `__transient`-tagged CanvasTextures under a Three.js subtree on unmount or
- * region/stage transitions, while preserving long-lived shared sprite atlases
- * and `__sharedPooled` geometries so re-mounted stages render cleanly.
+ * Explicitly disposes all transient BufferGeometries, Materials, InstancedMesh
+ * GPU buffers, and `__transient`-tagged CanvasTextures under a Three.js subtree
+ * on unmount or region/stage transitions, while preserving long-lived shared
+ * sprite atlases and `__sharedPooled` geometries/materials/textures so re-mounted
+ * stages render cleanly with zero WebGL leaks.
  */
 export function disposeTransientObjectTree(
   root: THREE.Object3D | null | undefined,
@@ -459,17 +483,24 @@ export function disposeTransientObjectTree(
   const geometries = new Set<THREE.BufferGeometry>();
   const materials = new Set<THREE.Material>();
   const transientTextures = new Set<THREE.Texture>();
+  const instancedMeshes = new Set<THREE.InstancedMesh>();
 
   const collectTransientTex = (val: unknown) => {
     if (val instanceof THREE.Texture) {
       const tex = val as THREE.Texture;
-      if (tex.userData?.__transient === true) {
+      if (
+        tex.userData?.__transient === true &&
+        !tex.userData?.__sharedPooled
+      ) {
         transientTextures.add(tex);
       }
     }
   };
 
   root.traverse((obj) => {
+    if (obj instanceof THREE.InstancedMesh) {
+      instancedMeshes.add(obj);
+    }
     const mesh = obj as THREE.Mesh;
     if (
       mesh.geometry instanceof THREE.BufferGeometry &&
@@ -483,7 +514,9 @@ export function disposeTransientObjectTree(
     for (let i = 0; i < mats.length; i++) {
       const mat = mats[i];
       if (!mat) continue;
-      materials.add(mat);
+      if (!mat.userData?.__sharedPooled) {
+        materials.add(mat);
+      }
       const rec = mat as unknown as Record<string, unknown>;
       for (let k = 0; k < MATERIAL_TEX_KEYS.length; k++) {
         collectTransientTex(rec[MATERIAL_TEX_KEYS[k]]);
@@ -497,6 +530,15 @@ export function disposeTransientObjectTree(
     }
   });
 
+  instancedMeshes.forEach((inst) => {
+    try {
+      if (typeof inst.dispose === 'function') {
+        inst.dispose();
+      }
+    } catch {
+      // Ignore already-disposed InstancedMesh GPU instance buffers.
+    }
+  });
   transientTextures.forEach((tex) => {
     try {
       tex.dispose();
@@ -551,161 +593,67 @@ export function getXpToNextLevel(level: number): number {
   return Math.round(75 + step * 55 + step * step * 28);
 }
 
-export const REGIONAL_SHRINE_BOSSES: readonly ShrineBossGateEntry[] = [
-  {
-    region: 1,
-    bossName: 'Mossback Colossus',
-    shrineName: 'Mossback Hollow',
-    directionHint: 'West · Verdant Wilds',
-  },
-  {
-    region: 2,
-    bossName: 'Bone Warlord',
-    shrineName: 'Sunken Crypt',
-    directionHint: 'East · Whispering Ruins',
-  },
-  {
-    region: 3,
-    bossName: 'Dread Wyvern',
-    shrineName: 'Volcanic Caldera',
-    directionHint: 'North · Cinder Ridge',
-  },
+export const REGIONAL_SHRINE_LIST: ReadonlyArray<{
+  region: 1 | 2 | 3;
+  name: string;
+  bossName: string;
+}> = [
+  {region: 1, name: 'Mossback Hollow', bossName: 'Mossback Colossus'},
+  {region: 2, name: 'Sunken Crypt', bossName: 'Bone Warlord'},
+  {region: 3, name: 'Volcanic Caldera', bossName: 'Dread Wyvern'},
 ] as const;
 
-export type DarkCitadelGateStatus = FinalBossGateStatus;
+export interface EndgameProgressionState {
+  regionalShrinesCleared: number;
+  allRegionalShrinesCleared: boolean;
+  remainingShrines: ReadonlyArray<{
+    region: 1 | 2 | 3;
+    name: string;
+    bossName: string;
+  }>;
+  isPartyPromoted: boolean;
+  canPromote: boolean;
+  shipUnlocked: boolean;
+  airshipUnlocked: boolean;
+  citadelCleared: boolean;
+}
 
 /**
- * Authoritative Final Boss Gate validator shared across exploration, 3D gate
- * visuals/colliders, Realm Map, save/load hydration, and boss interaction.
- * Requires BOTH:
- *   1. All 3 Regional Shrine Bosses defeated (regions 1, 2, and 3)
- *   2. Class Promotion completed for all active party heroes
+ * Single authoritative progression evaluator shared across App.tsx, Guild Master Vance,
+ * Vehicle boarding/recall, overworld prompts, and WorldMapModal.tsx so shrine clear counts,
+ * Class Promotion readiness, Sailing Ship unlock, and Guild Airship unlock never drift.
  */
-export function checkFinalBossGate(
-  state: FinalBossGateInput,
-): FinalBossGateStatus {
-  const defeated = Array.isArray(state.defeatedBosses)
-    ? state.defeatedBosses
-    : [];
-  const remainingBosses = REGIONAL_SHRINE_BOSSES.filter(
-    (entry) => !defeated.includes(entry.region),
+export function getEndgameProgressionState(
+  defeatedBosses: readonly number[],
+  partyOrPromoted: ReadonlyArray<{promoted?: boolean}> | boolean,
+): EndgameProgressionState {
+  const defeated = Array.isArray(defeatedBosses) ? defeatedBosses : [];
+  const remainingShrines = REGIONAL_SHRINE_LIST.filter(
+    (s) => !defeated.includes(s.region),
   );
-  const totalShrines = REGIONAL_SHRINE_BOSSES.length;
-  const clearedShrinesCount = totalShrines - remainingBosses.length;
-  const allShrinesCleared = remainingBosses.length === 0;
-
-  // Verify Class Promotion consistently from the active hero roster when provided,
-  // falling back to the persisted partyPromoted flag only when no roster is passed.
-  const hasRoster = Array.isArray(state.party) && state.party.length > 0;
-  const classPromotionCompleted = hasRoster
-    ? state.party!.every((hero) => Boolean(hero?.promoted))
-    : Boolean(state.partyPromoted);
-
-  const needsPromotion = !classPromotionCompleted;
-  const unlocked = allShrinesCleared && classPromotionCompleted;
-
-  const missingNames = remainingBosses
-    .map((b) => `${b.bossName} (${b.shrineName})`)
-    .join(', ');
-
-  const requirements: readonly [
-    FinalBossGateStatus['requirements'][0],
-    FinalBossGateStatus['requirements'][1],
-  ] = [
-    {
-      id: 'shrines',
-      label: 'All 3 Regional Shrines Cleared',
-      met: allShrinesCleared,
-      statusTag: allShrinesCleared ? 'COMPLETE' : `${clearedShrinesCount}/3`,
-      detail: allShrinesCleared
-        ? 'Mossback Hollow, Sunken Crypt & Volcanic Caldera conquered.'
-        : `Missing: ${missingNames}`,
-    },
-    {
-      id: 'promotion',
-      label: 'Guild Class Promotion Completed',
-      met: classPromotionCompleted,
-      statusTag: classPromotionCompleted ? 'COMPLETE' : 'MISSING',
-      detail: classPromotionCompleted
-        ? 'All 4 heroes promoted by Guild Master Vance.'
-        : 'Promote your party with Guild Master Vance in Alderbrook.',
-    },
-  ];
-
-  if (unlocked) {
-    return {
-      unlocked: true,
-      allShrinesCleared: true,
-      classPromotionCompleted: true,
-      clearedShrinesCount,
-      totalShrines,
-      remainingBosses: [],
-      needsPromotion: false,
-      requirements,
-      headline: 'FINAL BOSS GATE UNSEALED',
-      summaryText:
-        'Both seals shattered! Fly over the northern ridge or enter the Dark Citadel Gate to face the Obsidian Overlord.',
-      dialogueLines: [
-        'Both Ancient Seals have shattered — All 3 Regional Shrines Cleared and Guild Class Promotion Completed!',
-        'The Dark Citadel Gate stands open. Confront the Obsidian Overlord atop the northern plateau!',
-      ],
-    };
-  }
-
-  const shrinesLine = allShrinesCleared
-    ? '✓ Requirement 1 (All 3 Regional Shrines): COMPLETE (3/3 Cleared)'
-    : `✗ Requirement 1 (All 3 Regional Shrines): ${clearedShrinesCount}/3 — Remaining: ${missingNames}`;
-  const promoLine = classPromotionCompleted
-    ? '✓ Requirement 2 (Class Promotion): COMPLETE (Promoted Guild)'
-    : '✗ Requirement 2 (Class Promotion): MISSING — Visit Guild Master Vance in Alderbrook Guild Hall';
-
-  const headline = !allShrinesCleared
-    ? 'FINAL BOSS GATE SEALED'
-    : 'CLASS PROMOTION REQUIRED';
-
-  const summaryText = !allShrinesCleared
-    ? `Gate Locked — Shrines ${clearedShrinesCount}/3 (${missingNames}) · Class Promotion: ${classPromotionCompleted ? 'Complete' : 'Missing'}.`
-    : 'Gate Locked — All 3 Shrines Cleared (3/3), but Class Promotion is still missing! Visit Guild Master Vance in Alderbrook.';
+  const regionalShrinesCleared =
+    REGIONAL_SHRINE_LIST.length - remainingShrines.length;
+  const allRegionalShrinesCleared = regionalShrinesCleared >= 3;
+  const isPartyPromoted =
+    typeof partyOrPromoted === 'boolean'
+      ? partyOrPromoted
+      : partyOrPromoted.length > 0 &&
+        partyOrPromoted.every((h) => Boolean(h?.promoted));
+  const canPromote = allRegionalShrinesCleared && !isPartyPromoted;
+  const shipUnlocked = defeated.includes(2);
+  const airshipUnlocked = isPartyPromoted;
+  const citadelCleared = defeated.includes(4);
 
   return {
-    unlocked: false,
-    allShrinesCleared,
-    classPromotionCompleted,
-    clearedShrinesCount,
-    totalShrines,
-    remainingBosses,
-    needsPromotion,
-    requirements,
-    headline,
-    summaryText,
-    dialogueLines: [
-      `Twin obsidian seals bar the Dark Citadel!\n${shrinesLine}\n${promoLine}`,
-      allShrinesCleared
-        ? 'Return to Guild Master Vance at Alderbrook Guild Hall to complete Class Promotion, unlock the Guild Airship, and shatter the final seal!'
-        : 'Conquer all three regional Shrine Bosses, then complete Class Promotion with Guild Master Vance in Alderbrook to unseal the Final Boss Gate!',
-    ],
+    regionalShrinesCleared,
+    allRegionalShrinesCleared,
+    remainingShrines,
+    isPartyPromoted,
+    canPromote,
+    shipUnlocked,
+    airshipUnlocked,
+    citadelCleared,
   };
-}
-
-/**
- * Backward-compatible wrapper around `checkFinalBossGate`.
- */
-export function getDarkCitadelGateStatus(
-  defeatedBosses: readonly number[],
-  isPartyPromoted: boolean,
-): DarkCitadelGateStatus {
-  return checkFinalBossGate({
-    defeatedBosses,
-    partyPromoted: isPartyPromoted,
-  });
-}
-
-/**
- * True when the player in the overworld approaches the northern Dark Citadel
- * mountain pass, Obsidian Seal Gate, or Citadel plateau (clear of Volcanic Caldera entrance at z = -248).
- */
-export function isApproachingDarkCitadel(x: number, z: number): boolean {
-  return x >= -76 && x <= 76 && z <= -255 && z >= -362;
 }
 
 /**
@@ -767,8 +715,6 @@ export function getInteractContextPrompt(
       return opts.used ? make('Rested', 'Rested') : make('Rest & Save');
     case 'dungeon_entrance':
       return make('Enter Dungeon');
-    case 'final_boss_gate':
-      return opts.activated ? make('Enter Citadel') : make('Inspect Gate');
     case 'boss_shrine':
       return opts.defeated ? make('Cleared', 'Cleared') : make('Challenge');
     case 'hidden_shrine':
@@ -795,14 +741,874 @@ export function getInteractContextPrompt(
       return opts.used ? make('Depleted', 'Depleted') : make('Restore HP/MP');
     case 'dungeon_door':
     case 'dungeon_wing_door':
+    case 'dungeon_vault_door':
       return make('Inspect Gate');
     case 'dungeon_secret_wall':
       return make('Break Wall');
     case 'dungeon_miniboss':
     case 'dungeon_boss':
       return make('Challenge');
+    case 'guild_arena':
+      return make('Enter Arena');
     default:
       return make('Interact');
   }
+}
+
+// ============================================================================
+// Cross-Class & Elemental Combat Combo Helpers
+// ============================================================================
+
+/** Maps an offensive elemental hit to the setup tag it leaves on surviving targets. */
+export function getElementSetupTag(
+  element: ElementType | undefined,
+): ComboSetupTag | null {
+  if (element === 'fire') return 'burn';
+  if (element === 'ice') return 'chill';
+  if (element === 'holy') return 'sanctified';
+  if (element === 'poison') return 'venom';
+  return null;
+}
+
+/** True if the enemy currently carries the given elemental setup tag (poisonTurns syncs with 'venom'). */
+export function hasEnemySetupTag(
+  enemy: BattleEnemy,
+  tag: ComboSetupTag,
+): boolean {
+  if (tag === 'venom') {
+    return enemy.poisonTurns > 0 || (enemy.setupTags?.venom ?? 0) > 0;
+  }
+  return (enemy.setupTags?.[tag] ?? 0) > 0;
+}
+
+/** Returns all currently active setup tags on a living enemy in consistent display order. */
+export function getEnemyActiveSetupTags(enemy: BattleEnemy): ComboSetupTag[] {
+  if (enemy.hp <= 0) return [];
+  const tags: ComboSetupTag[] = [];
+  if (hasEnemySetupTag(enemy, 'burn')) tags.push('burn');
+  if (hasEnemySetupTag(enemy, 'chill')) tags.push('chill');
+  if (hasEnemySetupTag(enemy, 'sanctified')) tags.push('sanctified');
+  if (hasEnemySetupTag(enemy, 'venom')) tags.push('venom');
+  return tags;
+}
+
+/** Applies or refreshes an elemental setup tag on an enemy (non-destructive to Shield/Break/Charge). */
+export function applyEnemySetupTag(
+  enemy: BattleEnemy,
+  tag: ComboSetupTag,
+  turns = 2,
+): void {
+  if (enemy.hp <= 0) return;
+  const nextTags = {...(enemy.setupTags ?? {})};
+  nextTags[tag] = Math.max(nextTags[tag] ?? 0, turns);
+  enemy.setupTags = nextTags;
+  if (tag === 'venom') {
+    enemy.poisonTurns = Math.max(enemy.poisonTurns, turns);
+  }
+}
+
+/** Records the latest offensive element & actor hero ID applied to a living enemy. */
+export function recordEnemyElementApplied(
+  enemy: BattleEnemy,
+  element: ElementType | undefined,
+  heroId: string,
+): void {
+  if (enemy.hp <= 0 || !element) return;
+  enemy.lastElementApplied = element;
+  enemy.lastElementByHeroId = heroId;
+}
+
+/**
+ * Consumes a setup tag on an enemy after a combo triggers.
+ * When `consumeOneTurn` is true for `'venom'` (e.g. Venom Detonation), decrements
+ * poison by 1 turn instead of clearing the entire stack.
+ */
+export function consumeEnemySetupTag(
+  enemy: BattleEnemy,
+  tag: ComboSetupTag,
+  consumeOneTurn = false,
+): void {
+  if (tag === 'venom' && consumeOneTurn) {
+    const curTurns = Math.max(enemy.poisonTurns, enemy.setupTags?.venom ?? 0);
+    const nextTurns = Math.max(0, curTurns - 1);
+    enemy.poisonTurns = nextTurns;
+    const nextTags = {...(enemy.setupTags ?? {})};
+    if (nextTurns > 0) {
+      nextTags.venom = nextTurns;
+    } else {
+      delete nextTags.venom;
+    }
+    enemy.setupTags = nextTags;
+    return;
+  }
+  if (enemy.setupTags && tag in enemy.setupTags) {
+    const nextTags = {...enemy.setupTags};
+    delete nextTags[tag];
+    enemy.setupTags = nextTags;
+  }
+  if (tag === 'venom') {
+    enemy.poisonTurns = 0;
+  }
+}
+
+/** Decrements temporary elemental setup tags at the start of each new round. */
+export function tickEnemySetupTags(enemy: BattleEnemy): BattleEnemy {
+  if (!enemy.setupTags) return enemy;
+  const nextTags: Partial<Record<ComboSetupTag, number>> = {};
+  let changed = false;
+  for (const key of Object.keys(enemy.setupTags) as ComboSetupTag[]) {
+    const val = enemy.setupTags[key] ?? 0;
+    if (key === 'venom') {
+      // Venom stays synced with poisonTurns (which ticks on enemy turn)
+      if (enemy.poisonTurns > 0) {
+        nextTags.venom = enemy.poisonTurns;
+      } else if (val > 1) {
+        nextTags.venom = val - 1;
+        changed = true;
+      } else {
+        changed = true;
+      }
+      continue;
+    }
+    if (val > 1) {
+      nextTags[key] = val - 1;
+      changed = true;
+    } else {
+      changed = true;
+    }
+  }
+  return changed ? {...enemy, setupTags: nextTags} : enemy;
+}
+
+/**
+ * Evaluates whether an offensive skill or Fire Bomb item triggers a Cross-Class
+ * or Elemental Combo against a specific living enemy.
+ */
+export function matchComboForTarget(
+  heroClassId: HeroClassId,
+  action:
+    | {kind: 'skill'; skill: SkillDef}
+    | {kind: 'fire_bomb'},
+  enemy: BattleEnemy,
+): {combo: ComboDef; consumedTag: ComboSetupTag} | null {
+  if (enemy.hp <= 0) return null;
+  const isFireBomb = action.kind === 'fire_bomb';
+  const skill = action.kind === 'skill' ? action.skill : null;
+  if (skill && skill.kind !== 'physical' && skill.kind !== 'magic') {
+    return null;
+  }
+  const elem: ElementType | undefined = isFireBomb ? 'fire' : skill?.element;
+
+  for (const combo of COMBAT_COMBOS) {
+    if (isFireBomb && !combo.allowFireBombItem) continue;
+    if (
+      combo.finisherClasses &&
+      !combo.finisherClasses.includes(heroClassId)
+    ) {
+      continue;
+    }
+    if (combo.finisherElements) {
+      if (!elem || !combo.finisherElements.includes(elem)) continue;
+    }
+    if (combo.requiresBroken && enemy.brokenTurns <= 0) continue;
+
+    if (combo.id === 'thermal_shock') {
+      // Strictly opposing element pair: Burned + Ice OR Chilled + Fire
+      if (elem === 'ice' && hasEnemySetupTag(enemy, 'burn')) {
+        return {combo, consumedTag: 'burn'};
+      }
+      if (elem === 'fire' && hasEnemySetupTag(enemy, 'chill')) {
+        return {combo, consumedTag: 'chill'};
+      }
+      continue;
+    }
+
+    const matchedTag = combo.requiredTags.find((tag) =>
+      hasEnemySetupTag(enemy, tag),
+    );
+    if (matchedTag) {
+      return {combo, consumedTag: matchedTag};
+    }
+  }
+  return null;
+}
+
+/**
+ * Checks if a skill can trigger a combo against at least one living enemy,
+ * returning the highest-priority combo and all matching enemy indices.
+ */
+export function findSkillComboMatch(
+  heroClassId: HeroClassId,
+  skill: SkillDef,
+  enemies: readonly BattleEnemy[],
+): {combo: ComboDef; targetIndices: number[]} | null {
+  if (skill.kind !== 'physical' && skill.kind !== 'magic') return null;
+  let bestCombo: ComboDef | null = null;
+  let bestPriority = Infinity;
+  const targetIndices: number[] = [];
+
+  for (let i = 0; i < enemies.length; i++) {
+    const res = matchComboForTarget(
+      heroClassId,
+      {kind: 'skill', skill},
+      enemies[i],
+    );
+    if (!res) continue;
+    const prio = COMBAT_COMBOS.findIndex((c) => c.id === res.combo.id);
+    if (prio < bestPriority) {
+      bestPriority = prio;
+      bestCombo = res.combo;
+      targetIndices.length = 0;
+      targetIndices.push(i);
+    } else if (bestCombo && res.combo.id === bestCombo.id) {
+      targetIndices.push(i);
+    }
+  }
+
+  return bestCombo ? {combo: bestCombo, targetIndices} : null;
+}
+
+/**
+ * Checks if an item (Ember Flask) can trigger a combo against any living enemy.
+ */
+export function findItemComboMatch(
+  heroClassId: HeroClassId,
+  itemId: string,
+  enemies: readonly BattleEnemy[],
+): {combo: ComboDef; targetIndices: number[]} | null {
+  if (itemId !== 'fire_bomb') return null;
+  let bestCombo: ComboDef | null = null;
+  let bestPriority = Infinity;
+  const targetIndices: number[] = [];
+
+  for (let i = 0; i < enemies.length; i++) {
+    const res = matchComboForTarget(
+      heroClassId,
+      {kind: 'fire_bomb'},
+      enemies[i],
+    );
+    if (!res) continue;
+    const prio = COMBAT_COMBOS.findIndex((c) => c.id === res.combo.id);
+    if (prio < bestPriority) {
+      bestPriority = prio;
+      bestCombo = res.combo;
+      targetIndices.length = 0;
+      targetIndices.push(i);
+    } else if (bestCombo && res.combo.id === bestCombo.id) {
+      targetIndices.push(i);
+    }
+  }
+
+  return bestCombo ? {combo: bestCombo, targetIndices} : null;
+}
+
+// ============================================================================
+// Dungeon Ordered Switch Sequence & Telegraphed Chamber Hazard Helpers
+// ============================================================================
+
+export type DungeonHazardPhase = 'safe' | 'windup' | 'active';
+
+/**
+ * Pure deterministic phase evaluator for periodic telegraphed chamber hazards
+ * (Volcanic Caldera Magma Vents & Sunken Crypt Collapsing Ancient Tiles).
+ * Synchronizes 3D wind-up visuals in DungeonEnvironment.tsx with collision checks in Game.tsx.
+ */
+export function evaluateDungeonHazardState(
+  hazard: DungeonHazardSpec,
+  elapsedSec: number,
+): {phase: DungeonHazardPhase; phaseProgress: number; cycleTime: number} {
+  const cycle = Math.max(1.5, hazard.cycleSec);
+  const raw = (elapsedSec + hazard.phaseOffset) % cycle;
+  const cycleTime = raw < 0 ? raw + cycle : raw;
+  const safeDur = Math.max(0.6, cycle - hazard.windupSec - hazard.activeSec);
+
+  if (cycleTime < safeDur) {
+    return {
+      phase: 'safe',
+      phaseProgress: cycleTime / safeDur,
+      cycleTime,
+    };
+  }
+  if (cycleTime < safeDur + hazard.windupSec) {
+    return {
+      phase: 'windup',
+      phaseProgress: (cycleTime - safeDur) / Math.max(0.05, hazard.windupSec),
+      cycleTime,
+    };
+  }
+  return {
+    phase: 'active',
+    phaseProgress:
+      (cycleTime - safeDur - hazard.windupSec) / Math.max(0.05, hazard.activeSec),
+    cycleTime,
+  };
+}
+
+/**
+ * Evaluates a step onto an ordered colored-brazier dungeon switch puzzle.
+ * Preserves unrelated dungeon switches while cleanly resetting only the partial
+ * puzzle sequence if triggered out of order.
+ */
+export function evaluateOrderedSwitchStep(
+  puzzle: DungeonOrderedPuzzleSpec,
+  activatedSwitches: readonly string[],
+  steppedSwitchId: string,
+  alreadySolved: boolean,
+): {
+  outcome: 'already_solved' | 'already_lit' | 'step_ok' | 'completed' | 'reset';
+  nextActivatedSwitches: string[];
+  stepIndex: number;
+  totalSteps: number;
+} {
+  const totalSteps = puzzle.sequence.length;
+  if (alreadySolved) {
+    return {
+      outcome: 'already_solved',
+      nextActivatedSwitches: [...activatedSwitches],
+      stepIndex: totalSteps,
+      totalSteps,
+    };
+  }
+  if (activatedSwitches.includes(steppedSwitchId)) {
+    const litCount = puzzle.sequence.filter((id) =>
+      activatedSwitches.includes(id),
+    ).length;
+    return {
+      outcome: 'already_lit',
+      nextActivatedSwitches: [...activatedSwitches],
+      stepIndex: litCount,
+      totalSteps,
+    };
+  }
+
+  let currentProgress = 0;
+  for (let i = 0; i < totalSteps; i++) {
+    if (activatedSwitches.includes(puzzle.sequence[i])) {
+      currentProgress++;
+    } else {
+      break;
+    }
+  }
+
+  if (puzzle.sequence[currentProgress] === steppedSwitchId) {
+    const nextActivatedSwitches = [...activatedSwitches, steppedSwitchId];
+    const nextStep = currentProgress + 1;
+    return {
+      outcome: nextStep >= totalSteps ? 'completed' : 'step_ok',
+      nextActivatedSwitches,
+      stepIndex: nextStep,
+      totalSteps,
+    };
+  }
+
+  // Wrong order: cleanly reset ONLY this puzzle's switches
+  const seqSet = new Set(puzzle.sequence);
+  return {
+    outcome: 'reset',
+    nextActivatedSwitches: activatedSwitches.filter((id) => !seqSet.has(id)),
+    stepIndex: 0,
+    totalSteps,
+  };
+}
+
+// ============================================================================
+// Late-Game Two-Phase Boss Transition Helpers (<= 50% HP)
+// Obsidian Overlord · Glacier Sovereign · Abyssal Leviathan
+// ============================================================================
+
+/** Returns the Phase 2 configuration for a late-game boss archetype, if defined. */
+export function getBossPhase2Spec(
+  templateId: EnemyArchetype,
+): BossPhase2Spec | null {
+  return ENEMY_TEMPLATES[templateId]?.phase2 ?? null;
+}
+
+/** True when a living multi-phase boss has crossed the 50% HP threshold while still in Phase 1. */
+export function shouldTriggerBossPhase2(enemy: BattleEnemy): boolean {
+  if (enemy.hp <= 0 || (enemy.phase ?? 1) >= 2) return false;
+  if (enemy.hp / Math.max(1, enemy.maxHp) > 0.5) return false;
+  return Boolean(ENEMY_TEMPLATES[enemy.templateId]?.phase2);
+}
+
+/**
+ * Transitions a late-game boss into Phase 2 at <= 50% HP:
+ * - Restores & increases Max Shields (clears current stun/charge cleanly for a fresh Phase 2 tempo)
+ * - Shifts elemental weaknesses & resistances
+ * - Tunes Phase 2 ATK, DEF, SPD, and Signature Ultimate multiplier around a promoted 4-hero party
+ *   (`isPartyPromoted === true`) with Level-4 signature skills.
+ */
+export function applyBossPhase2Transition(
+  enemy: BattleEnemy,
+  isPartyPromoted: boolean,
+): BossPhase2Spec | null {
+  const spec = getBossPhase2Spec(enemy.templateId);
+  if (!spec || (enemy.phase ?? 1) >= 2 || enemy.hp <= 0) return null;
+
+  // Promoted parties (with Promotion Stat Bonuses + Lv 4 skills) face full Phase 2 tuning;
+  // unpromoted challengers still get a fierce Phase 2 with slightly moderated ultimate scaling.
+  const atkGain = isPartyPromoted
+    ? spec.atkDelta
+    : Math.max(6, Math.round(spec.atkDelta * 0.85));
+  const spdGain = isPartyPromoted
+    ? spec.spdDelta
+    : Math.max(3, spec.spdDelta - 1);
+  const aoeMult = isPartyPromoted
+    ? spec.aoePowerMult
+    : Math.max(1.58, Number((spec.aoePowerMult - 0.1).toFixed(2)));
+
+  enemy.phase = 2;
+  enemy.phase2Title = spec.phase2Title;
+  enemy.specialName = spec.ultimateName;
+  enemy.specialChance = spec.specialChance;
+  enemy.maxShields = spec.maxShields;
+  enemy.shields = spec.maxShields;
+  enemy.brokenTurns = 0;
+  enemy.chargingSpecial = false;
+  enemy.atk += atkGain;
+  enemy.def += spec.defDelta;
+  enemy.spd += spdGain;
+  enemy.weaknesses = [...spec.weaknesses];
+  enemy.resistances = [...spec.resistances];
+  enemy.accentColor = spec.accentColor;
+  enemy.phase2AuraColor = spec.auraColor;
+  enemy.phase2UltimateElement = spec.ultimateElement;
+  enemy.phase2AoePowerMult = aoeMult;
+  enemy.phase2MpDrain = spec.aoeMpDrain ?? 0;
+
+  return spec;
+}
+
+// ============================================================================
+// Tiered & Repeatable Guild Bounty + Side-Quest Turn-In Waypoint Helpers
+// ============================================================================
+
+/**
+ * Safely initializes all Tier 1, Tier 2, and Repeatable Elite bounty counters
+ * from current or legacy save data so older saves & ABG1:... codes load cleanly.
+ */
+export function normalizeBountyProgress(
+  raw?: Partial<BountyProgress> | null,
+): BountyProgress {
+  const src = raw ?? {};
+  const repeatableProgress: Record<string, number> = {};
+  if (src.repeatableProgress && typeof src.repeatableProgress === 'object') {
+    for (const [k, v] of Object.entries(src.repeatableProgress)) {
+      if (typeof v === 'number' && Number.isFinite(v) && v >= 0) {
+        repeatableProgress[k] = Math.floor(v);
+      }
+    }
+  }
+  const repeatableCompletions: Record<string, number> = {};
+  if (
+    src.repeatableCompletions &&
+    typeof src.repeatableCompletions === 'object'
+  ) {
+    for (const [k, v] of Object.entries(src.repeatableCompletions)) {
+      if (typeof v === 'number' && Number.isFinite(v) && v >= 0) {
+        repeatableCompletions[k] = Math.floor(v);
+      }
+    }
+  }
+  return {
+    killsR1:
+      typeof src.killsR1 === 'number' && Number.isFinite(src.killsR1)
+        ? Math.max(0, Math.floor(src.killsR1))
+        : 0,
+    killsR2:
+      typeof src.killsR2 === 'number' && Number.isFinite(src.killsR2)
+        ? Math.max(0, Math.floor(src.killsR2))
+        : 0,
+    killsR3:
+      typeof src.killsR3 === 'number' && Number.isFinite(src.killsR3)
+        ? Math.max(0, Math.floor(src.killsR3))
+        : 0,
+    killsOcean:
+      typeof src.killsOcean === 'number' && Number.isFinite(src.killsOcean)
+        ? Math.max(0, Math.floor(src.killsOcean))
+        : 0,
+    chestsOpened:
+      typeof src.chestsOpened === 'number' && Number.isFinite(src.chestsOpened)
+        ? Math.max(0, Math.floor(src.chestsOpened))
+        : 0,
+    claimedIds: Array.isArray(src.claimedIds)
+      ? Array.from(
+          new Set(
+            src.claimedIds.filter(
+              (id): id is string => typeof id === 'string' && id.length > 0,
+            ),
+          ),
+        )
+      : [],
+    repeatableProgress,
+    repeatableCompletions,
+  };
+}
+
+/** True when the player has cleared enough regional shrines to unlock this bounty. */
+export function isBountyUnlocked(
+  bounty: BountyDef,
+  regionalShrinesCleared: number,
+): boolean {
+  return regionalShrinesCleared >= (bounty.minShrinesCleared ?? 0);
+}
+
+/** Returns current progress toward a Tier 1, Tier 2, or Repeatable Elite bounty. */
+export function getBountyProgressCount(
+  bounty: BountyDef,
+  progress: BountyProgress,
+  defeatedBosses: readonly number[],
+): number {
+  if (bounty.repeatable) {
+    return progress.repeatableProgress?.[bounty.id] ?? 0;
+  }
+  switch (bounty.kind) {
+    case 'kills_r1':
+      return progress.killsR1 ?? 0;
+    case 'kills_r2':
+      return progress.killsR2 ?? 0;
+    case 'kills_r3':
+      return progress.killsR3 ?? 0;
+    case 'kills_ocean':
+      return progress.killsOcean ?? 0;
+    case 'chests':
+      return progress.chestsOpened ?? 0;
+    case 'bosses':
+      return defeatedBosses.filter((r) => r === 1 || r === 2).length;
+    case 'bosses_all3':
+      return defeatedBosses.filter((r) => r === 1 || r === 2 || r === 3).length;
+    default:
+      return 0;
+  }
+}
+
+/** True when a bounty is unlocked, not already permanently claimed, and has reached its goal. */
+export function isBountyReadyToClaim(
+  bounty: BountyDef,
+  progress: BountyProgress,
+  defeatedBosses: readonly number[],
+  regionalShrinesCleared: number,
+): boolean {
+  if (!isBountyUnlocked(bounty, regionalShrinesCleared)) return false;
+  if (!bounty.repeatable && progress.claimedIds.includes(bounty.id)) {
+    return false;
+  }
+  return getBountyProgressCount(bounty, progress, defeatedBosses) >= bounty.goal;
+}
+
+/** Returns total completed repeatable elite hunt claims across all repeatable contracts. */
+export function getTotalRepeatableBountyCompletions(
+  progress: BountyProgress,
+): number {
+  const rec = progress.repeatableCompletions;
+  if (!rec) return 0;
+  return Object.values(rec).reduce(
+    (sum, n) => sum + (typeof n === 'number' && Number.isFinite(n) ? n : 0),
+    0,
+  );
+}
+
+/**
+ * Computes active turn-in destination waypoints for:
+ *  1. Pinned Guild Bounty when ready to claim -> nearest Bounty Board (Alderbrook or Briargate)
+ *  2. Active Side Quests at `step === 2` (Ready to Turn In) -> quest giver NPC
+ */
+export function getTurnInWaypoints(opts: {
+  pinnedBountyId: string | null;
+  bountyProgress: BountyProgress;
+  defeatedBosses: readonly number[];
+  sideQuests: Record<SideQuestId, number>;
+  playerPos: {x: number; z: number};
+}): TurnInWaypoint[] {
+  const waypoints: TurnInWaypoint[] = [];
+  const regionalShrinesCleared = [1, 2, 3].filter((r) =>
+    opts.defeatedBosses.includes(r),
+  ).length;
+
+  // 1. Ready Pinned Bounty -> Nearest Guild Bounty Board
+  if (opts.pinnedBountyId) {
+    const pinned = GUILD_BOUNTIES.find((b) => b.id === opts.pinnedBountyId);
+    if (
+      pinned &&
+      isBountyReadyToClaim(
+        pinned,
+        opts.bountyProgress,
+        opts.defeatedBosses,
+        regionalShrinesCleared,
+      )
+    ) {
+      const boards = TOWN_AND_WORLD_INTERACTABLES.filter(
+        (d) => d.kind === 'bounty_board',
+      );
+      if (boards.length > 0) {
+        const nearestBoard = [...boards].sort((a, b) => {
+          const da = Math.hypot(
+            a.position[0] - opts.playerPos.x,
+            a.position[2] - opts.playerPos.z,
+          );
+          const db = Math.hypot(
+            b.position[0] - opts.playerPos.x,
+            b.position[2] - opts.playerPos.z,
+          );
+          return da - db;
+        })[0];
+        waypoints.push({
+          id: `turnin-bounty-${pinned.id}`,
+          kind: 'bounty',
+          title: pinned.title,
+          targetName: nearestBoard.name,
+          shortLabel: 'Claim Bounty',
+          position: [nearestBoard.position[0], nearestBoard.position[2]],
+        });
+      }
+    }
+  }
+
+  // 2. Active Side Quests in Turn-In State (step === 2) -> Quest Giver NPC
+  for (const q of SIDE_QUESTS) {
+    if ((opts.sideQuests[q.id] ?? 0) !== 2) continue;
+    const npc = TOWN_AND_WORLD_INTERACTABLES.find(
+      (d) => d.id === q.giverNpcId,
+    );
+    if (!npc) continue;
+    waypoints.push({
+      id: `turnin-quest-${q.id}`,
+      kind: 'side_quest',
+      title: q.title,
+      targetName: npc.name,
+      shortLabel: `Turn In: ${npc.name}`,
+      position: [npc.position[0], npc.position[2]],
+    });
+  }
+
+  return waypoints;
+}
+
+// ============================================================================
+// Turn-Based Combat Resolution Timing & Turn-Order Safety Helpers
+// ============================================================================
+
+/**
+ * Computes the bounded expected duration (in ms) for a battle `'RESOLVING'` phase
+ * given the active VFX (including Lv.4 ultimate cut-ins and hit-stop) and 1x/2x
+ * battle speed. Clamped strictly so no malformed or oversized VFX timing can stall.
+ */
+export function computeBattleResolutionDurationMs(
+  vfx: BattleVfxEvent | null | undefined,
+  battleSpeed: 1 | 2,
+): number {
+  const baseMs = battleSpeed === 2 ? 410 : 760;
+  const rawHitStop = vfx?.hitStopMs ?? 0;
+  const hitStopMs =
+    typeof rawHitStop === 'number' && Number.isFinite(rawHitStop)
+      ? Math.max(0, Math.min(260, rawHitStop))
+      : 0;
+  const rawCutIn = vfx?.isUltimate ? (vfx.cutInDurationMs ?? 0) : 0;
+  const cutInLeadMs =
+    typeof rawCutIn === 'number' && Number.isFinite(rawCutIn) && rawCutIn > 0
+      ? Math.round(Math.min(1100, rawCutIn) * 0.82)
+      : 0;
+  const maxDurationMs = battleSpeed === 2 ? 1350 : 2100;
+  return Math.min(maxDurationMs, baseMs + hitStopMs + cutInLeadMs);
+}
+
+/**
+ * Computes the defensive watchdog ceiling (in ms) after which any still-stuck
+ * `'RESOLVING'` phase is forcibly advanced to prevent indefinite combat soft-locks.
+ */
+export function computeBattleResolutionWatchdogMs(
+  vfx: BattleVfxEvent | null | undefined,
+  battleSpeed: 1 | 2,
+): number {
+  const expected = computeBattleResolutionDurationMs(vfx, battleSpeed);
+  return expected + (battleSpeed === 2 ? 750 : 950);
+}
+
+/**
+ * Safely prunes newly defeated enemies (hp <= 0) from upcoming turn-order slots
+ * while keeping `turnCursor` anchored on the currently acting combatant. Handles
+ * multi-enemy AoE kills (e.g., Meteor Storm), partial kills, full wipes, and
+ * out-of-range cursors without ever returning an invalid index.
+ */
+export function pruneDefeatedFromTurnOrder(
+  turnOrder: ReadonlyArray<{side: 'hero' | 'enemy'; id: string}>,
+  turnCursor: number,
+  enemies: ReadonlyArray<BattleEnemy>,
+): {turnOrder: Array<{side: 'hero' | 'enemy'; id: string}>; turnCursor: number} {
+  if (!Array.isArray(turnOrder) || turnOrder.length === 0) {
+    return {turnOrder: [], turnCursor: 0};
+  }
+  const safeCursor = Math.max(0, Math.min(turnCursor, turnOrder.length - 1));
+  const livingEnemyIds = new Set(
+    enemies.filter((e) => e.hp > 0).map((e) => e.uid),
+  );
+  const nextOrder: Array<{side: 'hero' | 'enemy'; id: string}> = [];
+  let nextCursor = 0;
+
+  for (let i = 0; i < turnOrder.length; i++) {
+    const entry = turnOrder[i];
+    const keep =
+      i === safeCursor ||
+      entry.side === 'hero' ||
+      livingEnemyIds.has(entry.id);
+    if (keep) {
+      if (i === safeCursor) {
+        nextCursor = nextOrder.length;
+      }
+      nextOrder.push(entry);
+    }
+  }
+
+  return {
+    turnOrder: nextOrder.length > 0 ? nextOrder : [...turnOrder],
+    turnCursor: Math.min(nextCursor, Math.max(0, nextOrder.length - 1)),
+  };
+}
+
+// ============================================================================
+// Front/Back Row Formation & Skill Shield-Break Preview Helpers
+// ============================================================================
+
+/** Returns 'front' for party slots 0–1 and 'back' for slots 2–3. */
+export function getHeroFormationRow(slotIndex: number): 'front' | 'back' {
+  return slotIndex <= FORMATION_CONFIG.frontRowMaxSlot ? 'front' : 'back';
+}
+
+/**
+ * Picks a living hero target index using Front/Back row weights so Front Row
+ * heroes (slotIndex 0–1) draw slightly more single-target enemy pressure.
+ */
+export function pickWeightedEnemyTargetIndex(
+  party: ReadonlyArray<HeroMember>,
+  livingIndices: readonly number[],
+): number {
+  if (livingIndices.length <= 0) return 0;
+  if (livingIndices.length === 1) return livingIndices[0];
+  let totalWeight = 0;
+  const weights: number[] = [];
+  for (let i = 0; i < livingIndices.length; i++) {
+    const hero = party[livingIndices[i]];
+    const w =
+      hero && getHeroFormationRow(hero.slotIndex) === 'front'
+        ? FORMATION_CONFIG.frontRowTargetWeight
+        : FORMATION_CONFIG.backRowTargetWeight;
+    weights.push(w);
+    totalWeight += w;
+  }
+  let roll = Math.random() * totalWeight;
+  for (let i = 0; i < livingIndices.length; i++) {
+    roll -= weights[i];
+    if (roll <= 0) return livingIndices[i];
+  }
+  return livingIndices[livingIndices.length - 1];
+}
+
+/**
+ * Evaluates how many Shields an offensive skill will crack on a living enemy
+ * (1 for standard matching weakness, 2 for Lv.4+ signature ultimate).
+ */
+export function getSkillShieldBreakPreview(
+  skill: SkillDef | null | undefined,
+  enemy: BattleEnemy,
+): {cracks: number; willBreak: boolean; matchesWeakness: boolean} {
+  if (
+    !skill ||
+    enemy.hp <= 0 ||
+    (skill.kind !== 'physical' && skill.kind !== 'magic') ||
+    !skill.element
+  ) {
+    return {cracks: 0, willBreak: false, matchesWeakness: false};
+  }
+  const matchesWeakness = enemy.weaknesses.includes(skill.element);
+  if (!matchesWeakness || enemy.brokenTurns > 0 || enemy.shields <= 0) {
+    return {cracks: 0, willBreak: false, matchesWeakness};
+  }
+  const isUltimate = (skill.unlockLevel ?? 1) >= 4;
+  const rawCracks = isUltimate ? 2 : 1;
+  const cracks = Math.min(enemy.shields, rawCracks);
+  return {
+    cracks,
+    willBreak: enemy.shields <= rawCracks,
+    matchesWeakness: true,
+  };
+}
+
+// ============================================================================
+// Roaming Overworld Elites, Abyssal Crystals & Shifting-Weakness Helpers
+// ============================================================================
+
+/**
+ * Deterministic zero-GC patrol position evaluator for visible roaming overworld
+ * elite mini-bosses (keeps WorldEnvironment rendering & PartyExplorerRig aggro synced).
+ */
+export function getPatrolWaypointPos(
+  waypoints: ReadonlyArray<[number, number]>,
+  speed: number,
+  timeSec: number,
+  out: {x: number; z: number; vx: number; vz: number},
+): void {
+  if (!waypoints || waypoints.length < 2) {
+    out.x = waypoints?.[0]?.[0] ?? 0;
+    out.z = waypoints?.[0]?.[1] ?? 0;
+    out.vx = 0;
+    out.vz = 0;
+    return;
+  }
+  const n = waypoints.length;
+  let totalLen = 0;
+  for (let i = 0; i < n; i++) {
+    const a = waypoints[i];
+    const b = waypoints[(i + 1) % n];
+    totalLen += Math.hypot(b[0] - a[0], b[1] - a[1]);
+  }
+  if (totalLen <= 0.001) {
+    out.x = waypoints[0][0];
+    out.z = waypoints[0][1];
+    out.vx = 0;
+    out.vz = 0;
+    return;
+  }
+  let dist = (Math.max(0, timeSec) * speed) % totalLen;
+  for (let i = 0; i < n; i++) {
+    const a = waypoints[i];
+    const b = waypoints[(i + 1) % n];
+    const dx = b[0] - a[0];
+    const dz = b[1] - a[1];
+    const segLen = Math.hypot(dx, dz);
+    if (dist <= segLen || i === n - 1) {
+      const t = segLen > 0.001 ? dist / segLen : 0;
+      out.x = a[0] + dx * t;
+      out.z = a[1] + dz * t;
+      out.vx = segLen > 0.001 ? (dx / segLen) * speed : 0;
+      out.vz = segLen > 0.001 ? (dz / segLen) * speed : 0;
+      return;
+    }
+    dist -= segLen;
+  }
+}
+
+/** True if at least one summoned floating Abyssal Crystal is still alive in battle. */
+export function hasLivingAbyssalCrystals(
+  enemies: ReadonlyArray<BattleEnemy>,
+): boolean {
+  return enemies.some((e) => e.templateId === 'abyssal_crystal' && e.hp > 0);
+}
+
+/** Rotates a superboss's elemental affinities after it recovers from BROKEN. */
+export function rotateBossWeaknesses(
+  enemy: BattleEnemy,
+): {label: string; weaknesses: ElementType[]; resistances: ElementType[]} | null {
+  const table = ENEMY_TEMPLATES[enemy.templateId]?.shiftingWeaknesses;
+  if (!table || table.length < 2) return null;
+  const nextIdx = ((enemy.weaknessShiftIdx ?? 0) + 1) % table.length;
+  const spec = table[nextIdx];
+  enemy.weaknessShiftIdx = nextIdx;
+  enemy.weaknesses = [...spec.weaknesses];
+  enemy.resistances = [...spec.resistances];
+  enemy.absorbs = spec.absorbs ? [...spec.absorbs] : [];
+  return {
+    label: spec.label,
+    weaknesses: [...spec.weaknesses],
+    resistances: [...spec.resistances],
+  };
 }
 // ============================================================================

@@ -19,7 +19,7 @@ import type {DungeonId, WorldRegionId} from './types';
 export const WORLD_MIN_X = -360;
 export const WORLD_MAX_X = 360;
 export const WORLD_MIN_Z = -380;
-export const WORLD_MAX_Z = 200;
+export const WORLD_MAX_Z = 250;
 
 // Moved far east so the 3D Battle Diorama never overlaps the expanded outer ocean
 export const BATTLE_ARENA_X = 1200;
@@ -139,6 +139,67 @@ export const SUNKEN_ATOLL_GRASS: RectBounds = {
   minZ: 106,
   maxZ: 152,
 };
+
+// ============================================================================
+// SOUTHERN ARCHIPELAGO (Ship-Accessible Mid-Game Islands, z > 105)
+// ============================================================================
+
+// Island 3: Pirate Cove Outpost (South-West Outer Ocean)
+export const PIRATE_COVE_ISLE: RectBounds = {
+  minX: -146,
+  maxX: -62,
+  minZ: 132,
+  maxZ: 204,
+};
+
+export const PIRATE_COVE_GRASS: RectBounds = {
+  minX: -130,
+  maxX: -78,
+  minZ: 150,
+  maxZ: 186,
+};
+
+// Pirate Cove wooden coastal pier jutting north toward the mainland
+export const PIRATE_COVE_PIER: RectBounds = {
+  minX: -107.4,
+  maxX: -100.6,
+  minZ: 124.5,
+  maxZ: 134.0,
+};
+
+// Island 4: Corsair's Shoal (Small sandy treasure cay in South-Central Ocean)
+export const CORSAIR_SHOAL: RectBounds = {
+  minX: -16,
+  maxX: 34,
+  minZ: 152,
+  maxZ: 196,
+};
+
+// Island 5: Sunken Lighthouse Isle (South-East Outer Ocean)
+export const LIGHTHOUSE_ISLE: RectBounds = {
+  minX: 74,
+  maxX: 146,
+  minZ: 138,
+  maxZ: 206,
+};
+
+export const LIGHTHOUSE_GRASS: RectBounds = {
+  minX: 88,
+  maxX: 132,
+  minZ: 152,
+  maxZ: 192,
+};
+
+// Optional Western/SW Frontier Wedge: Sunscorched Wastes (Desert & Oasis)
+export const SUNSCORCHED_WASTES: RectBounds = {
+  minX: -214,
+  maxX: -124,
+  minZ: 22,
+  maxZ: 80,
+};
+
+export const OASIS_POOL_CENTER: [number, number] = [-166, 52];
+export const OASIS_POOL_RADIUS = 5.4;
 
 // Mountain-Ringed Northern Plateau: Dark Citadel (Airship-only access)
 export const CITADEL_MOUNTAIN_OUTER: RectBounds = {
@@ -387,6 +448,15 @@ export function isOnPortMirePier(x: number, z: number, edgeMargin = 0): boolean 
   );
 }
 
+export function isOnPirateCovePier(x: number, z: number, edgeMargin = 0): boolean {
+  return (
+    x >= PIRATE_COVE_PIER.minX + edgeMargin &&
+    x <= PIRATE_COVE_PIER.maxX - edgeMargin &&
+    z >= PIRATE_COVE_PIER.minZ + edgeMargin &&
+    z <= PIRATE_COVE_PIER.maxZ
+  );
+}
+
 /**
  * True when (x, z) is strictly on a walkable bridge deck inside its side railings.
  */
@@ -444,6 +514,13 @@ export function getWalkSurfaceY(x: number, z: number): number {
     }
     return 0.12;
   }
+  if (isOnPirateCovePier(x, z)) {
+    if (z >= PIRATE_COVE_PIER.maxZ - 1.0) {
+      const t = (PIRATE_COVE_PIER.maxZ - z) / 1.0;
+      return 0.12 * Math.max(0, Math.min(1, t));
+    }
+    return 0.12;
+  }
   return 0;
 }
 
@@ -478,6 +555,38 @@ export function getTerrainKind(x: number, z: number): TerrainKind {
       return 'beach';
     }
     if (inRect(x, z, SUNKEN_ATOLL_GRASS)) {
+      return 'grass';
+    }
+    return 'land';
+  }
+
+  // 2b. Southern Archipelago — Pirate Cove Outpost
+  if (inRect(x, z, PIRATE_COVE_ISLE)) {
+    // North docking beach + SE buried treasure sandy cove
+    if (z <= 148 || (x >= -78 && z >= 184)) {
+      return 'beach';
+    }
+    // Town plaza center around Barnaby & Pip (no airship landing inside camp)
+    if (x >= -122 && x <= -86 && z >= 152 && z <= 178) {
+      return 'town';
+    }
+    if (inRect(x, z, PIRATE_COVE_GRASS)) {
+      return 'grass';
+    }
+    return 'land';
+  }
+
+  // 2c. Southern Archipelago — Corsair's Shoal (pure sandy treasure cay)
+  if (inRect(x, z, CORSAIR_SHOAL)) {
+    return 'beach';
+  }
+
+  // 2d. Southern Archipelago — Sunken Lighthouse Isle
+  if (inRect(x, z, LIGHTHOUSE_ISLE)) {
+    if (z <= 150 || x <= 86) {
+      return 'beach';
+    }
+    if (inRect(x, z, LIGHTHOUSE_GRASS)) {
       return 'grass';
     }
     return 'land';
@@ -525,6 +634,14 @@ export function getTerrainKind(x: number, z: number): TerrainKind {
       if (inRect(x, z, b)) return 'beach';
     }
 
+    // Optional Western/SW Frontier Wedge: Sunscorched Wastes desert sands
+    if (inRect(x, z, SUNSCORCHED_WASTES)) {
+      if (Math.hypot(x - OASIS_POOL_CENTER[0], z - OASIS_POOL_CENTER[1]) < OASIS_POOL_RADIUS) {
+        return 'river';
+      }
+      return 'beach';
+    }
+
     // Rocky volcanic Cinder Ridge (cannot land Airship on jagged crags)
     if (z < -142) {
       return 'land';
@@ -545,6 +662,7 @@ export function getTerrainKind(x: number, z: number): TerrainKind {
 export function canWalkOnFoot(x: number, z: number): boolean {
   if (isOnBridgeDeck(x, z, 0.25)) return true;
   if (isOnPortMirePier(x, z, 0.25)) return true;
+  if (isOnPirateCovePier(x, z, 0.25)) return true;
   const k = getTerrainKind(x, z);
   return k !== 'ocean' && k !== 'river' && k !== 'mountain';
 }
@@ -592,8 +710,11 @@ export function canWalkOnFootWithRadius(
     return true;
   }
 
-  // 4. Inside Port Mire wooden pier safely away from pier drop-off edges -> walkable!
+  // 4. Inside Port Mire or Pirate Cove wooden pier safely away from pier drop-off edges -> walkable!
   if (isOnPortMirePier(x, z, radius)) {
+    return true;
+  }
+  if (isOnPirateCovePier(x, z, radius)) {
     return true;
   }
 
@@ -903,7 +1024,9 @@ export function findDockBeachPoint(
       const tx = shipX + Math.cos(ang) * r;
       const tz = shipZ + Math.sin(ang) * r;
       if (
-        (isOnPortMirePier(tx, tz, 0.42) || getTerrainKind(tx, tz) === 'beach') &&
+        (isOnPortMirePier(tx, tz, 0.42) ||
+          isOnPirateCovePier(tx, tz, 0.42) ||
+          getTerrainKind(tx, tz) === 'beach') &&
         canWalkOnFootWithRadius(tx, tz, 0.42)
       ) {
         return [tx, tz];
@@ -925,9 +1048,12 @@ export function canAirshipLand(x: number, z: number): boolean {
  * Classifies the overworld region for banners, music, lighting, and encounters.
  */
 export function getOverworldRegion(x: number, z: number): WorldRegionId {
-  // Uncharted Islands
+  // Uncharted & Southern Archipelago Islands
   if (inRect(x, z, FROSTPEAK_ISLE)) return 'frostpeak_isle';
   if (inRect(x, z, SUNKEN_ATOLL)) return 'sunken_atoll';
+  if (inRect(x, z, PIRATE_COVE_ISLE)) return 'pirate_cove';
+  if (inRect(x, z, LIGHTHOUSE_ISLE)) return 'lighthouse_isle';
+  if (inRect(x, z, CORSAIR_SHOAL)) return 'corsair_shoal';
   // Hidden Mountain Shrine Plateau
   if (inRect(x, z, SKYCREST_MOUNTAIN_OUTER)) return 'skypass_shrine';
   // Dark Citadel Mountain Plateau
@@ -941,6 +1067,9 @@ export function getOverworldRegion(x: number, z: number): WorldRegionId {
 
   // Outer Ocean & Harbor Channel
   if (getTerrainKind(x, z) === 'ocean') return 'ocean';
+
+  // Optional Desert Oasis Frontier Wedge
+  if (inRect(x, z, SUNSCORCHED_WASTES)) return 'sunscorched_wastes';
 
   // Mainland Frontiers
   if (z < -142) return 'ridge';
@@ -957,6 +1086,7 @@ export interface DungeonCollisionContext {
   dungeonId: DungeonId;
   activatedSwitches: string[];
   unlockedDoors: string[];
+  solvedVaults: string[];
   defeatedMiniBosses: string[];
   openedSecretWalls: string[];
 }
@@ -1071,6 +1201,27 @@ export function canWalkInDungeonWithRadius(
     const [sx, sz] = gridToWorld(def.secretWallCell[0], def.secretWallCell[1]);
     const h = halfCell - wallInset;
     if (circleIntersectsAabb(x, z, radius, sx - h, sx + h, sz - h, sz + h)) {
+      return false;
+    }
+  }
+
+  // 4b. Check sealed Optional Puzzle Vault Gate
+  if (
+    def.vaultDoor &&
+    !ctx.solvedVaults.includes(def.vaultDoor.vaultId)
+  ) {
+    const [vx, vz] = gridToWorld(def.vaultDoor.cell[0], def.vaultDoor.cell[1]);
+    if (
+      circleIntersectsAabb(
+        x,
+        z,
+        radius,
+        vx - (halfCell - 0.12),
+        vx + (halfCell - 0.12),
+        vz - 0.55,
+        vz + 0.55,
+      )
+    ) {
       return false;
     }
   }

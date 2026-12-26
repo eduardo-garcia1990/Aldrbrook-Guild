@@ -404,12 +404,9 @@ export function ExploreTouchControls({
       <FloatingStick
         touch={touchRef}
         axis="xy"
-        className="left-8 w-[calc(50%-40px)] max-w-[220px] h-[45%] max-h-[200px] [@media(max-height:450px)]:max-h-[152px] min-h-[120px]"
-        style={{bottom: 'calc(28px + env(safe-area-inset-bottom, 0px))'}}
+        className="left-8 bottom-[calc(28px+env(safe-area-inset-bottom,0px))] [@media(max-height:450px)]:bottom-[calc(20px+env(safe-area-inset-bottom,0px))] w-[calc(50%-40px)] max-w-[220px] h-[45%] max-h-[200px] [@media(max-height:450px)]:max-h-[136px] min-h-[112px]"
       />
-      <div
-        className="absolute right-8 flex flex-wrap justify-end items-end gap-2.5 max-w-[calc(50%-40px)]"
-        style={{bottom: 'calc(28px + env(safe-area-inset-bottom, 0px))'}}>
+      <div className="absolute right-8 bottom-[calc(28px+env(safe-area-inset-bottom,0px))] [@media(max-height:450px)]:bottom-[calc(20px+env(safe-area-inset-bottom,0px))] flex flex-wrap justify-end items-end gap-2.5 max-w-[calc(50%-40px)]">
         <button
           type="button"
           aria-label="Toggle Sprint"
@@ -420,7 +417,7 @@ export function ExploreTouchControls({
             onToggleSprint();
           }}
           style={{WebkitTouchCallout: 'none'}}
-          className={`touch-none select-none pointer-events-auto min-w-[48px] min-h-[48px] w-12 h-12 sm:w-14 sm:h-14 rounded-[4px] border-2 font-pixel-ui font-bold text-[10px] leading-tight flex flex-col items-center justify-center text-center shadow-[2px_2px_0_#070b1f] opacity-85 ${
+          className={`touch-none select-none pointer-events-auto min-w-[48px] min-h-[48px] w-12 h-12 sm:w-14 sm:h-14 [@media(max-height:450px)]:w-12 [@media(max-height:450px)]:h-12 rounded-[4px] border-2 font-pixel-ui font-bold text-[10px] leading-tight flex flex-col items-center justify-center text-center shadow-[2px_2px_0_#070b1f] opacity-85 ${
             sprintOn
               ? 'border-white bg-[#2f65e8] text-[#fde047]'
               : 'border-white/75 bg-[#0d1f66]/80 text-white'
@@ -433,7 +430,7 @@ export function ExploreTouchControls({
         <TapButton
           touch={touchRef}
           name="interact"
-          className={`min-w-[48px] min-h-[48px] w-16 h-16 sm:w-20 sm:h-20 rounded-[4px] border-2 font-pixel-ui font-bold text-[10px] leading-tight px-1 flex items-center justify-center text-center shadow-[2px_2px_0_#070b1f] ${
+          className={`min-w-[48px] min-h-[48px] w-16 h-16 sm:w-20 sm:h-20 [@media(max-height:450px)]:w-16 [@media(max-height:450px)]:h-16 rounded-[4px] border-2 font-pixel-ui font-bold text-[10px] leading-tight px-1 flex items-center justify-center text-center shadow-[2px_2px_0_#070b1f] ${
             interactLabel
               ? 'border-white bg-[#2f65e8]/95 text-[#fde047]'
               : 'border-white/85 bg-[#0d1f66]/80 text-white'
